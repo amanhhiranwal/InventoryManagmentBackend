@@ -247,7 +247,8 @@ def _assert_open(pr: PurchaseRequisition) -> None:
         raise HTTPException(status_code=409, detail=f"{pr.pr_number} is {pr.procurement_status.lower()}.")
 
 
-def create(payload: dict, current_user: dict, db: Session) -> VendorQuotation:
+def create(payload: dict, current_user: dict, db: Session, *, commit: bool = True,
+           require_document: bool = True) -> VendorQuotation:
     from app.services.procurement import requisitions
 
     pr = requisitions.get(int(payload.get("requisition_id") or 0), db, lock=True)
@@ -290,7 +291,7 @@ def create(payload: dict, current_user: dict, db: Session) -> VendorQuotation:
     )
     _apply(quotation, pr, payload, db)
 
-    if status != QuotationStatus.DRAFT and not quotation.attachments:
+    if require_document and status != QuotationStatus.DRAFT and not quotation.attachments:
         raise HTTPException(status_code=400, detail="Attach the vendor's quotation document.")
 
     db.add(quotation)
@@ -305,6 +306,9 @@ def create(payload: dict, current_user: dict, db: Session) -> VendorQuotation:
         previous={"procurement_status": previous},
         new={"quotation": quotation.quotation_number, "vendor": vendor.name,
              "total": quotation.grand_total, "procurement_status": pr.procurement_status})
+    if not commit:
+        db.flush()
+        return quotation
     db.commit()
     db.refresh(quotation)
     return quotation

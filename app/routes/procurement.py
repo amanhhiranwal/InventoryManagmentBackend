@@ -547,6 +547,27 @@ def create_purchase_order(payload: Body, db: Session = Depends(get_db),
     return _ok(purchase_orders.serialize(po, db, current_user=current_user), f"{po.po_number} created as a draft.")
 
 
+@router.get("/purchase-orders/form-meta")
+def purchase_order_form_meta(db: Session = Depends(get_db), current_user=Depends(require_permission("purchase_order.manage"))):
+    """New Purchase Order: the caller's companies with Bill To and warehouses, and the standard terms."""
+    return _ok(purchase_orders.form_meta(current_user, db))
+
+
+@router.get("/purchase-orders/catalogue")
+def purchase_order_catalogue(company_id: str, search: str | None = None, db: Session = Depends(get_db),
+                             current_user=Depends(require_permission("purchase_order.manage"))):
+    return _ok(purchase_orders.catalogue(company_id, search, current_user, db))
+
+
+@router.post("/purchase-orders/direct")
+def create_direct_purchase_order(payload: Body, db: Session = Depends(get_db),
+                                 current_user=Depends(require_permission("purchase_order.manage"))):
+    """A draft PO from the New Purchase Order form: vendor, products and
+    prices, payment schedule, addresses and terms (procurement.manage too)."""
+    po = purchase_orders.create_direct(payload, current_user, db)
+    return _ok(purchase_orders.serialize(po, db, current_user=current_user), f"{po.po_number} created as a draft.")
+
+
 @router.get("/purchase-orders/{po_id}")
 def get_purchase_order(po_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     po = purchase_orders.get(po_id, db)

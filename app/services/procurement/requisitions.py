@@ -569,7 +569,7 @@ def create(payload: dict, current_user: dict, db: Session) -> PurchaseRequisitio
     return pr
 
 
-def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseRequisition:
+def create_direct(payload: dict, current_user: dict, db: Session, *, commit: bool = True) -> PurchaseRequisition:
     """Procurement raising a requisition straight onto the desk.
 
     The manager's approval confirms an employee's need; when the purchase
@@ -642,6 +642,10 @@ def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseReq
         notify(db, [str(requester.id)], module=MODULE, entity_id=pr.id, action="PR Raised For You",
                message=f"{name} raised {pr.pr_number} for you; it is with the procurement team.",
                link=link(pr), current_user=current_user)
+    if not commit:
+        # Part of a larger write (a direct PO), which commits it all at once.
+        db.flush()
+        return pr
     db.commit()
     db.refresh(pr)
 
