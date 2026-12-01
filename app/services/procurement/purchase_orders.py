@@ -1571,310 +1571,253 @@ def filename(po: PurchaseOrder) -> str:
 
 
 def render_pdf(po: PurchaseOrder, db: Session) -> bytes:
-    """The PO as its page shows it, card for card: the header with its
-    figures, the approval, the lines and totals, the payment schedule, the
-    vendor, addresses and terms, and the workflow - under the company's
-    letterhead. The same file wherever a PO is downloaded or attached."""
+    """The PO in the company's Tally format: Invoice To, Consignee and
+    Supplier down the left, voucher details on the right, the items with
+    their input GST and round-off, the amount in words and the signatory.
+    The same file wherever a PO is downloaded or attached.
 
-    import os
+    Only an approved PO has one: before approval (or once cancelled) it is
+    not an order, so nobody, Accounts included, can download it."""
+    if po.status not in PAYABLE:
+        raise HTTPException(status_code=409,
+                            detail="The PO's PDF can be downloaded once the PO is approved.")
 
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import mm
-    from reportlab.platypus import Image, KeepTogether, SimpleDocTemplate, Spacer, Table, TableStyle
+    from reportlab.platypus import SimpleDocTemplate, Spacer, Table, TableStyle
 
-    from app.services.procurement.payment_calendar import STAGES
+    from app.models.company import Company
+    from app.models.procurement import Vendor
     from app.services.quotation_pdf_service import _words
-    from app.services.sales_order_pdf_service import _p, _rs, _style
+    from app.services.sales_order_pdf_service import _p, _style
 
-    # The page's palette.
-    INK, MUTED, FAINT, LINE, NAVY = "#141414", "#777777", "#a3a3a3", "#e5e7eb", "#233353"
-    TONES = {  # status pill / banner: background, border, text
-        "green": ("#ecfdf5", "#a7f3d0", "#047857"),
-        "amber": ("#fffbeb", "#fde68a", "#b45309"),
-        "rose": ("#fff1f2", "#fecdd3", "#be123c"),
-        "slate": ("#f1f5f9", "#e2e8f0", "#475569"),
-        "sky": ("#f0f9ff", "#bae6fd", "#0369a1"),
-    }
-    STATUS_TONE = {
-        "APPROVED": "green", "SENT": "sky", "ACKNOWLEDGED": "sky", "PARTIALLY_RECEIVED": "sky",
-        "FULLY_RECEIVED": "green", "CLOSED": "slate", "PENDING_APPROVAL": "amber", "DRAFT": "slate", "CANCELLED": "rose",
-    }
-    PAY_TONE = {"PAID": "green", "APPROVED": "sky", "SUBMITTED": "amber", "RETURNED": "rose", "PENDING": "slate"}
+    from reportlab.lib.enums import TA_CENTER
 
-    def when(value) -> str:
-        """01 Dec 2026, as the page writes dates (ISO text or a date)."""
-        if not value:
-            return "\u2014"
-        try:
-            value = date.fromisoformat(value[:10]) if isinstance(value, str) else value
-            return value.strftime("%d %b %Y")
-        except (TypeError, ValueError):
-            return "\u2014"
+    BLACK = "#000000"
+    line_w = 0.6
 
-    def when_time(value) -> str:
-        from app.core.timezone import to_ist
+    def centred(style):
+        style.alignment = TA_CENTER
+        return style
 
-        return to_ist(value).strftime("%d %b %Y at %I:%M %p").replace("AM", "am").replace("PM", "pm") if value else "\u2014"
+    def amount(value) -> str:
+        """1,22,577.00 - Indian grouping, two decimals, no symbol."""
+        value = round(float(value or 0), 2)
+        whole, frac = f"{abs(value):.2f}".split(".")
+        head, tail = whole[:-3], whole[-3:]
+        groups = []
+        while len(head) > 2:
+            groups.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            groups.insert(0, head)
+        text = ",".join(groups + [tail]) if groups else tail
+        return f"{'-' if value < 0 else ''}{text}.{frac}"
 
-    small = _style("small", 8, MUTED)
-    label = _style("label", 8, MUTED)
-    val = _style("val", 10, INK)
-    val_r = _style("val_r", 10, INK, align="right")
-    head = _style("head", 8.5, MUTED)
-    head_r = _style("head_r", 8.5, MUTED, align="right")
-    cell = _style("cell", 9, INK)
-    cell_r = _style("cell_r", 9, INK, align="right")
-    title = _style("card_title", 12, "#474747")
+    def qty(value) -> str:
+        return f"{float(value or 0):g}"
 
-    company = _company(db)
+    small = _style("t_small", 7.5, BLACK)
+    label = _style("t_label", 7.5, "#333333")
+    norm = _style("t_norm", 8.5, BLACK)
+    bold = _style("t_bold", 8.5, BLACK, bold=True)
+    big_bold = _style("t_bbold", 9.5, BLACK, bold=True)
+    right = _style("t_right", 8.5, BLACK, align="right")
+    right_bold = _style("t_rbold", 9, BLACK, bold=True, align="right")
+    center = centred(_style("t_center", 8, BLACK))
+    italic = _style("t_italic", 8, BLACK)
+    italic.fontName = "Helvetica-Oblique"
+    italic.leftIndent = 10
+    tax_label = _style("t_tax", 8.5, BLACK, bold=True, align="right")
+    tax_label.fontName = "Helvetica-BoldOblique"
+
+    # Who buys: the PO's company (its requisition's), else the profile.
     pr = db.query(PurchaseRequisition).filter(PurchaseRequisition.id == po.requisition_id).first()
-    quote = db.query(VendorQuotation).filter(VendorQuotation.id == po.quotation_id).first() if po.quotation_id else None
-    schedule = payments(po, db)
-    paid = sum(p["amount"] for p in schedule if p["status"] == "PAID")
-    steps = approvals(po, db)
+    buyer = db.query(Company).filter(Company.id == pr.company_id).first() if pr and pr.company_id else None
+    profile = _company(db)
+    buyer_name = (buyer.company_name if buyer else None) or profile.get("name") or ""
+    buyer_gstin = (buyer.gst_number if buyer else None) or profile.get("gstin")
+    buyer_state = (buyer.state if buyer else None) or ""
+    buyer_email = (buyer.email if buyer else None) or profile.get("email")
+    vendor = db.query(Vendor).filter(Vendor.id == po.vendor_id).first()
+    vendor_gstin = po.vendor_gstin or (vendor.gstin if vendor else None)
+    vendor_state = (vendor.state if vendor else None) or ""
 
-    buffer = BytesIO()
-    doc = SimpleDocTemplate(buffer, pagesize=A4, leftMargin=12 * mm, rightMargin=12 * mm, topMargin=10 * mm,
-                            bottomMargin=12 * mm, title=f"Purchase Order {po.po_number}")
-    width = A4[0] - 24 * mm
-    story: list = []
+    def state_line(state: str, gstin: str | None) -> str:
+        code = gstin[:2] if gstin and gstin[:2].isdigit() else None
+        return f"{state}{', Code : ' + code if code else ''}" if state or code else ""
 
-    def card(rows, widths=None, pad=7, extra=()):
-        """A white card with a light border and rounded corners, as on the page."""
-        table = Table(rows, colWidths=widths or [width])
-        table.setStyle(TableStyle([
-            ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor(LINE)),
-            ("ROUNDEDCORNERS", [6, 6, 6, 6]),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("LEFTPADDING", (0, 0), (-1, -1), pad), ("RIGHTPADDING", (0, 0), (-1, -1), pad),
-            ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            *extra,
-        ]))
+    def same_state() -> bool:
+        if buyer_gstin and vendor_gstin:
+            return buyer_gstin[:2] == vendor_gstin[:2]
+        return bool(buyer_state) and buyer_state.strip().lower() == vendor_state.strip().lower()
+
+    def keyed(rows):
+        """GSTIN/UIN : value rows, as Tally sets them."""
+        table = Table([[_p(k, small), _p(":", small), _p(v, small)] for k, v in rows if v],
+                      colWidths=[22 * mm, 3 * mm, 60 * mm])
+        table.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                                   ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
         return table
 
-    def chip_width(text) -> float:
-        """About as wide as its text, like the page's chips (Helvetica-Bold 8)."""
-        from reportlab.pdfbase.pdfmetrics import stringWidth
-
-        return stringWidth(text, "Helvetica-Bold", 8) + 12
-
-    def pill(text, tone):
-        bg, border, fg = TONES[tone]
-        chip = Table([[_p(text, _style(f"pill_{tone}", 8, fg, bold=True))]], colWidths=[chip_width(text)], hAlign="LEFT")
-        chip.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(bg)), ("ROUNDEDCORNERS", [4, 4, 4, 4]),
-            ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-            ("TOPPADDING", (0, 0), (-1, -1), 1.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-        ]))
-        return chip
-
-    def heading(text, right=None):
-        row = [_p(text, title), _p(right or "", _style("hr", 8.5, MUTED, align="right"))]
-        return Table([row], colWidths=[width * 0.55 - 14, width * 0.45 - 14],
-                     style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
-                                       ("LINEBELOW", (0, 0), (-1, -1), 0.6, colors.HexColor("#f3f3f3")),
-                                       ("BOTTOMPADDING", (0, 0), (-1, -1), 6), ("VALIGN", (0, 0), (-1, -1), "BOTTOM")]))
-
-    # --- Letterhead: the company the order is from -------------------
-    # The Synergy logo the GRN and gate pass sheets carry.
-    logo_path = os.path.join(os.path.dirname(__file__), "..", "..", "assets", "sheet-logo.png")
-    logo = Image(logo_path, width=34 * mm, height=11 * mm, kind="proportional", hAlign="LEFT") if os.path.exists(logo_path) else ""
-    address = ", ".join(company.get("address") or [])
-    story.append(Table(
-        [[logo, [_p(company.get("name") or "", _style("co", 10, NAVY, bold=True, align="right")),
-                 _p(address, _style("co_a", 7.5, MUTED, align="right")),
-                 _p(f"GSTIN: {company['gstin']}" if company.get("gstin") else "", _style("co_g", 7.5, MUTED, align="right"))]]],
-        colWidths=[width * 0.4, width * 0.6],
-        style=TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                          ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]),
-    ))
-    story.append(Spacer(1, 2 * mm))
-
-    # --- Header card: number, status, who for, and the five figures -----
-    tone = STATUS_TONE.get(po.status, "slate")
-    for_whom = f"To {po.vendor_name or 'the vendor'}"
-    if pr:
-        for_whom += f", for {pr.requester_name or 'the requester'}'s {pr.pr_number}"
-    status_text = po.status.replace("_", " ").title()
-    number_width = len(po.po_number) * 3.6 * mm
-    title_row = Table([[_p(po.po_number, _style("po_no", 17, INK, bold=True)), pill(status_text, tone), ""]],
-                      colWidths=[number_width, chip_width(status_text) + 6, width - number_width - chip_width(status_text) - 26],
-                      style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("VALIGN", (0, 0), (-1, -1), "MIDDLE")]))
-    facts = [
-        ("Grand total", _rs(po.grand_total)),
-        ("Payment terms", po.payment_terms or "Not set yet"),
-        ("Expected delivery", when(po.expected_delivery)),
-        ("Paid so far", f"{_rs(paid)} of {_rs(po.grand_total)}" if schedule else "\u2014"),
-        ("PO date", when(po.po_date)),
+    bill_lines = [ln for ln in (po.bill_to or "").split("\n") if ln.strip() and not ln.strip().upper().startswith("GSTIN")]
+    invoice_to = [
+        _p("Invoice To", label),
+        _p(buyer_name.upper(), bold),
+        _p("\n".join(bill_lines[1:] if bill_lines and bill_lines[0].strip().lower() == buyer_name.strip().lower() else bill_lines), small),
+        keyed([("GSTIN/UIN", buyer_gstin), ("State Name", state_line(buyer_state, buyer_gstin)), ("E-Mail", buyer_email)]),
     ]
-    fact_row = Table([[[_p(k, label), _p(v, _style("fact", 10, INK))] for k, v in facts]],
-                     colWidths=[width * w - 2.8 for w in (0.15, 0.33, 0.16, 0.22, 0.14)],
-                     style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                                       ("LINEABOVE", (0, 0), (-1, -1), 0.6, colors.HexColor("#f3f3f3")),
-                                       ("TOPPADDING", (0, 0), (-1, -1), 7)]))
-    story.append(card([[title_row], [_p(for_whom, _style("sub", 9.5, "#555555"))], [fact_row]], pad=10))
-    story.append(Spacer(1, 3.5 * mm))
+    ship_lines = [ln for ln in (po.ship_to or "").split("\n") if ln.strip()]
+    consignee = [
+        _p("Consignee (Ship to)", label),
+        _p(buyer_name.upper(), bold),
+        _p("\n".join(ship_lines), small),
+        keyed([("GSTIN/UIN", buyer_gstin), ("State Name", state_line(buyer_state, buyer_gstin))]),
+    ]
+    supplier = [
+        _p("Supplier (Bill from)", label),
+        _p((po.vendor_name or "").upper(), bold),
+        _p(po.vendor_address or "", small),
+        keyed([("GSTIN/UIN", vendor_gstin), ("PAN/IT No", vendor.pan if vendor else None),
+               ("State Name", state_line(vendor_state, vendor_gstin))]),
+    ]
 
-    # --- The approval banner -------------------------------------------
-    if steps and po.status != POStatus.CANCELLED:
-        latest = max(step.round for step in steps)
-        current = [step for step in steps if step.round == latest]
-        state = ("green", "Approved") if po.approved_at else ("amber", "Approval Required") \
-            if po.status == POStatus.PENDING_APPROVAL else ("rose", "Rejected")
-        bg, border, fg = TONES[state[0]]
-        requested = f"Requested by {po.created_by_name or '-'}"
-        if po.submitted_at:
-            requested += f" on {when_time(po.submitted_at)}"
-        chips = []
-        for step in current:
-            done = step.decision == "APPROVED"
-            name = step.decided_by_name or serialize_step(step, db)["approver_label"]
-            mark = "\u2713 " if done else ""
-            chips.append(pill(f"{mark}{ApprovalStep.label(step.step)} \u00b7 {name}", "green" if done else "slate"))
-        # Chips flow along the line, wrapping when the next would not fit.
-        lines_of_chips, row, used = [], [], 0.0
-        for chip in chips:
-            w = chip._colWidths[0] + 6
-            if row and used + w > width - 20:
-                lines_of_chips.append(row)
-                row, used = [], 0.0
-            row.append(chip)
-            used += w
-        if row:
-            lines_of_chips.append(row)
-        chip_table = Table(
-            [[Table([line], colWidths=[c._colWidths[0] + 6 for c in line], hAlign="LEFT",
-                    style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))]
-             for line in lines_of_chips],
-            colWidths=[width - 20],
-            style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 2)]),
-        )
-        remarks = [f"{ApprovalStep.label(s.step)}: \u201c{s.remarks}\u201d" for s in current if s.remarks]
-        rows = [[_p(f"\u2713 {state[1]}" if state[0] == "green" else state[1], _style("ban", 11, fg, bold=True))],
-                [_p(requested, small)], [chip_table]]
-        if remarks:
-            rows.append([_p("  \u00b7  ".join(remarks), _style("rem", 8, "#555555"))])
-        story.append(card(rows, pad=10, extra=[("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(bg)),
-                                                ("BOX", (0, 0), (-1, -1), 0.8, colors.HexColor(border))]))
-        story.append(Spacer(1, 3.5 * mm))
+    quote = db.query(VendorQuotation).filter(VendorQuotation.id == po.quotation_id).first() if po.quotation_id else None
+    reference = po.vendor_reference or (quote.quotation_number if quote else None)
+    if reference and quote and quote.quotation_date:
+        reference += f" dt. {quote.quotation_date.strftime('%d-%b-%y')}"
+    other_refs = ", ".join(x for x in (pr.pr_number if pr else None, pr.sales_order_number if pr else None) if x)
+    destination = ship_lines[0] if ship_lines else ""
+    delivery = [
+        x for x in (
+            po.delivery_terms,
+            f"Expected delivery: {po.expected_delivery.strftime('%d-%b-%y')}" if po.expected_delivery else None,
+            f"Freight: {po.freight_terms}" if po.freight_terms else None,
+            f"Warranty: {po.warranty_terms}" if po.warranty_terms else None,
+        ) if x
+    ]
 
-    # --- Lines card -------------------------------------------------------
-    rows = [[_p("Item", head), _p("Qty", head), _p("Rate", head_r), _p("GST", head_r), _p("Charges", head_r), _p("Total", head_r)]]
-    for item in po.items:
-        name = item.product_name or "-"
-        detail = ", ".join(p for p in (item.sku, item.hsn and f"HSN {item.hsn}") if p)
-        rows.append([
-            [_p(name, _style("item", 9.5, INK)), _p(detail, small)] if detail else _p(name, _style("item", 9.5, INK)),
-            _p(f"{item.quantity:g} {item.uom or ''}".strip(), cell),
-            _p(_rs(item.unit_rate), cell_r),
-            [_p(_rs(item.gst_amount), cell_r), _p(f"{item.gst_rate:g}%", _style("gstp", 8, MUTED, align="right"))],
-            _p(_rs((item.freight or 0) + (item.other_charges or 0)), cell_r),
-            _p(_rs(item.total), _style("tot", 9.5, INK, bold=True, align="right")),
-        ])
-    inner = width - 20
-    lines = Table(rows, colWidths=[inner * w for w in (0.36, 0.12, 0.14, 0.14, 0.11, 0.13)], repeatRows=1)
-    lines.setStyle(TableStyle([
-        ("LINEBELOW", (0, 0), (-1, 0), 0.6, colors.HexColor(LINE)), ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 1), (-1, -1), 6), ("BOTTOMPADDING", (0, 1), (-1, -1), 6),
+    def cell(title, value):
+        return [_p(title, label), _p(value or "", bold)]
+
+    dated = (po.po_date or po.created_at)
+    width = A4[0] - 24 * mm
+    left_w, right_w = width * 0.5, width * 0.5
+    voucher = Table([
+        [cell("Voucher No.", po.po_number), cell("Dated", dated.strftime("%-d-%b-%y") if dated else "")],
+        [cell("", ""), cell("Mode/Terms of Payment", po.payment_terms)],
+        [cell("Reference No. & Date.", reference or "N/A"), cell("Other References", other_refs)],
+        [cell("Dispatched through", ""), cell("Destination", destination)],
+        [[_p("Terms of Delivery", label)] + [_p(x, small) for x in delivery], ""],
+    ], colWidths=[right_w / 2, right_w / 2])
+    voucher.setStyle(TableStyle([
+        ("SPAN", (0, 4), (1, 4)), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("INNERGRID", (0, 0), (-1, -1), line_w, colors.black),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
     ]))
-    totals = [("Taxable", po.taxable_total), ("GST", po.gst_total), ("Charges", po.charges_total)]
-    if po.discount_total:
-        totals.insert(0, ("Discount", -(po.discount_total or 0)))
-    total_rows = [[_p(k, _style("tk", 9.5, MUTED)), _p(_rs(v), val_r)] for k, v in totals]
-    total_rows.append([_p("Grand total", _style("gt_l", 11, INK, bold=True)), _p(_rs(po.grand_total), _style("gt", 11, INK, bold=True, align="right"))])
-    totals_table = Table(total_rows, colWidths=[38 * mm, 38 * mm], hAlign="RIGHT",
-                         style=TableStyle([("LINEABOVE", (0, -1), (-1, -1), 0.6, colors.HexColor(LINE)),
-                                           ("TOPPADDING", (0, 0), (-1, -1), 2.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5)]))
-    story.append(card([[heading(f"Lines ({len(po.items)})")], [lines],
-                       [Table([[totals_table]], colWidths=[inner], style=TableStyle([("ALIGN", (0, 0), (-1, -1), "RIGHT")]))],
-                       [_p(f"Amount in words: {_words(po.grand_total)}", _style("words", 8.5, "#474747", bold=True))]], pad=10))
-    story.append(Spacer(1, 3.5 * mm))
+    parties = Table([[invoice_to], [consignee], [supplier]], colWidths=[left_w])
+    parties.setStyle(TableStyle([
+        ("LINEBELOW", (0, 0), (-1, -2), line_w, colors.black), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    top = Table([[parties, voucher]], colWidths=[left_w, right_w])
+    top.setStyle(TableStyle([
+        ("LINEAFTER", (0, 0), (0, 0), line_w, colors.black), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+    ]))
 
-    # --- Payment Schedule card ------------------------------------------
-    if schedule:
-        rows = [[_p("Instalment", head), _p("Due", head), _p("Paid by", head), _p("Amount", head_r), _p("Status", head)]]
-        for p in schedule:
-            how = ("Post-dated cheque" if p["mode"] == "PDC" else "Bank transfer")
-            how_detail = ", ".join(x for x in (p["bank_name"], p["paid_reference"] or p["reference"] or p["cheque_number"]) if x)
-            due = when(p["due_date"])
-            week = f"Week {p['week']}" if p.get("week") else ""
-            stage = "Paid" if p["status"] == "PAID" else STAGES.get(p["status"], p["status"])
-            who = None
-            if p["status"] == "PAID":
-                who = f"{p['paid_by_name'] or ''}, {when(p['paid_on'] or p['paid_at'])}".strip(", ")
-            elif p["status"] == "SUBMITTED" and p["submitted_by_name"]:
-                who = f"from {p['submitted_by_name']}"
-            rows.append([
-                [_p(p["label"], cell), _p(f"{p['percent']:g}%", small)],
-                [_p(due, cell), _p(week, small)],
-                [_p(how, cell), _p(how_detail, small)] if how_detail else _p(how, cell),
-                _p(_rs(p["amount"]), _style("amt", 9.5, INK, bold=True, align="right")),
-                [pill(("\u2713 " if p["status"] == "PAID" else "") + stage, PAY_TONE.get(p["status"], "slate"))]
-                + ([_p(who, small)] if who else []),
-            ])
-        sched = Table(rows, colWidths=[inner * w for w in (0.2, 0.17, 0.27, 0.16, 0.2)], repeatRows=1)
-        sched.setStyle(TableStyle([
-            ("LINEBELOW", (0, 0), (-1, 0), 0.6, colors.HexColor(LINE)), ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 1), (-1, -1), 6), ("BOTTOMPADDING", (0, 1), (-1, -1), 6),
-        ]))
-        story.append(KeepTogether(card([[heading("Payment Schedule", f"{_rs(paid)} paid of {_rs(po.grand_total)}")], [sched]], pad=10)))
-        story.append(Spacer(1, 3.5 * mm))
+    # --- Items, then input GST, other charges and round off --------------
+    col = [9 * mm, 70 * mm, 17 * mm, 19 * mm, 19 * mm, 11 * mm, 12 * mm]
+    col.append(width - sum(col))
+    head = [_p(h, center) for h in ("Sl\nNo.", "Description of\nGoods / Services", "HSN/SAC", "Quantity", "Rate", "per", "Disc. %", "Amount")]
+    rows = [head]
+    total_qty = 0.0
+    uoms = set()
+    for number, item in enumerate(po.items, start=1):
+        gross = float(item.quantity or 0) * float(item.unit_rate or 0)
+        disc = (float(item.discount_amount or 0) / gross * 100) if gross and item.discount_amount else 0
+        extra = [x for x in (item.description, item.sku and f"SKU: {item.sku}") if x]
+        total_qty += float(item.quantity or 0)
+        uoms.add((item.uom or "").strip())
+        rows.append([
+            _p(str(number), _style("sl", 8.5, BLACK, align="right")),
+            [_p(item.product_name or "-", bold)] + [_p(x, italic) for x in extra],
+            _p(item.hsn or "", norm),
+            _p(f"{qty(item.quantity)} {item.uom or ''}".strip(), _style("q", 8.5, BLACK, bold=True, align="right")),
+            _p(amount(item.unit_rate), right),
+            _p(item.uom or "", norm),
+            _p(f"{disc:g}" if disc else "", right),
+            _p(amount(item.taxable_amount), right_bold),
+        ])
 
-    # --- Vendor, Addresses and Terms card -------------------------------
-    def field(name, value):
-        return [_p(name, label), _p(value or "\u2014", _style("fv", 9.5, INK))]
+    gst = float(po.gst_total or 0)
+    tax_rows = []
+    if gst:
+        if same_state():
+            half = round(gst / 2, 2)
+            tax_rows += [("INPUT CGST", half), ("INPUT SGST", round(gst - half, 2))]
+        else:
+            tax_rows.append(("INPUT IGST", gst))
+    if po.charges_total:
+        tax_rows.append(("Freight & Other Charges", float(po.charges_total)))
+    exact = float(po.grand_total or 0)
+    rounded = float(round(exact))
+    if round(rounded - exact, 2):
+        tax_rows.append(("Round Off", round(rounded - exact, 2)))
+    for name, value in tax_rows:
+        rows.append(["", _p(name, tax_label), "", "", "", "", "", _p(amount(value), right)])
+    # Blank space down to the total, as the printed voucher leaves.
+    filler_at = len(rows)
+    rows.append(["", "", "", "", "", "", "", ""])
+    unit = next(iter(uoms)) if len(uoms) == 1 else ""
+    rows.append(["", _p("Total", right), "", _p(f"{qty(total_qty)} {unit}".strip(), _style("tq", 9, BLACK, bold=True, align="right")),
+                 "", "", "", _p(f"Rs. {amount(rounded)}", _style("tt", 9.5, BLACK, bold=True, align="right"))])
+    filler = max(20 * mm, 120 * mm - 9 * mm * (len(rows) - 2))
+    items = Table(rows, colWidths=col, rowHeights=[None] * filler_at + [filler, None], repeatRows=1)
+    items.setStyle(TableStyle([
+        ("LINEBELOW", (0, 0), (-1, 0), line_w, colors.black),
+        ("LINEABOVE", (0, -1), (-1, -1), line_w, colors.black),
+        *[("LINEAFTER", (i, 0), (i, -1), line_w, colors.black) for i in range(len(col) - 1)],
+        ("VALIGN", (0, 0), (-1, 0), "MIDDLE"), ("VALIGN", (0, 1), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+        ("TOPPADDING", (0, 1), (-1, -1), 3),
+    ]))
 
-    quotation = f"{quote.quotation_number}, {po.quotation_version or 'Original'}" if quote else None
-    quarter = (inner - 6) / 4
-    grid = Table([
-        [field("Vendor", po.vendor_name), field("Vendor GSTIN", po.vendor_gstin),
-         field("Vendor Quotation", po.vendor_reference), field("Quotation", quotation)],
-        [field("Requisition", pr.pr_number if pr else None), field("Sales Order", pr.sales_order_number if pr else None),
-         field("Delivery Terms", po.delivery_terms), field("Warranty", po.warranty_terms)],
-        [field("Vendor Address", po.vendor_address), "",
-         field("Bill To", po.bill_to), field("Ship To", po.ship_to)],
-    ], colWidths=[quarter] * 4)
-    grid.setStyle(TableStyle([("SPAN", (0, 2), (1, 2)), ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                              ("LEFTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 7)]))
-    rows = [[heading("Vendor, Addresses and Terms")], [grid]]
-    if po.freight_terms:
-        rows.append([_p(f"Freight: {po.freight_terms}", _style("fr", 9, INK))])
-    if po.terms:
-        terms_rows = [[_p(f"{n}. {t}", _style("term", 9, INK))] for n, t in enumerate(po.terms, start=1)]
-        rows.append([Table(terms_rows, colWidths=[inner], style=TableStyle([
-            ("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 1.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
-            ("LINEABOVE", (0, 0), (-1, 0), 0.6, colors.HexColor("#f3f3f3"))]))])
-    story.append(KeepTogether(card(rows, pad=10)))
-    story.append(Spacer(1, 3.5 * mm))
+    words = _words(rounded).replace("Rupees", "INR", 1)
+    in_words = Table([[_p("Amount Chargeable (in words)", label), _p("E. & O.E", _style("eoe", 8, BLACK, align="right"))],
+                      [_p(words, bold), ""]], colWidths=[width * 0.75, width * 0.25])
+    in_words.setStyle(TableStyle([("SPAN", (0, 1), (1, 1)), ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                                  ("TOPPADDING", (0, 0), (-1, -1), 1)]))
 
-    # --- Workflow card ------------------------------------------------------
-    flow = [
-        ("Created", f"{po.created_by_name or '-'}, {when(po.created_at)}" if po.created_at else None),
-        ("Submitted", when_time(po.submitted_at) if po.submitted_at else None),
-        ("Approved", f"{po.approved_by_name or '-'}, {when_time(po.approved_at)}" if po.approved_at else None),
-        ("Sent to Vendor", when_time(po.sent_at) if po.sent_at else None),
-        ("Acknowledged", when_time(po.acknowledged_at) if po.acknowledged_at else None),
-        ("Closed", when_time(po.closed_at) if po.closed_at else None),
-    ]
-    third = (inner - 4) / 3
-    flow_grid = Table([[field(*flow[i]) for i in range(0, 3)], [field(*flow[i]) for i in range(3, 6)]], colWidths=[third] * 3,
-                      style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                                        ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
-    story.append(KeepTogether(card([[heading("Workflow")], [flow_grid]], pad=10)))
+    terms_rows = [[_p("Terms & Conditions", label)]] + [[_p(f"{n}. {t}", small)] for n, t in enumerate(po.terms or [], start=1)]
+    terms = Table(terms_rows, colWidths=[width * 0.55 - 6])
+    terms.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 0), (-1, -1), 1),
+                               ("BOTTOMPADDING", (0, 0), (-1, -1), 1)]))
+    sign = Table([[_p(f"for {buyer_name.upper()}", _style("for", 8.5, BLACK, bold=True, align="right"))],
+                  [Spacer(1, 16 * mm)],
+                  [_p("Authorised Signatory", _style("auth", 8.5, BLACK, align="right"))]],
+                 colWidths=[width * 0.45])
+    sign.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), line_w, colors.black), ("RIGHTPADDING", (0, 0), (-1, -1), 3)]))
+    foot = Table([[terms, sign]], colWidths=[width * 0.55, width * 0.45])
+    foot.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                              ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
 
-    # --- Signature -----------------------------------------------------------
-    story.append(Spacer(1, 10 * mm))
-    story.append(Table(
-        [[_p(f"Prepared by: {po.created_by_name or '-'}", small),
-          _p(f"Authorised Signatory\n{company.get('name') or ''}", _style("sig", 8.5, "#474747", bold=True, align="right"))]],
-        colWidths=[width / 2, width / 2], style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]),
-    ))
-    if po.status in (POStatus.DRAFT, POStatus.PENDING_APPROVAL):
-        story.append(Spacer(1, 3 * mm))
-        story.append(_p(f"{po.status.replace('_', ' ').title()} - not valid for supply until approved.",
-                        _style("draft", 8.5, "#e11d48", bold=True)))
+    # One outer box around the whole voucher.
+    voucher_box = Table([[top], [items], [in_words], [foot]], colWidths=[width])
+    voucher_box.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), line_w, colors.black),
+        ("LINEBELOW", (0, 0), (-1, 1), line_w, colors.black),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+    ]))
 
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=A4, leftMargin=12 * mm, rightMargin=12 * mm, topMargin=12 * mm,
+                            bottomMargin=12 * mm, title=f"Purchase Order {po.po_number}")
+    story: list = [_p("Purchase Order", centred(_style("doc_title", 13, BLACK, bold=True))), Spacer(1, 3 * mm), voucher_box,
+                   Spacer(1, 2 * mm), _p("This is a Computer Generated Document", centred(_style("cgd", 8, BLACK)))]
     doc.build(story)
     return buffer.getvalue()
 

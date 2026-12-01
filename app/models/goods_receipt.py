@@ -17,6 +17,7 @@ Both postings go through the stock ledger.
 from datetime import datetime
 
 from sqlalchemy import (
+    Boolean,
     JSON,
     CheckConstraint,
     Column,
@@ -104,7 +105,11 @@ class GoodsReceiptLine(Base):
     po_item_id = Column(Integer, ForeignKey("purchase_order_item.id", ondelete="RESTRICT"), nullable=True, index=True)
     #: A customer return: the dispatch line the goods went out on.
     dispatch_line_id = Column(Integer, ForeignKey("dispatch_line.id", ondelete="RESTRICT"), nullable=True, index=True)
+    #: Empty on a non-stock line.
     sku = Column(String(100), nullable=False)
+    #: A PO line received but not stocked (an office or one-off purchase,
+    #: not in the catalogue): the PO counts it received; no stock moves.
+    non_stock = Column(Boolean, nullable=True, default=False)
     description = Column(String(300), nullable=True)
     uom = Column(String(30), nullable=True)
     qty_ordered = Column(QTY, nullable=True)

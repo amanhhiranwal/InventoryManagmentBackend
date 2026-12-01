@@ -184,11 +184,21 @@ try:
           scalar("select cast(company_id as text) from purchase_requisition where id = :i", i=po["requisition_id"]) == company["id"])
 
     print("\nThe normal chain from here")
+    pdf_url = f"/purchase-orders/{po['id']}/pdf"
+    for token, who in ((buyer, "the buyer"), (admin, "an admin")):
+        r = api("get", pdf_url, token)
+        check(f"refused: no PDF of a draft PO, even for {who}", r.status_code == 409 and "approved" in r.text, r.text[:160])
     r = api("post", f"/purchase-orders/{po['id']}/action", buyer, json={"action": "SUBMIT"})
     check("submitted for approval by amount", r.status_code == 200 and data(r)["status"] == "PENDING_APPROVAL", r.text[:200])
+    r = api("get", pdf_url, admin)
+    check("refused: no PDF while it awaits approval", r.status_code == 409, r.text[:160])
     with SessionLocal() as session:
         session.execute(text("update purchase_order set status = 'APPROVED' where id = :i"), {"i": po["id"]})
         session.commit()
+    for token, who in ((buyer, "the buyer"), (admin, "an admin")):
+        r = api("get", pdf_url, token)
+        check(f"once approved, the PDF downloads for {who}", r.status_code == 200 and r.content[:4] == b"%PDF",
+              str(r.status_code))
     r = api("get", "/grn/purchase-orders", admin, params={"warehouse_id": warehouse["id"], "search": po["po_number"]})
     check("once approved, the company's warehouse can receive against it",
           r.status_code == 200 and [p["id"] for p in data(r)] == [po["id"]], r.text[:200])

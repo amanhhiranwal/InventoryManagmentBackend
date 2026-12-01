@@ -182,8 +182,8 @@ def add_accepted_to_catalogue(grn, db: Session, undo: list) -> list:
 
     for line in grn.lines:
         accepted = Decimal(line.qty_accepted or 0)
-        if accepted <= 0:
-            continue
+        if accepted <= 0 or line.non_stock:
+            continue  # nothing accepted, or not a stocked product
         model = {"$regex": f"^{re.escape(line.sku)}$", "$options": "i"}
         scope = {"attributes.model_number": model, "company_id": {"$in": [company_id, None]}}
         template = items.find_one({**scope}, sort=[("company_id", -1)])

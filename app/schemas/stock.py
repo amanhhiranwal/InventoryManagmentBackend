@@ -52,13 +52,32 @@ class GrnLine(BaseModel):
     po_item_id: int | None = None
     #: A customer return: the dispatch line the goods went out on.
     dispatch_line_id: int | None = None
-    sku: str = Field(..., min_length=1, max_length=100)
+    #: Required, except on a non-stock line.
+    sku: str | None = Field(default=None, max_length=100)
+    #: A PO line received but not stocked (not in the catalogue).
+    non_stock: bool = False
     description: str | None = Field(default=None, max_length=300)
     uom: str | None = Field(default=None, max_length=30)
     qty_ordered: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=3)
     qty_received: Decimal = Field(..., gt=0, max_digits=14, decimal_places=3)
     unit_cost: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=2)
     remarks: str | None = Field(default=None, max_length=500)
+
+
+class CatalogueProductCreate(BaseModel):
+    """A product added to the catalogue from a Stock In line it was missing for."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    warehouse_id: UUID
+    name: str = Field(..., min_length=2, max_length=200)
+    #: Left out: made from the name.
+    sku: str | None = Field(default=None, max_length=100)
+    unit: str = Field(default="Nos", min_length=1, max_length=30)
+    hsn: str | None = Field(default=None, max_length=20)
+    #: One of Masters > Category Group; left out, General.
+    category: str | None = Field(default=None, max_length=100)
+    specification: str | None = Field(default=None, max_length=500)
 
 
 class GrnSave(BaseModel):

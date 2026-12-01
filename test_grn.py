@@ -378,8 +378,82 @@ try:
     check("the letterhead is the GRN's company", api("get", f"/grn/{first['id']}", keeper).json()["letterhead"]["company_name"] == f"GRN Test A {TAG}")
     mismatches = [m for m in data(api("get", "/stock/reconcile", admin)) if m["company_id"] in company_ids]
     check("balances agree with the ledger after all of it", mismatches == [], str(mismatches))
+
+    print("\nA PO line that is not in the catalogue")
+    po_c, (item_chairs, item_desk) = make_po(a, [(None, 3, 4000), (None, 2, 9000)])
+    with SessionLocal() as s_:
+        s_.execute(text("update purchase_order_item set product_name = 'Office chair' where id = :i"), {"i": item_chairs})
+        s_.execute(text("update purchase_order_item set product_name = 'Standing desk' where id = :i"), {"i": item_desk})
+        s_.commit()
+
+    def po_c_grn(token, lines, **extra):
+        return api("post", "/grn/", token, json={"warehouse_id": wa["id"], "receipt_type": "PURCHASE",
+                                                "purchase_order_id": po_c, "lines": lines, **extra})
+
+    r = po_c_grn(keeper, [{"po_item_id": item_chairs, "qty_received": 3}])
+    check("a line with no product is refused, saying what to do", r.status_code == 400 and "non-stock" in r.text, r.text[:160])
+    r = api("post", "/grn/", keeper, json={"warehouse_id": wa["id"], "receipt_type": "OTHER", "supplier_name": "X",
+                                          "lines": [{"non_stock": True, "qty_received": 1}]})
+    check("only a PO line can be received as non-stock", r.status_code == 400 and "purchase order line" in r.text, r.text[:160])
+
+    print("\nAdd it to the catalogue")
+    body = {"warehouse_id": wa["id"], "name": "Standing desk", "unit": "Nos", "hsn": "94033090"}
+    r = api("post", "/grn/catalogue-products", inspector, json=body)
+    check("refused: no permission to record a GRN", r.status_code == 403, str(r.status_code))
+    r = api("post", "/grn/catalogue-products", keeper_b, json={**body, "warehouse_id": wa["id"]})
+    check("refused: a warehouse the storekeeper does not work in", r.status_code == 404, str(r.status_code))
+    r = api("post", "/grn/catalogue-products", keeper, json={**body, "category": "No Such Group"})
+    check("refused: a category that is not a Category Group", r.status_code == 400, r.text[:160])
+    r = api("post", "/grn/catalogue-products", keeper, json=body)
+    desk_sku = data(r).get("sku") if r.status_code == 200 else None
+    check("the storekeeper adds it, with a SKU made from the name", r.status_code == 200 and desk_sku.startswith("STANDING-DESK-"), r.text[:160])
+    r = api("post", "/grn/catalogue-products", keeper, json={**body, "sku": desk_sku})
+    check("refused: a SKU already in the catalogue", r.status_code == 409, str(r.status_code))
+    on_page = [p_ for p_ in data(api("get", "/stock/catalogue", keeper, params={"warehouse_id": wa["id"], "search": desk_sku}))]
+    check("it is on the warehouse's catalogue", [p_["sku"] for p_ in on_page] == [desk_sku], str(on_page)[:160])
+
+    print("\nOne line stocked, one not")
+    r = po_c_grn(keeper, [{"po_item_id": item_desk, "sku": desk_sku, "qty_received": 2},
+                          {"po_item_id": item_chairs, "non_stock": True, "qty_received": 3}])
+    mixed = data(r)
+    check("a GRN can mix a stocked line and a non-stock one", r.status_code == 200
+          and [ln["non_stock"] for ln in mixed["lines"]] == [False, True] and mixed["lines"][1]["sku"] is None
+          and mixed["lines"][1]["description"] == "Office chair", r.text[:200])
+    api("post", f"/grn/{mixed['id']}/submit", keeper)
+    r = api("post", f"/grn/{mixed['id']}/receive", inspector)
+    check("posting the receipt sends only the stocked line to QC", r.status_code == 200 and data(r)["status"] == "QC_PENDING"
+          and on_hand(keeper, wa["id"], desk_sku, "QUARANTINE") == 2, r.text[:160])
+    status_c = po_state(po_c)[0]
+    received_c = sorted(float(q) for (q,) in sql("select received_quantity from purchase_order_item where purchase_order_id = :p",
+                                                   p=po_c).all())
+    check("the PO counts both lines received", status_c == "FULLY_RECEIVED" and received_c == [2.0, 3.0], f"{status_c} {received_c}")
+    desk_line = data(r)["lines"][0]["id"]
+    r = api("post", f"/grn/{mixed['id']}/inspect", inspector, json={"lines": [{"line_id": desk_line, "qty_accepted": 2, "qty_rejected": 0}]})
+    check("QC needs only the stocked line", r.status_code == 200 and data(r)["status"] == "POSTED", r.text[:160])
+    check("the desks are in stock, the chairs moved no stock",
+          on_hand(keeper, wa["id"], desk_sku) == 2 and scalar(
+              "select count(*) from inventory_ledger where source_doc_id = :d and sku = ''", d=str(mixed["id"])) == 0)
+
+    print("\nOnly non-stock lines")
+    po_d, (item_paper,) = make_po(a, [(None, 5, 300)])
+    r = api("post", "/grn/", keeper, json={"warehouse_id": wa["id"], "receipt_type": "PURCHASE", "purchase_order_id": po_d,
+                                          "lines": [{"po_item_id": item_paper, "non_stock": True, "qty_received": 5}]})
+    only = data(r)
+    api("post", f"/grn/{only['id']}/submit", keeper)
+    r = api("post", f"/grn/{only['id']}/receive", inspector)
+    check("a receipt of only non-stock lines is done on posting, with no QC", r.status_code == 200
+          and data(r)["status"] == "POSTED" and ledger_rows(only["id"]) == 0 and po_state(po_d)[0] == "FULLY_RECEIVED", r.text[:200])
+    r = api("post", "/stock/vendor-returns", admin, json={
+        "warehouse_id": wa["id"], "grn_id": only["id"],
+        "lines": [{"grn_line_id": only["lines"][0]["id"], "quantity": 1, "stock_status": "UNRESTRICTED"}]})
+    check("refused: a non-stock line cannot be returned out of stock", r.status_code == 400 and "non-stock" in r.text, r.text[:160])
+    check("and nothing was drafted for it", scalar(
+        "select count(*) from stock_document_line where grn_line_id = :l", l=only["lines"][0]["id"]) == 0)
+    mismatches = [m for m in data(api("get", "/stock/reconcile", admin)) if m["company_id"] in company_ids]
+    check("balances still agree with the ledger", mismatches == [], str(mismatches))
 finally:
     InventoryService.items_col.delete_many({"grn_test_tag": TAG})
+    InventoryService.items_col.delete_many({"created_from": "stock_in", "company_id": {"$in": company_ids}})
     session = SessionLocal()
     for cid in company_ids:
         session.execute(text("delete from stock_serial where company_id = :c"), {"c": cid})

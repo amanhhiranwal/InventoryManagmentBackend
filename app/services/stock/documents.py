@@ -251,6 +251,10 @@ class StockDocumentService:
             source = grn_lines.get(raw.grn_line_id)
             if source is None:
                 raise HTTPException(status_code=400, detail=f"Line {index}: pick a line of GRN {grn.grn_number}.")
+            if source.non_stock:
+                # Never entered stock, so it cannot go back out of it.
+                raise HTTPException(status_code=400, detail=f"Line {index}: {source.description or 'this line'} was received as non-stock; "
+                                                            "there is no stock of it to return.")
             status = (raw.stock_status or REJECTED).upper()
             received = {REJECTED: source.qty_rejected, BLOCKED: source.qty_damaged, UNRESTRICTED: source.qty_accepted}.get(status)
             if received is None:

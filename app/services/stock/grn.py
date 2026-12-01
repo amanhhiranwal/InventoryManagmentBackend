@@ -17,6 +17,7 @@ a lock on the PO, when it is posted - so two GRNs against the same PO line
 cannot both take its last units.
 """
 
+import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
@@ -157,7 +158,8 @@ def grn_dict(grn: GoodsReceipt, db: Session, names=None) -> dict:
             "line_no": line.line_no,
             "po_item_id": line.po_item_id,
             "dispatch_line_id": line.dispatch_line_id,
-            "sku": line.sku,
+            "sku": line.sku or None,
+            "non_stock": bool(line.non_stock),
             "description": line.description,
             "uom": line.uom,
             "qty_ordered": float(line.qty_ordered) if line.qty_ordered is not None else None,
@@ -407,12 +409,20 @@ class GoodsReceiptService:
         seen_items = set()
         for index, raw in enumerate(payload.lines, start=1):
             label = f"Line {index}"
-            sku = (raw.sku or "").strip().upper()
-            if not sku:
-                raise HTTPException(status_code=400, detail=f"{label}: choose the product from the catalogue.")
-            product = catalogue_product(sku, str(warehouse.company_id))
-            if product is None:
-                raise HTTPException(status_code=400, detail=f"{label}: {sku} is not in this company's product catalogue.")
+            non_stock = bool(raw.non_stock)
+            if non_stock:
+                # Received against its PO, never stocked: no catalogue product.
+                if payload.receipt_type != GRN_PURCHASE or not raw.po_item_id:
+                    raise HTTPException(status_code=400, detail=f"{label}: only a purchase order line can be received as non-stock.")
+                sku, product = "", {}
+            else:
+                sku = (raw.sku or "").strip().upper()
+                if not sku:
+                    raise HTTPException(status_code=400, detail=f"{label}: choose the product from the catalogue, or receive it as non-stock.")
+                product = catalogue_product(sku, str(warehouse.company_id))
+                if product is None:
+                    raise HTTPException(status_code=400, detail=f"{label}: {sku} is not in this company's product catalogue.")
+            po_name = None
 
             received = _dec(raw.qty_received, f"{label} quantity received")
             ordered = None
@@ -432,6 +442,7 @@ class GoodsReceiptService:
                         detail=f"{label}: {received.normalize()} received but only {open_qty.normalize()} is still to come on {po.po_number}.",
                     )
                 ordered = Decimal(str(item.quantity or 0))
+                po_name = item.product_name
                 if unit_cost is None:
                     unit_cost = Decimal(str(item.unit_rate or 0))
             elif dispatch is not None:
@@ -455,7 +466,8 @@ class GoodsReceiptService:
                 po_item_id=raw.po_item_id if po is not None else None,
                 dispatch_line_id=raw.dispatch_line_id if dispatch is not None else None,
                 sku=sku,
-                description=(raw.description or product.get("name") or "").strip()[:300] or None,
+                non_stock=non_stock,
+                description=(raw.description or product.get("name") or po_name or "").strip()[:300] or None,
                 uom=(raw.uom or (product.get("attributes") or {}).get("unit") or None),
                 qty_ordered=ordered,
                 qty_received=received,
@@ -466,6 +478,54 @@ class GoodsReceiptService:
         grn.lines.clear()
         db.flush()
         grn.lines.extend(lines)
+
+    @staticmethod
+    def add_catalogue_product(payload, current_user: dict, db: Session) -> dict:
+        """A product added to the warehouse company's catalogue, for a PO line
+        that was bought without one, so it can be received into stock. The
+        SKU must be new; the category one of Masters > Category Group."""
+
+        import uuid as _uuid
+
+        from app.models.category_group import CategoryGroup
+        from app.services.inventory_service import InventoryService
+
+        warehouse = CompanyScopeService.assert_warehouse_allowed(current_user, payload.warehouse_id, db)
+        company_id = str(warehouse.company_id)
+
+        groups = [g for (g,) in db.query(CategoryGroup.name).all()]
+        category = (payload.category or "").strip() or ("General" if "General" in groups else (groups[0] if groups else None))
+        if category not in groups:
+            raise HTTPException(status_code=400, detail="Choose a category from Masters > Category Group.")
+
+        sku = (payload.sku or "").strip().upper()
+        if not sku:
+            stem = re.sub(r"[^A-Z0-9]+", "-", payload.name.upper()).strip("-")[:40] or "ITEM"
+            sku = f"{stem}-{_uuid.uuid4().hex[:4].upper()}"
+        if catalogue_product(sku, company_id) is not None:
+            raise HTTPException(status_code=409, detail=f"{sku} is already in the catalogue: pick it instead.")
+
+        user_id, name = actor(current_user, db)
+        InventoryService.items_col.insert_one({
+            "name": payload.name.strip(),
+            "serial_number": "",
+            "product_type_code": "GEN",
+            "category": category,
+            "company_id": company_id,
+            "attributes": {
+                "model_number": sku,
+                "specification": (payload.specification or "").strip(),
+                "hsn_code": (payload.hsn or "").strip() or None,
+                "unit": payload.unit.strip(),
+                "instock": 0,
+            },
+            # Where it came from, for anyone tidying the catalogue later.
+            "created_from": "stock_in",
+            "created_by": str(user_id) if user_id else None,
+            "created_by_name": name,
+            "created_at": datetime.utcnow(),
+        })
+        return {"sku": sku, "name": payload.name.strip(), "unit": payload.unit.strip(), "category": category}
 
     @staticmethod
     def create(payload, current_user: dict, db: Session) -> dict:
@@ -601,6 +661,10 @@ class GoodsReceiptService:
                     )
                 item.received_quantity = float(Decimal(str(item.received_quantity or 0)) + received)
 
+            if line.non_stock:
+                # Counted as received in full; nothing enters stock or QC.
+                line.qty_accepted, line.qty_rejected, line.qty_damaged = received, Decimal(0), Decimal(0)
+                continue
             movements.append(posting.Movement(
                 company_id=grn.company_id, warehouse_id=grn.warehouse_id, bin_id=bins["QC"].id,
                 sku=line.sku, product_name=line.description, stock_status=QUARANTINE,
@@ -610,18 +674,19 @@ class GoodsReceiptService:
 
         user_id, name = actor(current_user, db)
         try:
-            posting.post(db, posting.Posting(
-                source_doc_type="GRN",
-                source_doc_id=str(grn.id),
-                source_doc_number=grn.grn_number,
-                movement_date=grn.receipt_date,
-                movements=movements,
-                created_by=str(grn.received_by) if grn.received_by else None,
-                created_by_name=grn.received_by_name,
-                approved_by=str(user_id) if user_id else None,
-                approved_by_name=name,
-                remarks=f"GRN {grn.grn_number} from {grn.supplier_name}: received into quarantine",
-            ))
+            if movements:
+                posting.post(db, posting.Posting(
+                    source_doc_type="GRN",
+                    source_doc_id=str(grn.id),
+                    source_doc_number=grn.grn_number,
+                    movement_date=grn.receipt_date,
+                    movements=movements,
+                    created_by=str(grn.received_by) if grn.received_by else None,
+                    created_by_name=grn.received_by_name,
+                    approved_by=str(user_id) if user_id else None,
+                    approved_by_name=name,
+                    remarks=f"GRN {grn.grn_number} from {grn.supplier_name}: received into quarantine",
+                ))
         except HTTPException:
             db.rollback()
             raise
@@ -630,10 +695,16 @@ class GoodsReceiptService:
             done = all(Decimal(str(i.received_quantity or 0)) >= Decimal(str(i.quantity or 0)) for i in po_items.values())
             po.status = POStatus.FULLY_RECEIVED if done else POStatus.PARTIALLY_RECEIVED
 
-        grn.status = GRN_QC_PENDING
         grn.receipt_posted_by = user_id
         grn.receipt_posted_by_name = name
         grn.receipt_posted_at = datetime.utcnow()
+        if movements:
+            grn.status = GRN_QC_PENDING
+        else:
+            # Only non-stock lines: nothing to inspect, the receipt is done.
+            grn.status = GRN_POSTED
+            grn.inspected_by, grn.inspected_by_name = user_id, name
+            grn.posted_at = datetime.utcnow()
         db.commit()
         db.refresh(grn)
         return grn_dict(grn, db)
@@ -654,14 +725,15 @@ class GoodsReceiptService:
             raise HTTPException(status_code=409, detail="Post the receipt into quarantine before the quality check.")
 
         decisions = {d.line_id: d for d in payload.lines}
-        missing = [line.line_no for line in grn.lines if line.id not in decisions]
+        stocked = [line for line in grn.lines if not line.non_stock]
+        missing = [line.line_no for line in stocked if line.id not in decisions]
         if missing:
             raise HTTPException(status_code=400, detail=f"Record the quality check for line(s) {', '.join(map(str, missing))}.")
 
         bins = GoodsReceiptService._bins(grn, db)
         movements = []
 
-        for line in grn.lines:
+        for line in stocked:
             label = f"Line {line.line_no}"
             decision = decisions[line.id]
             received = Decimal(line.qty_received)

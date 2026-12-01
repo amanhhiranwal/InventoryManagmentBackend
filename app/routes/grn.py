@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.stock import APPROVE_GRN, CREATE_GRN, POST_GRN, VIEW_GRN
 from app.database.dependencies import get_db
 from app.middleware.permission_middleware import require_permission
-from app.schemas.stock import CancelRequest, GrnInspect, GrnSave
+from app.schemas.stock import CancelRequest, CatalogueProductCreate, GrnInspect, GrnSave
 from app.services.stock.grn import GoodsReceiptService
 
 router = APIRouter(prefix="/grn", tags=["Stock In"])
@@ -92,6 +92,17 @@ def download_grn_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{grn_pdf.filename(grn)}"'},
     )
+
+
+@router.post("/catalogue-products")
+def add_catalogue_product(
+    request: CatalogueProductCreate,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission(CREATE_GRN)),
+):
+    """A PO line's product added to the catalogue, so it can be received into stock."""
+    product = GoodsReceiptService.add_catalogue_product(request, current_user, db)
+    return {"success": True, "message": f"{product['name']} added to the catalogue as {product['sku']}.", "data": product}
 
 
 @router.post("/")
