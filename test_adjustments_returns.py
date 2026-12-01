@@ -205,6 +205,30 @@ try:
     r = api("post", f"/stock/vendor-returns/{ret['id']}/approve", manager)
     check("it cannot be posted twice", r.status_code == 409, str(r.status_code))
 
+    print("\nStock Out: Returned to Vendors and Written Off")
+    r = api("get", "/stock/out/returned", admin, params={"search": ret["doc_number"]})
+    returned = r.json().get("data", [])
+    check("the return is listed under Returned to Vendors, a row per line",
+          r.status_code == 200 and len(returned) == 2 and {x["stock_status"] for x in returned} == {"REJECTED", "BLOCKED"}
+          and all(x["status"] == "POSTED" and x["supplier_name"] == "Vendor X" for x in returned), r.text[:200])
+    r = api("get", "/stock/out/written_off", admin, params={"search": out["doc_number"]})
+    written = r.json().get("data", [])
+    check("the damage write-off is listed under Written Off, with its reason",
+          r.status_code == 200 and len(written) == 1 and written[0]["reason_code"] == "DAMAGE" and written[0]["quantity"] == 1,
+          r.text[:200])
+    check("the found stock (an adjustment in) is not under Written Off",
+          api("get", "/stock/out/written_off", admin, params={"search": found["doc_number"]}).json().get("total") == 0)
+    summary = r.json().get("summary") or {}
+    check("the figures count posted write-offs", summary.get("units", 0) >= 1 and summary.get("documents", 0) >= 1
+          and summary.get("lines", 0) >= summary.get("documents", 0) and summary.get("top_reason"), str(summary))
+    ret_summary = api("get", "/stock/out/returned", admin).json().get("summary") or {}
+    check("the return's two lines are counted as lines, in one document",
+          ret_summary.get("lines", 0) - ret_summary.get("documents", 0) >= 1, str(ret_summary))
+    check("refused: someone without stock_out.read",
+          api("get", "/stock/out/returned", keeper).status_code == 403)
+    check("refused: an unknown view", api("get", "/stock/out/everything", admin).status_code == 400)
+    check("refused: an unknown stage", api("get", "/stock/out/returned", admin, params={"stage": "all"}).status_code == 400)
+
     print("\nScope")
     r = api("post", "/stock/adjustments", keeper, json={"warehouse_id": wb["id"], "direction": "IN", "reason_code": "FOUND",
                                                         "lines": [{"sku": SKU, "quantity": 1}]})

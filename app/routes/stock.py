@@ -183,6 +183,25 @@ _document_routes("vendor-returns", VENDOR_RETURN_DOC, "Vendor return")
 # ----------------------------------------------------------------------
 # Reports and the inventory overview
 # ----------------------------------------------------------------------
+@router.get("/out/{kind}")
+def stock_out_report(
+    kind: str,
+    stage: str = "out",
+    search: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("stock_out.read")),
+):
+    """Stock Out's Returned to Vendors and Written Off views: what left, or
+    is waiting to, with the figures across the top. Same permission as
+    Issued Units."""
+    from app.services.stock.stock_out import report
+
+    result = report(kind, current_user, db, stage=stage, search=search, page=page, size=size)
+    return {"success": True, "data": result.pop("rows"), **result}
+
+
 @router.get("/overview")
 def stock_overview(
     company_id: Optional[str] = None,
