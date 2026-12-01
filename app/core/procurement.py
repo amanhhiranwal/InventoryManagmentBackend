@@ -140,7 +140,8 @@ DEFAULT_APPROVAL_MATRIX = [
             ApprovalStep.REPORTING_MANAGER,
             ApprovalStep.DEPARTMENT_HEAD,
             ApprovalStep.FINANCE,
-            ApprovalStep.DIRECTOR,
+            # The founder signs off the largest orders (was the Director).
+            f"{ApprovalStep.ROLE_PREFIX}Founder",
         ],
     },
 ]

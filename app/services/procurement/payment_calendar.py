@@ -126,6 +126,10 @@ def calendar(current_user: dict, db: Session, *, start: str | None = None, end: 
             "returned_reason": payment.returned_reason,
             "returned_by_name": payment.returned_by_name,
             "paid_by_name": payment.paid_by_name,
+            "paid_reference": payment.paid_reference,
+            "paid_on": payment.paid_on.isoformat() if payment.paid_on else None,
+            "proof": payment.proof or [],
+            "remarks": payment.remarks,
         })
 
     weeks: dict[str, dict] = {}

@@ -13,6 +13,7 @@ made exactly as the screens would make it:
     Kiran Buyer        Procurement      works the procurement desk
     Neha Procurement   Procurement Head approves vendors, keeps the matrix
     Anita Accounts     Accounts         approves and pays instalments
+    Vikram Founder     Founder          the Founder step, above the top band
 
   Three approved demo vendors, and five requisitions, one at each stage:
     1. a draft Ravi has not sent yet
@@ -57,10 +58,14 @@ IN_TEN_DAYS = (date.today() + timedelta(days=10)).isoformat()
 
 #: key: (first name, last name, role, reports to key, employee id)
 CAST = {
-    "head": ("Sunil", "Head (Demo)", "Employee", None, "DEMO-001"),
+    # Listed top down: each person's manager is created before them.
+    # Reporting line: Ravi -> Meera -> Sunil -> Priya (Finance) -> Vikram
+    # (Founder), so a PO's Finance and Founder steps each go to one person.
+    "founder": ("Vikram", "Founder (Demo)", "Founder", None, "DEMO-010"),
+    "finance": ("Priya", "Finance (Demo)", "Finance", "founder", "DEMO-004"),
+    "head": ("Sunil", "Head (Demo)", "Employee", "finance", "DEMO-001"),
     "manager": ("Meera", "Manager (Demo)", "Employee", "head", "DEMO-002"),
     "employee": ("Ravi", "Employee (Demo)", "Employee", "manager", "DEMO-003"),
-    "finance": ("Priya", "Finance (Demo)", "Finance", None, "DEMO-004"),
     "director": ("Arvind", "Director (Demo)", "Director", None, "DEMO-005"),
     "buyer": ("Kiran", "Buyer (Demo)", "Procurement", None, "DEMO-006"),
     "proc_head": ("Neha", "Procurement (Demo)", "Procurement Head", None, "DEMO-007"),
@@ -307,7 +312,7 @@ def full_flow():
 
     if not InventoryService.items_col.find_one({"attributes.model_number": FLOW_SKU}):
         InventoryService.items_col.insert_one({
-            "name": FLOW_PRODUCT, "serial_number": "", "product_type_code": "DEMO", "category": "IT",
+            "name": FLOW_PRODUCT, "serial_number": "", "product_type_code": "DEMO", "category": "Hardware Solutions",
             "company_id": str(company["id"]), "procurement_demo": True,
             "attributes": {"model_number": FLOW_SKU, "specification": "Wireless keyboard and mouse", "unit": "Nos", "instock": 0},
         })

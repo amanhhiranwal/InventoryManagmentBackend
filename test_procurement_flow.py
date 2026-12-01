@@ -615,8 +615,8 @@ try:
     _db = _Session()
     bands = _masters.steps_for_amount(big_po["grand_total"], _db)
     _db.close()
-    check("above the top band: manager, department head, finance, director",
-          bands == ["REPORTING_MANAGER", "DEPARTMENT_HEAD", "FINANCE", "DIRECTOR"], str(bands))
+    check("above the top band: manager, department head, finance, founder",
+          bands == ["REPORTING_MANAGER", "DEPARTMENT_HEAD", "FINANCE", "ROLE:Founder"], str(bands))
     r = api("post", f"/purchase-orders/{big_po['id']}/action", admin, json={"action": "SUBMIT"})
     if r.status_code == 409:
         # A step nobody holds falls to the super admins - but the only one

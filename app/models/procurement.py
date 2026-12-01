@@ -131,6 +131,13 @@ class Vendor(Base):
 
     payment_terms = Column(String(300), nullable=True)
     credit_days = Column(Integer, nullable=True)
+    #: The usual terms as chosen on the vendor form (the same choices as a
+    #: PO's): ADVANCE_100 / ADVANCE_DELIVERY / ADVANCE_CREDIT / CREDIT_100,
+    #: so a new PO to this vendor starts from them. payment_terms keeps the
+    #: wording; older vendors have the wording only.
+    payment_term_type = Column(String(30), nullable=True)
+    advance_percent = Column(Float, nullable=True)
+    payment_mode = Column(String(20), nullable=True)
     freight_terms = Column(String(300), nullable=True)
     lead_time_days = Column(Integer, nullable=True)
     warranty_terms = Column(String(300), nullable=True)
@@ -617,6 +624,11 @@ class PurchaseOrderPayment(Base):
     paid_at = Column(DateTime, nullable=True)
     paid_by = Column(UUID(as_uuid=True), nullable=True)
     paid_by_name = Column(String(200), nullable=True)
+    #: What accounts record on marking it paid: the UTR or cheque the money
+    #: actually went by, the day it went, and the proof (bank advice, etc.).
+    paid_reference = Column(String(150), nullable=True)
+    paid_on = Column(Date, nullable=True)
+    proof = Column(JSON, nullable=True)
     remarks = Column(String(500), nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=True)

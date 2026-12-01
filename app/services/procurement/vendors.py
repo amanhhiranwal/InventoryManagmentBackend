@@ -112,8 +112,20 @@ def _apply(vendor: Vendor, payload: dict) -> None:
     vendor.micr = micr
     vendor.product_categories = _list_of(payload.get("product_categories"))
     vendor.brands = _list_of(payload.get("brands"))
-    vendor.payment_terms = text(payload.get("payment_terms"), 300)
-    vendor.credit_days = whole(payload.get("credit_days"), "Credit days")
+    if payload.get("payment_term_type"):
+        # Chosen as on a PO: checked the same way, with the same wording.
+        from app.services.procurement.purchase_orders import _payment_terms
+
+        terms = _payment_terms(payload)
+        vendor.payment_term_type = terms["payment_term_type"]
+        vendor.advance_percent = terms["advance_percent"]
+        vendor.credit_days = terms["credit_days"]
+        vendor.payment_mode = terms["payment_mode"]
+        vendor.payment_terms = terms["payment_terms"]
+    else:
+        vendor.payment_term_type = vendor.advance_percent = vendor.payment_mode = None
+        vendor.payment_terms = text(payload.get("payment_terms"), 300)
+        vendor.credit_days = whole(payload.get("credit_days"), "Credit days")
     vendor.freight_terms = text(payload.get("freight_terms"), 300)
     vendor.lead_time_days = whole(payload.get("lead_time_days"), "Delivery lead time")
     vendor.warranty_terms = text(payload.get("warranty_terms"), 300)
@@ -300,6 +312,9 @@ def serialize(vendor: Vendor, db: Session, *, full: bool = False) -> dict:
         "brands": vendor.brands or [],
         "payment_terms": vendor.payment_terms,
         "credit_days": vendor.credit_days,
+        "payment_term_type": vendor.payment_term_type,
+        "advance_percent": vendor.advance_percent,
+        "payment_mode": vendor.payment_mode,
         "freight_terms": vendor.freight_terms,
         "lead_time_days": vendor.lead_time_days,
         "warranty_terms": vendor.warranty_terms,
@@ -365,4 +380,37 @@ def list_vendors(db: Session, *, search: str | None = None, status: str | None =
         "data": [serialize(v, db) for v in rows[start:start + size]],
         "total": total,
         "counts": counts,
+        "summary": summary(db),
+    }
+
+
+def summary(db: Session) -> dict:
+    """The KPI row over Vendors, across every vendor (not the page on
+    screen): how many can be bought from, what waits on verification, what
+    is stopped, whose papers are missing, and what is being bought."""
+
+    from app.core.procurement import POStatus
+    from app.models.procurement import PurchaseOrder
+
+    vendors = db.query(Vendor.status, Vendor.documents).all()
+    usable = sum(1 for status, _ in vendors if status in VendorStatus.USABLE)
+    waiting = sum(1 for status, _ in vendors if status in (VendorStatus.DRAFT, VendorStatus.PENDING_VERIFICATION))
+    stopped = sum(1 for status, _ in vendors if status in (VendorStatus.ON_HOLD, VendorStatus.BLOCKED))
+    # GST, PAN and bank proof are what verification needs.
+    missing = sum(1 for _, docs in vendors if not all((docs or {}).get(k) for k in ("gst", "pan", "bank")))
+    live = (POStatus.APPROVED, POStatus.SENT, POStatus.ACKNOWLEDGED, POStatus.PARTIALLY_RECEIVED,
+            POStatus.FULLY_RECEIVED, POStatus.CLOSED)
+    spend, buying_from = (
+        db.query(func.coalesce(func.sum(PurchaseOrder.grand_total), 0), func.count(func.distinct(PurchaseOrder.vendor_id)))
+        .filter(PurchaseOrder.status.in_(live))
+        .one()
+    )
+    return {
+        "total": len(vendors),
+        "usable": usable,
+        "waiting": waiting,
+        "stopped": stopped,
+        "documents_missing": missing,
+        "spend": float(spend),
+        "buying_from": int(buying_from),
     }

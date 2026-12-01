@@ -78,6 +78,16 @@ REICONED_DEFAULTS = {
 #: by a longer way round.
 RETIRED_DEFAULT_MENUS = {"Fulfilment", "Order Tracking"}
 
+#: A default child retired from one heading only, when the same title and
+#: path stay under another: (heading, title, path).
+RETIRED_DEFAULT_CHILDREN_UNDER = {
+    # Accounts see the calendar as a view of Payment Approvals now; it stays
+    # under Procurement.
+    ("Accounts", "Payment Calendar", "/procurement/payment-calendar"),
+    # And for procurement, a view of Purchase Orders.
+    ("Procurement", "Payment Calendar", "/procurement/payment-calendar"),
+}
+
 #: The same, for a menu that sits under another one. Matched on title and
 #: path together, so a heading somebody made themselves is never swept up.
 RETIRED_DEFAULT_CHILDREN = {
@@ -240,9 +250,10 @@ DEFAULT_MENUS_DATA = [
     "order_index": 9,
     "children": [
       {"title": "Accounts Desk", "icon": "LuWallet", "path": "/fulfilment/accounts", "permission_key": "payment_desk.read", "order_index": 1},
-      # The same page as under Procurement: accounts approve and pay the
-      # instalments procurement submit.
-      {"title": "Payment Calendar", "icon": "LuCalendarDays", "path": "/procurement/payment-calendar", "permission_key": "purchase_order.pay", "order_index": 2},
+      # Accounts' own queue of the PO instalments procurement submit: approve
+      # or return them, then mark them paid, as a list or on a calendar. Not
+      # mixed with sales approvals.
+      {"title": "Payment Approvals", "icon": "LuBadgeCheck", "path": "/accounts/payment-approvals", "permission_key": "purchase_order.pay", "order_index": 2},
     ]
   },
   {
@@ -339,8 +350,7 @@ DEFAULT_MENUS_DATA = [
       {"title": "Procurement Desk", "icon": "LuBriefcase", "path": "/procurement/desk", "permission_key": "procurement.read", "order_index": 2},
       {"title": "Purchase Orders", "icon": "LuFileCheck", "path": "/procurement/purchase-orders", "permission_key": "purchase_order.read", "order_index": 3},
       {"title": "Vendors", "icon": "LuStore", "path": "/procurement/vendors", "permission_key": "vendor.read", "order_index": 4},
-      # Every approved PO's instalments by week, for whoever pays them.
-      {"title": "Payment Calendar", "icon": "LuCalendarDays", "path": "/procurement/payment-calendar", "permission_key": "purchase_order.read", "order_index": 5},
+      # The Payment Calendar is the Calendar view of Purchase Orders.
     ]
   },
 ]
@@ -490,6 +500,7 @@ class MenuService:
         # Defaults withdrawn before anyone could have arranged them. Matched
         # on the title and on the path the default shipped with, so a menu
         # somebody built themselves is never swept up.
+        headings = {row.id: row.title for row in rows if row.parent_id is None}
         retired = duplicates + [
             row
             for row in rows
@@ -501,6 +512,11 @@ class MenuService:
             for row in rows
             if row.parent_id is not None
             and (row.title, row.path or "") in RETIRED_DEFAULT_CHILDREN
+        ] + [
+            row
+            for row in rows
+            if row.parent_id is not None
+            and (headings.get(row.parent_id), row.title, row.path or "") in RETIRED_DEFAULT_CHILDREN_UNDER
         ]
 
         for row in retired:

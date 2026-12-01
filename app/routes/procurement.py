@@ -559,6 +559,20 @@ def purchase_order_catalogue(company_id: str, search: str | None = None, db: Ses
     return _ok(purchase_orders.catalogue(company_id, search, current_user, db))
 
 
+@router.get("/purchase-orders/requisitions")
+def purchase_order_requisitions(db: Session = Depends(get_db),
+                                current_user=Depends(require_permission("purchase_order.manage"))):
+    """Approved desk requisitions with lines still to order, for New Purchase Order."""
+    return _ok(purchase_orders.requisition_options(current_user, db))
+
+
+@router.get("/purchase-orders/requisitions/{pr_id}")
+def purchase_order_requisition_prefill(pr_id: int, db: Session = Depends(get_db),
+                                       current_user=Depends(require_permission("purchase_order.manage"))):
+    """A requisition's details, open lines and vendors' quotations, to fill the form."""
+    return _ok(purchase_orders.requisition_prefill(pr_id, current_user, db))
+
+
 @router.post("/purchase-orders/direct")
 def create_direct_purchase_order(payload: Body, db: Session = Depends(get_db),
                                  current_user=Depends(require_permission("purchase_order.manage"))):
@@ -620,6 +634,13 @@ def update_payment(po_id: int, payment_id: int, payload: Body, db: Session = Dep
     return _ok(purchase_orders.serialize(po, db, current_user=current_user), "Payment details saved.")
 
 
+@router.get("/purchase-orders/{po_id}/payments/{payment_id}")
+def get_payment(po_id: int, payment_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """One instalment in full, with its PO, the whole schedule and its history.
+    For the purchase team and accounts (checked in the service)."""
+    return _ok(purchase_orders.payment_detail(po_id, payment_id, current_user, db))
+
+
 @router.post("/purchase-orders/{po_id}/payments/{payment_id}/action")
 def payment_action(po_id: int, payment_id: int, payload: Body, db: Session = Depends(get_db),
                    current_user=Depends(get_current_user)):
@@ -627,7 +648,7 @@ def payment_action(po_id: int, payment_id: int, payload: Body, db: Session = Dep
     submits (purchase_order.manage); accounts approve, return or mark paid
     (purchase_order.pay). Checked in the service, per action."""
     po = purchase_orders.payment_action(po_id, payment_id, payload.get("action"), payload.get("remarks"),
-                                        current_user, db)
+                                        current_user, db, paid=payload)
     messages = {"SUBMIT": "Submitted to accounts.", "APPROVE": "Payment approved.",
                 "REJECT": "Returned to procurement.", "MARK_PAID": "Marked paid."}
     return _ok(purchase_orders.serialize(po, db, current_user=current_user),

@@ -50,6 +50,7 @@ from app.services.procurement import vendors as vendor_service
 from app.services.procurement.common import (
     activity_rows,
     actor,
+    attachments,
     has_permission,
     holders_of,
     is_super_admin,
@@ -503,6 +504,7 @@ def _submit(po: PurchaseOrder, current_user: dict, db: Session) -> None:
         requester_id=pr.requested_by if pr else None,
         department_id=pr.department_id if pr else None,
         exclude=_creator(po), db=db,
+        company_id=pr.company_id if pr else None,
     )
     approval_chain.assert_decidable(rows, _creator(po), db)
     chain = [PurchaseOrderApproval(purchase_order_id=po.id, round=po.approval_round, **row) for row in rows]
@@ -791,7 +793,7 @@ PAYMENT_ACTIONS = {
 
 
 def payment_action(po_id: int, payment_id: int, action: str | None, remarks: str | None,
-                   current_user: dict, db: Session) -> PurchaseOrder:
+                   current_user: dict, db: Session, *, paid: dict | None = None) -> PurchaseOrder:
     """Move one instalment along: procurement submits it to accounts with
     its details; accounts approve it or return it with a reason, then
     mark it paid once the money has gone."""
@@ -834,13 +836,28 @@ def payment_action(po_id: int, payment_id: int, action: str | None, remarks: str
         row.returned_reason, row.returned_at, row.returned_by_name = note, now, name
     elif key == "MARK_PAID":
         row.paid_at, row.paid_by, row.paid_by_name = now, who, name
+        # What accounts record with the payment: all optional, all checked.
+        paid = paid or {}
+        row.paid_reference = text(paid.get("paid_reference"), 150)
+        when = paid.get("paid_on")
+        if when not in (None, ""):
+            try:
+                when = date.fromisoformat(str(when)[:10])
+            except ValueError:
+                raise HTTPException(status_code=400, detail="The paid-on date is not a date.")
+            if when > today():
+                raise HTTPException(status_code=400, detail="The paid-on date cannot be in the future.")
+        row.paid_on = when or today()
+        row.proof = attachments(paid.get("proof")) or None
     if note and key != "REJECT":
         row.remarks = note
 
     log(db, current_user, entity_type="purchase_order", entity_id=po.id, requisition_id=po.requisition_id,
         action=entry, remarks=note or None,
         previous={"instalment": row.label, "status": previous},
-        new={"instalment": row.label, "status": target, "mode": row.mode, "amount": row.amount})
+        new={"instalment": row.label, "status": target, "mode": row.mode, "amount": row.amount,
+             **({"paid_reference": row.paid_reference, "paid_on": iso(row.paid_on),
+                 "proof": len(row.proof or [])} if key == "MARK_PAID" else {})})
 
     # Whoever acts next is told: accounts on a submission, procurement when
     # accounts send it back. The daily reminder covers the rest. Added in
@@ -892,6 +909,9 @@ def payments(po: PurchaseOrder, db: Session) -> list[dict]:
             "returned_by_name": r.returned_by_name,
             "paid_at": iso(r.paid_at),
             "paid_by_name": r.paid_by_name,
+            "paid_reference": r.paid_reference,
+            "paid_on": r.paid_on.isoformat() if r.paid_on else None,
+            "proof": r.proof or [],
             "remarks": r.remarks,
         }
         for r in rows
@@ -1198,6 +1218,12 @@ def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrd
         raise HTTPException(status_code=400, detail="Add at least one product.")
     if len(raw_lines) > MAX_DIRECT_LINES:
         raise HTTPException(status_code=400, detail=f"A PO takes up to {MAX_DIRECT_LINES} lines.")
+    if any(not isinstance(raw, dict) for raw in raw_lines):
+        raise HTTPException(status_code=400, detail="Each product line must be an object.")
+
+    if payload.get("requisition_id") not in (None, ""):
+        return _direct_against_requisition(payload, raw_lines, company_id, vendor_id, expected, ship_to,
+                                           current_user, db)
 
     pr_lines, priced = [], []
     for number, raw in enumerate(raw_lines, start=1):
@@ -1257,10 +1283,18 @@ def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrd
         "items": [{**line, "requisition_item_id": item.id} for item, line in zip(pr.items, priced)],
     }, current_user, db, commit=False, require_document=False)
 
+    return _finish_direct(payload, pr, quotation, [item.id for item in pr.items], expected, ship_to, current_user, db)
+
+
+def _finish_direct(payload: dict, pr: PurchaseRequisition, quotation: VendorQuotation, item_ids: list[int],
+                   expected: date, ship_to: str, current_user: dict, db: Session) -> PurchaseOrder:
+    """The PO from the quotation, with the form's addresses, terms and
+    delivery date, all committed together."""
+
     terms = payload.get("terms")
     po = create({
         "quotation_id": quotation.id,
-        "requisition_item_ids": [item.id for item in pr.items],
+        "requisition_item_ids": item_ids,
         "payment_term_type": payload.get("payment_term_type"),
         "advance_percent": payload.get("advance_percent"),
         "credit_days": payload.get("credit_days"),
@@ -1270,6 +1304,11 @@ def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrd
         "terms": terms if isinstance(terms, list) and any(str(t).strip() for t in terms) else None,
         "remarks": payload.get("remarks"),
     }, current_user, db, commit=False)
+    # What the buyer typed wins over the quotation's own wording.
+    for key in ("delivery_terms", "freight_terms", "warranty_terms"):
+        value = text(payload.get(key), 300)
+        if value:
+            setattr(po, key, value)
     # The date the buyer agreed with the vendor, and the schedule from it.
     po.expected_delivery = expected
     _rebuild_schedule(po, db)
@@ -1280,6 +1319,201 @@ def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrd
     db.commit()
     db.refresh(po)
     return po
+
+
+#: Desk statuses a requisition can still take a PO in.
+_OPEN_FOR_PO_BLOCKED = (ProcurementStatus.CANCELLED, ProcurementStatus.ON_HOLD, ProcurementStatus.COMPLETED)
+
+
+def _my_requisition(pr_id, current_user: dict, db: Session, *, lock: bool = False) -> PurchaseRequisition:
+    """An approved desk requisition of one of the caller's companies, still
+    open for a PO. Anything else is not found, or refused with the reason."""
+
+    try:
+        pr_id = int(pr_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Choose a requisition from the list.")
+    pr = db.query(PurchaseRequisition).filter(PurchaseRequisition.id == pr_id)
+    pr = (pr.with_for_update() if lock else pr).first()
+    mine = {c["id"] for c in masters.company_options(current_user, db)}
+    # No company, no warehouse to receive into: not offered.
+    if pr is None or not pr.company_id or str(pr.company_id) not in mine:
+        raise HTTPException(status_code=404, detail="Requisition not found.")
+    if pr.status != PRStatus.APPROVED:
+        raise HTTPException(status_code=409, detail=f"{pr.pr_number} is not approved yet.")
+    if pr.procurement_status in _OPEN_FOR_PO_BLOCKED:
+        raise HTTPException(status_code=409, detail=f"{pr.pr_number} is {pr.procurement_status.replace('_', ' ').lower()}.")
+    return pr
+
+
+def _latest_quotation(pr_id: int, vendor_id: int, db: Session) -> VendorQuotation | None:
+    return (
+        db.query(VendorQuotation)
+        .filter(VendorQuotation.requisition_id == pr_id, VendorQuotation.vendor_id == vendor_id,
+                VendorQuotation.is_latest.is_(True), VendorQuotation.status != QuotationStatus.REJECTED)
+        .first()
+    )
+
+
+def requisition_options(current_user: dict, db: Session) -> list[dict]:
+    """Approved desk requisitions of the caller's companies with lines not yet
+    on a live PO, newest first, for the form's Requisition picker."""
+
+    require(current_user, "purchase_order.manage", db)
+    require(current_user, "procurement.manage", db)
+    mine = [c["id"] for c in masters.company_options(current_user, db)]
+    rows = (
+        db.query(PurchaseRequisition)
+        .filter(PurchaseRequisition.status == PRStatus.APPROVED,
+                PurchaseRequisition.procurement_status.notin_(_OPEN_FOR_PO_BLOCKED),
+                PurchaseRequisition.company_id.in_(mine or ["00000000-0000-0000-0000-000000000000"]))
+        .order_by(PurchaseRequisition.id.desc())
+        .limit(200)
+        .all()
+    )
+    result = []
+    for pr in rows:
+        taken = ordered_items(pr.id, db)
+        open_lines = [i for i in pr.items if i.id not in taken]
+        if open_lines:
+            result.append({
+                "id": pr.id, "pr_number": pr.pr_number, "purpose": pr.purpose,
+                "company_name": pr.company_name, "requester_name": pr.requester_name,
+                "required_by": iso(pr.required_by), "open_lines": len(open_lines),
+            })
+    return result
+
+
+def requisition_prefill(pr_id, current_user: dict, db: Session) -> dict:
+    """What the form fills in from a chosen requisition: its company,
+    department, type, date, delivery place and open lines, and each
+    vendor's latest quotation on it."""
+
+    from app.services.sales_order_service import _hsn_for_sku
+
+    require(current_user, "purchase_order.manage", db)
+    require(current_user, "procurement.manage", db)
+    pr = _my_requisition(pr_id, current_user, db)
+    taken = ordered_items(pr.id, db)
+    quotations = (
+        db.query(VendorQuotation)
+        .filter(VendorQuotation.requisition_id == pr.id, VendorQuotation.is_latest.is_(True),
+                VendorQuotation.status.notin_((QuotationStatus.REJECTED, QuotationStatus.DRAFT)))
+        .all()
+    )
+    return {
+        "id": pr.id,
+        "pr_number": pr.pr_number,
+        "company_id": str(pr.company_id) if pr.company_id else None,
+        "department_id": pr.department_id,
+        "purchase_type": pr.purchase_type,
+        "required_by": iso(pr.required_by),
+        "delivery_location": pr.delivery_location,
+        "purpose": pr.purpose,
+        "preferred_vendor_id": pr.preferred_vendor_id,
+        "items": [
+            {
+                "id": i.id, "product_name": i.product_name, "sku": i.sku,
+                "hsn": _hsn_for_sku(i.sku) if i.sku else None, "uom": i.uom or "Nos",
+                "quantity": i.approved_quantity if i.approved_quantity is not None else i.quantity,
+                "est_unit_price": i.est_unit_price, "tax_percent": i.tax_percent,
+            }
+            for i in pr.items if i.id not in taken
+        ],
+        "quotations": [
+            {
+                "id": q.id, "quotation_number": q.quotation_number, "version_label": q.version_label,
+                "vendor_id": q.vendor_id, "vendor_name": q.vendor_name,
+                "valid_until": iso(q.valid_until), "expired": bool(q.valid_until and q.valid_until < today()),
+                "lines": {
+                    str(line.requisition_item_id): {
+                        "quantity": line.quantity, "unit_rate": line.unit_rate, "gst_rate": line.gst_rate,
+                        "discount_amount": line.discount_amount, "total": line.total,
+                    }
+                    for line in q.items if line.requisition_item_id
+                },
+            }
+            for q in quotations
+        ],
+    }
+
+
+def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str, vendor_id: int, expected: date,
+                                ship_to: str, current_user: dict, db: Session) -> PurchaseOrder:
+    """The PO for lines of a chosen desk requisition. A vendor who has
+    already quoted on it is held to that quotation, as on the desk's
+    comparison; otherwise the form's prices are recorded as their quote."""
+
+    from app.services.procurement import quotations
+
+    pr = _my_requisition(payload.get("requisition_id"), current_user, db, lock=True)
+    if str(pr.company_id) != company_id:
+        raise HTTPException(status_code=400, detail=f"{pr.pr_number} is for another company.")
+    vendor = vendor_service.get(vendor_id, db)
+    vendor_service.assert_usable(vendor)
+
+    items = {i.id: i for i in pr.items}
+    taken = ordered_items(pr.id, db)
+    chosen, priced = [], []
+    for number, raw in enumerate(raw_lines, start=1):
+        try:
+            item = items.get(int(raw.get("requisition_item_id")))
+        except (TypeError, ValueError):
+            item = None
+        if item is None:
+            raise HTTPException(status_code=400, detail=f"Line {number} is not a line of {pr.pr_number}.")
+        if item.id in taken:
+            raise HTTPException(status_code=409, detail=f"{item.product_name} is already on another PO.")
+        if item.id in chosen:
+            raise HTTPException(status_code=400, detail=f"{item.product_name} is on the form twice.")
+        chosen.append(item.id)
+        priced.append((item, raw))
+
+    quotation = _latest_quotation(pr.id, vendor.id, db)
+    # An expired quotation cannot become a PO: the form's prices are taken as
+    # the vendor's revised offer, recorded as a revision of it.
+    expired = quotation if quotation is not None and quotation.valid_until and quotation.valid_until < today() else None
+    if quotation is None or expired is not None:
+        lines = []
+        for number, (item, raw) in enumerate(priced, start=1):
+            limit = item.approved_quantity if item.approved_quantity is not None else item.quantity
+            try:
+                quantity = float(raw.get("quantity"))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"Line {number} needs a quantity.")
+            if limit and quantity > limit:
+                raise HTTPException(status_code=400,
+                                    detail=f"Line {number}: {pr.pr_number} asks for {limit:g} {item.uom or ''}, not {quantity:g}.")
+            if raw.get("unit_rate") in (None, ""):
+                raise HTTPException(status_code=400, detail=f"Line {number} needs a rate.")
+            try:
+                gst = float(raw.get("gst_rate") if raw.get("gst_rate") not in (None, "") else 18)
+            except (TypeError, ValueError):
+                gst = -1
+            if gst not in GST_RATES:
+                raise HTTPException(status_code=400, detail=f"Line {number} GST is one of {', '.join(map(str, GST_RATES))}%.")
+            lines.append({"requisition_item_id": item.id, "quantity": quantity, "unit_rate": raw.get("unit_rate"),
+                          "gst_rate": gst, "discount_type": "PERCENT", "discount_value": raw.get("discount_percent") or 0,
+                          "hsn": text(raw.get("hsn"), 20), "uom": item.uom})
+        offer = {
+            "requisition_id": pr.id,
+            "vendor_id": vendor.id,
+            "vendor_reference": text(payload.get("vendor_reference"), 100),
+            "quotation_date": today().isoformat(),
+            "delivery_terms": text(payload.get("delivery_terms"), 300),
+            "freight_terms": text(payload.get("freight_terms"), 300),
+            "warranty_terms": text(payload.get("warranty_terms"), 300),
+            "attachments": payload.get("attachments") or [],
+            "remarks": "Prices agreed on New Purchase Order.",
+            "items": lines,
+        }
+        quotation = (
+            quotations.revise(expired.id, offer, current_user, db, commit=False, require_document=False)
+            if expired is not None
+            else quotations.create(offer, current_user, db, commit=False, require_document=False)
+        )
+
+    return _finish_direct(payload, pr, quotation, chosen, expected, ship_to, current_user, db)
 
 
 #: Approved onward and not cancelled: money the business has committed.
@@ -1337,158 +1571,307 @@ def filename(po: PurchaseOrder) -> str:
 
 
 def render_pdf(po: PurchaseOrder, db: Session) -> bytes:
-    """The order as it goes to the vendor, laid out like the sales order PDF."""
+    """The PO as its page shows it, card for card: the header with its
+    figures, the approval, the lines and totals, the payment schedule, the
+    vendor, addresses and terms, and the workflow - under the company's
+    letterhead. The same file wherever a PO is downloaded or attached."""
+
+    import os
 
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import mm
-    from reportlab.platypus import SimpleDocTemplate, Spacer, Table, TableStyle
+    from reportlab.platypus import Image, KeepTogether, SimpleDocTemplate, Spacer, Table, TableStyle
 
+    from app.services.procurement.payment_calendar import STAGES
     from app.services.quotation_pdf_service import _words
-    from app.services.sales_order_pdf_service import (
-        NAVY_DARK,
-        SLATE_200,
-        SLATE_50,
-        SLATE_500,
-        SLATE_700,
-        SLATE_900,
-        _date,
-        _p,
-        _rs,
-        _style,
-    )
+    from app.services.sales_order_pdf_service import _p, _rs, _style
+
+    # The page's palette.
+    INK, MUTED, FAINT, LINE, NAVY = "#141414", "#777777", "#a3a3a3", "#e5e7eb", "#233353"
+    TONES = {  # status pill / banner: background, border, text
+        "green": ("#ecfdf5", "#a7f3d0", "#047857"),
+        "amber": ("#fffbeb", "#fde68a", "#b45309"),
+        "rose": ("#fff1f2", "#fecdd3", "#be123c"),
+        "slate": ("#f1f5f9", "#e2e8f0", "#475569"),
+        "sky": ("#f0f9ff", "#bae6fd", "#0369a1"),
+    }
+    STATUS_TONE = {
+        "APPROVED": "green", "SENT": "sky", "ACKNOWLEDGED": "sky", "PARTIALLY_RECEIVED": "sky",
+        "FULLY_RECEIVED": "green", "CLOSED": "slate", "PENDING_APPROVAL": "amber", "DRAFT": "slate", "CANCELLED": "rose",
+    }
+    PAY_TONE = {"PAID": "green", "APPROVED": "sky", "SUBMITTED": "amber", "RETURNED": "rose", "PENDING": "slate"}
+
+    def when(value) -> str:
+        """01 Dec 2026, as the page writes dates (ISO text or a date)."""
+        if not value:
+            return "\u2014"
+        try:
+            value = date.fromisoformat(value[:10]) if isinstance(value, str) else value
+            return value.strftime("%d %b %Y")
+        except (TypeError, ValueError):
+            return "\u2014"
+
+    def when_time(value) -> str:
+        from app.core.timezone import to_ist
+
+        return to_ist(value).strftime("%d %b %Y at %I:%M %p").replace("AM", "am").replace("PM", "pm") if value else "\u2014"
+
+    small = _style("small", 8, MUTED)
+    label = _style("label", 8, MUTED)
+    val = _style("val", 10, INK)
+    val_r = _style("val_r", 10, INK, align="right")
+    head = _style("head", 8.5, MUTED)
+    head_r = _style("head_r", 8.5, MUTED, align="right")
+    cell = _style("cell", 9, INK)
+    cell_r = _style("cell_r", 9, INK, align="right")
+    title = _style("card_title", 12, "#474747")
 
     company = _company(db)
     pr = db.query(PurchaseRequisition).filter(PurchaseRequisition.id == po.requisition_id).first()
-
-    label = _style("label", 8, SLATE_500)
-    value = _style("value", 8.5, SLATE_900)
-    bold = _style("bold", 8.5, SLATE_900, bold=True)
-    head = _style("head", 8, "#ffffff", bold=True)
-    cell = _style("cell", 8, SLATE_900)
-    cell_r = _style("cell_r", 8, SLATE_900, align="right")
-    section = _style("section", 10.5, SLATE_700, bold=True)
+    quote = db.query(VendorQuotation).filter(VendorQuotation.id == po.quotation_id).first() if po.quotation_id else None
+    schedule = payments(po, db)
+    paid = sum(p["amount"] for p in schedule if p["status"] == "PAID")
+    steps = approvals(po, db)
 
     buffer = BytesIO()
-    doc = SimpleDocTemplate(
-        buffer, pagesize=A4, leftMargin=12 * mm, rightMargin=12 * mm, topMargin=12 * mm,
-        bottomMargin=12 * mm, title=f"Purchase Order {po.po_number}",
-    )
+    doc = SimpleDocTemplate(buffer, pagesize=A4, leftMargin=12 * mm, rightMargin=12 * mm, topMargin=10 * mm,
+                            bottomMargin=12 * mm, title=f"Purchase Order {po.po_number}")
     width = A4[0] - 24 * mm
     story: list = []
 
+    def card(rows, widths=None, pad=7, extra=()):
+        """A white card with a light border and rounded corners, as on the page."""
+        table = Table(rows, colWidths=widths or [width])
+        table.setStyle(TableStyle([
+            ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor(LINE)),
+            ("ROUNDEDCORNERS", [6, 6, 6, 6]),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), pad), ("RIGHTPADDING", (0, 0), (-1, -1), pad),
+            ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            *extra,
+        ]))
+        return table
+
+    def chip_width(text) -> float:
+        """About as wide as its text, like the page's chips (Helvetica-Bold 8)."""
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+
+        return stringWidth(text, "Helvetica-Bold", 8) + 12
+
+    def pill(text, tone):
+        bg, border, fg = TONES[tone]
+        chip = Table([[_p(text, _style(f"pill_{tone}", 8, fg, bold=True))]], colWidths=[chip_width(text)], hAlign="LEFT")
+        chip.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(bg)), ("ROUNDEDCORNERS", [4, 4, 4, 4]),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (-1, -1), 1.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+        ]))
+        return chip
+
+    def heading(text, right=None):
+        row = [_p(text, title), _p(right or "", _style("hr", 8.5, MUTED, align="right"))]
+        return Table([row], colWidths=[width * 0.55 - 14, width * 0.45 - 14],
+                     style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                                       ("LINEBELOW", (0, 0), (-1, -1), 0.6, colors.HexColor("#f3f3f3")),
+                                       ("BOTTOMPADDING", (0, 0), (-1, -1), 6), ("VALIGN", (0, 0), (-1, -1), "BOTTOM")]))
+
+    # --- Letterhead: the company the order is from -------------------
+    # The Synergy logo the GRN and gate pass sheets carry.
+    logo_path = os.path.join(os.path.dirname(__file__), "..", "..", "assets", "sheet-logo.png")
+    logo = Image(logo_path, width=34 * mm, height=11 * mm, kind="proportional", hAlign="LEFT") if os.path.exists(logo_path) else ""
+    address = ", ".join(company.get("address") or [])
     story.append(Table(
-        [[
-            [_p(company.get("name") or "", _style("co", 13, NAVY_DARK, bold=True)),
-             _p("\n".join(company.get("address") or []), label),
-             _p(f"GSTIN: {company.get('gstin')}" if company.get("gstin") else "", label)],
-            [_p("PURCHASE ORDER", _style("title", 16, SLATE_900, bold=True, align="right")),
-             _p(po.po_number, _style("no", 10, NAVY_DARK, bold=True, align="right")),
-             _p(f"Date: {_date(po.po_date)}", _style("dt", 8.5, SLATE_500, align="right"))],
-        ]],
-        colWidths=[width * 0.6, width * 0.4],
-        style=TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                          ("LINEBELOW", (0, 0), (-1, -1), 1, colors.HexColor(NAVY_DARK)),
-                          ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]),
+        [[logo, [_p(company.get("name") or "", _style("co", 10, NAVY, bold=True, align="right")),
+                 _p(address, _style("co_a", 7.5, MUTED, align="right")),
+                 _p(f"GSTIN: {company['gstin']}" if company.get("gstin") else "", _style("co_g", 7.5, MUTED, align="right"))]]],
+        colWidths=[width * 0.4, width * 0.6],
+        style=TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                          ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]),
     ))
-    story.append(Spacer(1, 4 * mm))
-
-    def block(title, lines):
-        return [_p(title, label)] + [_p(line, value) for line in lines if line]
-
-    story.append(Table(
-        [[
-            block("VENDOR", [po.vendor_name, po.vendor_address, f"GSTIN: {po.vendor_gstin}" if po.vendor_gstin else None]),
-            block("BILL TO", (po.bill_to or "").split("\n")),
-            block("SHIP TO", (po.ship_to or "").split("\n")),
-        ]],
-        colWidths=[width / 3] * 3,
-        style=TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 4),
-                          ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor(SLATE_200)),
-                          ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor(SLATE_200)),
-                          ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]),
-    ))
-    story.append(Spacer(1, 3 * mm))
-
-    refs = [
-        ("PR Number", pr.pr_number if pr else "-"), ("Sales Order", (pr.sales_order_number if pr else None) or "-"),
-        ("Vendor Quotation", po.vendor_reference or "-"), ("Quotation Version", po.quotation_version or "-"),
-        ("Expected Delivery", po.expected_delivery.strftime("%d/%m/%Y") if po.expected_delivery else "-"),
-        ("Currency", po.currency or "INR"),
-    ]
-    story.append(Table(
-        [[_p(k, label), _p(v, bold)] for k, v in refs[:3]],
-        colWidths=[30 * mm, width / 2 - 30 * mm], hAlign="LEFT",
-        style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 1.5),
-                          ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5)]),
-    ))
-    story.append(Table(
-        [[_p(k, label), _p(v, bold)] for k, v in refs[3:]],
-        colWidths=[30 * mm, width / 2 - 30 * mm], hAlign="LEFT",
-        style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 1.5),
-                          ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5)]),
-    ))
-    story.append(Spacer(1, 4 * mm))
-
-    rows = [[_p(h, head) for h in ("#", "Item / SKU", "HSN", "Qty", "Rate", "Discount", "Taxable", "GST", "Charges", "Total")]]
-    for number, item in enumerate(po.items, start=1):
-        rows.append([
-            _p(str(number), cell),
-            _p(f"{item.product_name or '-'}" + (f"\n{item.sku}" if item.sku else ""), cell),
-            _p(item.hsn or "-", cell),
-            _p(f"{item.quantity:g} {item.uom or ''}".strip(), cell_r),
-            _p(_rs(item.unit_rate), cell_r),
-            _p(_rs(item.discount_amount), cell_r),
-            _p(_rs(item.taxable_amount), cell_r),
-            _p(f"{item.gst_rate:g}%\n{_rs(item.gst_amount)}", cell_r),
-            _p(_rs((item.freight or 0) + (item.other_charges or 0)), cell_r),
-            _p(_rs(item.total), cell_r),
-        ])
-    lines = Table(rows, colWidths=[7 * mm, 45 * mm, 15 * mm, 14 * mm, 18 * mm, 16 * mm, 19 * mm, 17 * mm, 16 * mm, width - 167 * mm],
-                  repeatRows=1)
-    lines.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(NAVY_DARK)),
-        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor(SLATE_200)),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor(SLATE_50)]),
-    ]))
-    story.append(lines)
-    story.append(Spacer(1, 3 * mm))
-
-    totals = [
-        ("Subtotal", po.subtotal), ("Discount", -(po.discount_total or 0)), ("Taxable Value", po.taxable_total),
-        ("GST", po.gst_total), ("Freight & Other Charges", po.charges_total),
-    ]
-    total_rows = [[_p(k, label), _p(_rs(v), cell_r)] for k, v in totals]
-    total_rows.append([_p("Total PO Value", bold), _p(_rs(po.grand_total), _style("gt", 9.5, NAVY_DARK, bold=True, align="right"))])
-    story.append(Table(total_rows, colWidths=[45 * mm, 35 * mm], hAlign="RIGHT",
-                       style=TableStyle([("LINEABOVE", (0, -1), (-1, -1), 0.8, colors.HexColor(NAVY_DARK)),
-                                         ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)])))
     story.append(Spacer(1, 2 * mm))
-    story.append(_p(f"Amount in words: {_words(po.grand_total)}", _style("words", 8.5, SLATE_700, bold=True)))
-    story.append(Spacer(1, 4 * mm))
 
-    story.append(_p("Commercial Terms", section))
-    story.append(Spacer(1, 1.5 * mm))
-    for k, v in (("Payment", po.payment_terms), ("Delivery", po.delivery_terms), ("Freight", po.freight_terms), ("Warranty", po.warranty_terms)):
-        if v:
-            story.append(_p(f"{k}: {v}", value))
+    # --- Header card: number, status, who for, and the five figures -----
+    tone = STATUS_TONE.get(po.status, "slate")
+    for_whom = f"To {po.vendor_name or 'the vendor'}"
+    if pr:
+        for_whom += f", for {pr.requester_name or 'the requester'}'s {pr.pr_number}"
+    status_text = po.status.replace("_", " ").title()
+    number_width = len(po.po_number) * 3.6 * mm
+    title_row = Table([[_p(po.po_number, _style("po_no", 17, INK, bold=True)), pill(status_text, tone), ""]],
+                      colWidths=[number_width, chip_width(status_text) + 6, width - number_width - chip_width(status_text) - 26],
+                      style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("VALIGN", (0, 0), (-1, -1), "MIDDLE")]))
+    facts = [
+        ("Grand total", _rs(po.grand_total)),
+        ("Payment terms", po.payment_terms or "Not set yet"),
+        ("Expected delivery", when(po.expected_delivery)),
+        ("Paid so far", f"{_rs(paid)} of {_rs(po.grand_total)}" if schedule else "\u2014"),
+        ("PO date", when(po.po_date)),
+    ]
+    fact_row = Table([[[_p(k, label), _p(v, _style("fact", 10, INK))] for k, v in facts]],
+                     colWidths=[width * w - 2.8 for w in (0.15, 0.33, 0.16, 0.22, 0.14)],
+                     style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                       ("LINEABOVE", (0, 0), (-1, -1), 0.6, colors.HexColor("#f3f3f3")),
+                                       ("TOPPADDING", (0, 0), (-1, -1), 7)]))
+    story.append(card([[title_row], [_p(for_whom, _style("sub", 9.5, "#555555"))], [fact_row]], pad=10))
+    story.append(Spacer(1, 3.5 * mm))
+
+    # --- The approval banner -------------------------------------------
+    if steps and po.status != POStatus.CANCELLED:
+        latest = max(step.round for step in steps)
+        current = [step for step in steps if step.round == latest]
+        state = ("green", "Approved") if po.approved_at else ("amber", "Approval Required") \
+            if po.status == POStatus.PENDING_APPROVAL else ("rose", "Rejected")
+        bg, border, fg = TONES[state[0]]
+        requested = f"Requested by {po.created_by_name or '-'}"
+        if po.submitted_at:
+            requested += f" on {when_time(po.submitted_at)}"
+        chips = []
+        for step in current:
+            done = step.decision == "APPROVED"
+            name = step.decided_by_name or serialize_step(step, db)["approver_label"]
+            mark = "\u2713 " if done else ""
+            chips.append(pill(f"{mark}{ApprovalStep.label(step.step)} \u00b7 {name}", "green" if done else "slate"))
+        # Chips flow along the line, wrapping when the next would not fit.
+        lines_of_chips, row, used = [], [], 0.0
+        for chip in chips:
+            w = chip._colWidths[0] + 6
+            if row and used + w > width - 20:
+                lines_of_chips.append(row)
+                row, used = [], 0.0
+            row.append(chip)
+            used += w
+        if row:
+            lines_of_chips.append(row)
+        chip_table = Table(
+            [[Table([line], colWidths=[c._colWidths[0] + 6 for c in line], hAlign="LEFT",
+                    style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))]
+             for line in lines_of_chips],
+            colWidths=[width - 20],
+            style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 2)]),
+        )
+        remarks = [f"{ApprovalStep.label(s.step)}: \u201c{s.remarks}\u201d" for s in current if s.remarks]
+        rows = [[_p(f"\u2713 {state[1]}" if state[0] == "green" else state[1], _style("ban", 11, fg, bold=True))],
+                [_p(requested, small)], [chip_table]]
+        if remarks:
+            rows.append([_p("  \u00b7  ".join(remarks), _style("rem", 8, "#555555"))])
+        story.append(card(rows, pad=10, extra=[("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(bg)),
+                                                ("BOX", (0, 0), (-1, -1), 0.8, colors.HexColor(border))]))
+        story.append(Spacer(1, 3.5 * mm))
+
+    # --- Lines card -------------------------------------------------------
+    rows = [[_p("Item", head), _p("Qty", head), _p("Rate", head_r), _p("GST", head_r), _p("Charges", head_r), _p("Total", head_r)]]
+    for item in po.items:
+        name = item.product_name or "-"
+        detail = ", ".join(p for p in (item.sku, item.hsn and f"HSN {item.hsn}") if p)
+        rows.append([
+            [_p(name, _style("item", 9.5, INK)), _p(detail, small)] if detail else _p(name, _style("item", 9.5, INK)),
+            _p(f"{item.quantity:g} {item.uom or ''}".strip(), cell),
+            _p(_rs(item.unit_rate), cell_r),
+            [_p(_rs(item.gst_amount), cell_r), _p(f"{item.gst_rate:g}%", _style("gstp", 8, MUTED, align="right"))],
+            _p(_rs((item.freight or 0) + (item.other_charges or 0)), cell_r),
+            _p(_rs(item.total), _style("tot", 9.5, INK, bold=True, align="right")),
+        ])
+    inner = width - 20
+    lines = Table(rows, colWidths=[inner * w for w in (0.36, 0.12, 0.14, 0.14, 0.11, 0.13)], repeatRows=1)
+    lines.setStyle(TableStyle([
+        ("LINEBELOW", (0, 0), (-1, 0), 0.6, colors.HexColor(LINE)), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 1), (-1, -1), 6), ("BOTTOMPADDING", (0, 1), (-1, -1), 6),
+    ]))
+    totals = [("Taxable", po.taxable_total), ("GST", po.gst_total), ("Charges", po.charges_total)]
+    if po.discount_total:
+        totals.insert(0, ("Discount", -(po.discount_total or 0)))
+    total_rows = [[_p(k, _style("tk", 9.5, MUTED)), _p(_rs(v), val_r)] for k, v in totals]
+    total_rows.append([_p("Grand total", _style("gt_l", 11, INK, bold=True)), _p(_rs(po.grand_total), _style("gt", 11, INK, bold=True, align="right"))])
+    totals_table = Table(total_rows, colWidths=[38 * mm, 38 * mm], hAlign="RIGHT",
+                         style=TableStyle([("LINEABOVE", (0, -1), (-1, -1), 0.6, colors.HexColor(LINE)),
+                                           ("TOPPADDING", (0, 0), (-1, -1), 2.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5)]))
+    story.append(card([[heading(f"Lines ({len(po.items)})")], [lines],
+                       [Table([[totals_table]], colWidths=[inner], style=TableStyle([("ALIGN", (0, 0), (-1, -1), "RIGHT")]))],
+                       [_p(f"Amount in words: {_words(po.grand_total)}", _style("words", 8.5, "#474747", bold=True))]], pad=10))
+    story.append(Spacer(1, 3.5 * mm))
+
+    # --- Payment Schedule card ------------------------------------------
+    if schedule:
+        rows = [[_p("Instalment", head), _p("Due", head), _p("Paid by", head), _p("Amount", head_r), _p("Status", head)]]
+        for p in schedule:
+            how = ("Post-dated cheque" if p["mode"] == "PDC" else "Bank transfer")
+            how_detail = ", ".join(x for x in (p["bank_name"], p["paid_reference"] or p["reference"] or p["cheque_number"]) if x)
+            due = when(p["due_date"])
+            week = f"Week {p['week']}" if p.get("week") else ""
+            stage = "Paid" if p["status"] == "PAID" else STAGES.get(p["status"], p["status"])
+            who = None
+            if p["status"] == "PAID":
+                who = f"{p['paid_by_name'] or ''}, {when(p['paid_on'] or p['paid_at'])}".strip(", ")
+            elif p["status"] == "SUBMITTED" and p["submitted_by_name"]:
+                who = f"from {p['submitted_by_name']}"
+            rows.append([
+                [_p(p["label"], cell), _p(f"{p['percent']:g}%", small)],
+                [_p(due, cell), _p(week, small)],
+                [_p(how, cell), _p(how_detail, small)] if how_detail else _p(how, cell),
+                _p(_rs(p["amount"]), _style("amt", 9.5, INK, bold=True, align="right")),
+                [pill(("\u2713 " if p["status"] == "PAID" else "") + stage, PAY_TONE.get(p["status"], "slate"))]
+                + ([_p(who, small)] if who else []),
+            ])
+        sched = Table(rows, colWidths=[inner * w for w in (0.2, 0.17, 0.27, 0.16, 0.2)], repeatRows=1)
+        sched.setStyle(TableStyle([
+            ("LINEBELOW", (0, 0), (-1, 0), 0.6, colors.HexColor(LINE)), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 1), (-1, -1), 6), ("BOTTOMPADDING", (0, 1), (-1, -1), 6),
+        ]))
+        story.append(KeepTogether(card([[heading("Payment Schedule", f"{_rs(paid)} paid of {_rs(po.grand_total)}")], [sched]], pad=10)))
+        story.append(Spacer(1, 3.5 * mm))
+
+    # --- Vendor, Addresses and Terms card -------------------------------
+    def field(name, value):
+        return [_p(name, label), _p(value or "\u2014", _style("fv", 9.5, INK))]
+
+    quotation = f"{quote.quotation_number}, {po.quotation_version or 'Original'}" if quote else None
+    quarter = (inner - 6) / 4
+    grid = Table([
+        [field("Vendor", po.vendor_name), field("Vendor GSTIN", po.vendor_gstin),
+         field("Vendor Quotation", po.vendor_reference), field("Quotation", quotation)],
+        [field("Requisition", pr.pr_number if pr else None), field("Sales Order", pr.sales_order_number if pr else None),
+         field("Delivery Terms", po.delivery_terms), field("Warranty", po.warranty_terms)],
+        [field("Vendor Address", po.vendor_address), "",
+         field("Bill To", po.bill_to), field("Ship To", po.ship_to)],
+    ], colWidths=[quarter] * 4)
+    grid.setStyle(TableStyle([("SPAN", (0, 2), (1, 2)), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                              ("LEFTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 7)]))
+    rows = [[heading("Vendor, Addresses and Terms")], [grid]]
+    if po.freight_terms:
+        rows.append([_p(f"Freight: {po.freight_terms}", _style("fr", 9, INK))])
     if po.terms:
-        story.append(Spacer(1, 3 * mm))
-        story.append(_p("Terms and Conditions", section))
-        story.append(Spacer(1, 1.5 * mm))
-        for number, term in enumerate(po.terms, start=1):
-            story.append(_p(f"{number}. {term}", value))
+        terms_rows = [[_p(f"{n}. {t}", _style("term", 9, INK))] for n, t in enumerate(po.terms, start=1)]
+        rows.append([Table(terms_rows, colWidths=[inner], style=TableStyle([
+            ("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 1.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
+            ("LINEABOVE", (0, 0), (-1, 0), 0.6, colors.HexColor("#f3f3f3"))]))])
+    story.append(KeepTogether(card(rows, pad=10)))
+    story.append(Spacer(1, 3.5 * mm))
 
-    story.append(Spacer(1, 12 * mm))
+    # --- Workflow card ------------------------------------------------------
+    flow = [
+        ("Created", f"{po.created_by_name or '-'}, {when(po.created_at)}" if po.created_at else None),
+        ("Submitted", when_time(po.submitted_at) if po.submitted_at else None),
+        ("Approved", f"{po.approved_by_name or '-'}, {when_time(po.approved_at)}" if po.approved_at else None),
+        ("Sent to Vendor", when_time(po.sent_at) if po.sent_at else None),
+        ("Acknowledged", when_time(po.acknowledged_at) if po.acknowledged_at else None),
+        ("Closed", when_time(po.closed_at) if po.closed_at else None),
+    ]
+    third = (inner - 4) / 3
+    flow_grid = Table([[field(*flow[i]) for i in range(0, 3)], [field(*flow[i]) for i in range(3, 6)]], colWidths=[third] * 3,
+                      style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                        ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+    story.append(KeepTogether(card([[heading("Workflow")], [flow_grid]], pad=10)))
+
+    # --- Signature -----------------------------------------------------------
+    story.append(Spacer(1, 10 * mm))
     story.append(Table(
-        [[_p(f"Prepared by: {po.created_by_name or '-'}", label),
-          _p(f"Authorised Signatory\n{company.get('name') or ''}", _style("sig", 8.5, SLATE_700, bold=True, align="right"))]],
-        colWidths=[width / 2, width / 2],
-        style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0)]),
+        [[_p(f"Prepared by: {po.created_by_name or '-'}", small),
+          _p(f"Authorised Signatory\n{company.get('name') or ''}", _style("sig", 8.5, "#474747", bold=True, align="right"))]],
+        colWidths=[width / 2, width / 2], style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]),
     ))
     if po.status in (POStatus.DRAFT, POStatus.PENDING_APPROVAL):
-        story.append(Spacer(1, 4 * mm))
+        story.append(Spacer(1, 3 * mm))
         story.append(_p(f"{po.status.replace('_', ' ').title()} - not valid for supply until approved.",
                         _style("draft", 8.5, "#e11d48", bold=True)))
 
@@ -1522,3 +1905,38 @@ def list_waiting(current_user: dict, db: Session) -> list[dict]:
         db.query(PurchaseOrder).filter(PurchaseOrder.id.in_(ids or [-1])).order_by(PurchaseOrder.submitted_at).all(),
         db, current_user,
     )
+
+
+def payment_detail(po_id: int, payment_id: int, current_user: dict, db: Session) -> dict:
+    """One instalment for its detail page: the payment, its PO in brief, the
+    PO's whole schedule, and this instalment's own history."""
+
+    from app.services.procurement.payment_calendar import STAGES, assert_can_see
+
+    assert_can_see(current_user, db)
+    po = get(po_id, db)
+    row = _payment(po, payment_id, db)
+    schedule = payments(po, db)
+    mine = next(p for p in schedule if p["id"] == row.id)
+    history = [
+        entry for entry in activity_rows(db, entity_type="purchase_order", entity_id=po.id)
+        if any((value or {}).get("instalment") == row.label
+               for value in (entry["new_value"], entry["previous_value"]) if isinstance(value, dict))
+    ]
+    pr = db.query(PurchaseRequisition.pr_number).filter(PurchaseRequisition.id == po.requisition_id).first()
+    return {
+        **mine,
+        "stage": STAGES.get(row.status, row.status),
+        "overdue": row.status != "PAID" and row.due_date is not None and row.due_date < today(),
+        "purchase_order": {
+            "id": po.id, "po_number": po.po_number, "status": po.status, "vendor_name": po.vendor_name,
+            "vendor_gstin": po.vendor_gstin, "vendor_address": po.vendor_address,
+            "grand_total": po.grand_total, "payment_terms": po.payment_terms,
+            "pr_number": pr[0] if pr else None, "created_by_name": po.created_by_name,
+            "paid": sum(p["amount"] for p in schedule if p["status"] == "PAID"),
+        },
+        "schedule": schedule,
+        "history": history,
+        "can_submit": has_permission(current_user, DETAILS_PERMISSION, db),
+        "can_approve": has_permission(current_user, ACCOUNTS_PERMISSION, db),
+    }

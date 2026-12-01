@@ -314,7 +314,8 @@ def create(payload: dict, current_user: dict, db: Session, *, commit: bool = Tru
     return quotation
 
 
-def revise(quotation_id: int, payload: dict, current_user: dict, db: Session) -> VendorQuotation:
+def revise(quotation_id: int, payload: dict, current_user: dict, db: Session, *, commit: bool = True,
+           require_document: bool = True) -> VendorQuotation:
     """A new version of a vendor's offer; the old one stays as it was."""
 
     from app.services.procurement import requisitions
@@ -352,7 +353,7 @@ def revise(quotation_id: int, payload: dict, current_user: dict, db: Session) ->
     )
     _apply(revision, pr, payload, db)
 
-    if not revision.attachments:
+    if require_document and not revision.attachments:
         raise HTTPException(status_code=400, detail="Attach the vendor's revised quotation document.")
 
     source.is_latest = False
@@ -366,6 +367,9 @@ def revise(quotation_id: int, payload: dict, current_user: dict, db: Session) ->
         previous={"quotation": source.quotation_number, "total": source.grand_total},
         new={"quotation": revision.quotation_number, "total": revision.grand_total},
         remarks=text(payload.get("remarks")))
+    if not commit:
+        db.flush()
+        return revision
     db.commit()
     db.refresh(revision)
     return revision

@@ -49,17 +49,29 @@ def scalar(statement, **params):
 admin = login(ADMIN_EMAIL, ADMIN_PASSWORD)
 salesperson = login(email_for("am_north_1"), TEAM_PASSWORD)
 in_week = (date.today() + timedelta(days=7)).isoformat()
-vendors, pos = [], []
+vendors, pos, extra_prs = [], [], []
 
 with SessionLocal() as session:
-    for status in ("APPROVED", "DRAFT"):
-        v = Vendor(vendor_code=f"VD{status[0]}{TAG}", name=f"Direct PO Vendor {status} {TAG}",
+    for status in ("APPROVED", "DRAFT", "APPROVED", "APPROVED"):
+        v = Vendor(vendor_code=f"VD{status[0]}{len(vendors)}{TAG}", name=f"Direct PO Vendor {status} {len(vendors)} {TAG}",
                    address="Okhla Phase 2", city="New Delhi", state="Delhi", pin_code="110020", status=status)
         session.add(v)
         session.flush()
         vendors.append(v.id)
     session.commit()
-good_vendor, draft_vendor = vendors
+good_vendor, draft_vendor, quoting_vendor, late_vendor = vendors
+
+
+def attachment(token):
+    import requests
+
+    from seed_sales_team import BASE
+
+    r = requests.post(f"{BASE}/attachments", headers={"Authorization": f"Bearer {token}"},
+                      files={"file": ("quote.pdf", b"%PDF-1.4\n%%EOF\n", "application/pdf")}, timeout=30)
+    assert r.status_code < 400, r.text
+    key = data(r)["key"]
+    return {"key": key, "name": "quote.pdf", "size": 16, "type": "application/pdf"}
 
 meta = data(api("get", "/purchase-orders/form-meta", admin))
 company = next(c for c in meta["companies"] if c["warehouses"])
@@ -186,10 +198,136 @@ try:
             r = api("get", "/grn/purchase-orders", admin, params={"warehouse_id": others[0]["warehouses"][0]["id"],
                                                                  "search": po["po_number"]})
             check("and no other company's warehouse can", r.status_code == 200 and data(r) == [], r.text[:200])
+
+    print("\nAccounts pay an instalment, with its proof")
+    advance = data(api("get", f"/purchase-orders/{po['id']}", buyer))["payments"][0]
+    url = f"/purchase-orders/{po['id']}/payments/{advance['id']}"
+    r = api("put", url, buyer, json={"bank_name": "HDFC Bank", "reference": "Advance"})
+    check("procurement fill in the advance", r.status_code == 200, r.text[:160])
+    r = api("post", f"{url}/action", buyer, json={"action": "SUBMIT"})
+    check("and send it to accounts", r.status_code == 200, r.text[:160])
+    r = api("post", f"{url}/action", admin, json={"action": "APPROVE"})
+    check("accounts approve it", r.status_code == 200, r.text[:160])
+    r = api("post", f"{url}/action", buyer, json={"action": "MARK_PAID"})
+    check("refused: procurement cannot mark it paid", r.status_code == 403, str(r.status_code))
+    r = api("post", f"{url}/action", admin, json={"action": "MARK_PAID", "paid_on": (date.today() + timedelta(days=1)).isoformat()})
+    check("refused: a paid-on date in the future", r.status_code == 400 and "future" in r.text, r.text[:160])
+    r = api("post", f"{url}/action", admin, json={"action": "MARK_PAID", "paid_on": "not a date"})
+    check("refused: a paid-on date that is not a date", r.status_code == 400, r.text[:160])
+    proof = attachment(admin)
+    r = api("post", f"{url}/action", admin, json={
+        "action": "MARK_PAID", "remarks": "Paid in full.", "paid_reference": "UTR123456",
+        "paid_on": date.today().isoformat(), "proof": [proof],
+    })
+    check("accounts mark it paid, with the UTR, the day and the proof", r.status_code == 200, r.text[:160])
+    r = api("get", url, admin)
+    detail = data(r)
+    check("the payment's page has it all", r.status_code == 200 and detail["status"] == "PAID"
+          and detail["paid_reference"] == "UTR123456" and detail["paid_on"] == date.today().isoformat()
+          and [f["key"] for f in detail["proof"]] == [proof["key"]] and detail["remarks"] == "Paid in full.",
+          str({k: detail.get(k) for k in ("status", "paid_reference", "paid_on", "proof", "remarks")})[:300])
+    check("with its PO, the whole schedule and its own history",
+          detail["purchase_order"]["po_number"] == po["po_number"] and len(detail["schedule"]) == 2
+          and [h["action"] for h in detail["history"]][0] == "Payment Marked Paid"
+          and all(h["new_value"].get("instalment") == advance["label"] for h in detail["history"]),
+          str([h["action"] for h in detail["history"]]))
+    r = api("get", url, salesperson)
+    check("no PO or payment permission, no payment page", r.status_code == 403, str(r.status_code))
+    r = api("get", f"/purchase-orders/{po['id']}/payments/999999999", admin)
+    check("an instalment of another PO is not found", r.status_code == 404, str(r.status_code))
+
+    print("\nAgainst a desk requisition")
+    r = api("post", "/procurement/requisitions", buyer, json={
+        "purchase_type": "STOCK", "priority": "NORMAL", "required_by": in_week, "company_id": company["id"],
+        "department_id": department, "delivery_location": "Noida Store", "purpose": f"Desk PR {TAG}",
+        "items": [{"product_name": f"Direct PO Test {TAG}", "sku": SKU, "uom": "Nos", "quantity": 6},
+                  {"product_name": "Cable tray", "uom": "Nos", "quantity": 3},
+                  {"product_name": "Wall bracket", "uom": "Nos", "quantity": 2}],
+    })
+    desk_pr = data(r)
+    check("the buyer raises a desk requisition", r.status_code == 200, r.text[:200])
+    extra_prs.append(desk_pr.get("id"))
+    line_a, line_b, line_c = (i["id"] for i in desk_pr["items"])
+    options = data(api("get", "/purchase-orders/requisitions", buyer))
+    mine = [o for o in options if o["id"] == desk_pr["id"]]
+    check("it is offered on the form, with 3 open lines", mine and mine[0]["open_lines"] == 3, str(mine))
+    r = api("get", "/purchase-orders/requisitions", salesperson)
+    check("no PO permission, no requisitions offered", r.status_code == 403, str(r.status_code))
+    fill = data(api("get", f"/purchase-orders/requisitions/{desk_pr['id']}", buyer))
+    check("the prefill carries its company, date, place and lines",
+          fill["company_id"] == company["id"] and fill["required_by"] == in_week and fill["delivery_location"] == "Noida Store"
+          and [i["id"] for i in fill["items"]] == [line_a, line_b, line_c], str(fill)[:300])
+
+    # Quotes: one vendor current, one expired.
+    for vendor_id, line, rate in ((quoting_vendor, line_b, 700), (late_vendor, line_c, 900)):
+        r = api("post", "/vendor-quotations", buyer, json={
+            "requisition_id": desk_pr["id"], "vendor_id": vendor_id, "quotation_date": date.today().isoformat(),
+            "valid_until": in_week, "attachments": [attachment(buyer)],
+            "items": [{"requisition_item_id": line, "quantity": 3 if line == line_b else 2, "unit_rate": rate, "gst_rate": 18}],
+        })
+        check(f"vendor {vendor_id} quotes", r.status_code == 200, r.text[:200])
+    with SessionLocal() as session:
+        session.execute(text("update vendor_quotation set valid_until = current_date - 1 where requisition_id = :r and vendor_id = :v"),
+                        {"r": desk_pr["id"], "v": late_vendor})
+        session.commit()
+    fill = data(api("get", f"/purchase-orders/requisitions/{desk_pr['id']}", buyer))
+    late = [q for q in fill["quotations"] if q["vendor_id"] == late_vendor]
+    check("the prefill shows each vendor's quotation, the expired one marked", len(fill["quotations"]) == 2
+          and late and late[0]["expired"], str(fill["quotations"])[:300])
+
+    def against(**changes):
+        return body(requisition_id=desk_pr["id"], **changes)
+
+    before = prs_now()
+    for name, payload, code in [
+        ("a line of another requisition", against(items=[{"requisition_item_id": 999999999, "quantity": 1, "unit_rate": 5}]), 400),
+        ("more than the requisition asks for", against(items=[{"requisition_item_id": line_a, "quantity": 7, "unit_rate": 5}]), 400),
+        ("a different company from the requisition's",
+         against(company_id=next((c["id"] for c in meta["companies"] if c["id"] != company["id"]), str(uuid.uuid4())),
+                 items=[{"requisition_item_id": line_a, "quantity": 1, "unit_rate": 5}]), 400),
+    ]:
+        r = api("post", "/purchase-orders/direct", buyer, json=payload)
+        check(f"refused: {name}", r.status_code == code, f"{r.status_code} {r.text[:160]}")
+    r = api("post", "/purchase-orders/direct", salesperson, json=against(items=[{"requisition_item_id": line_a, "quantity": 1, "unit_rate": 5}]))
+    check("refused: a salesperson", r.status_code == 403, str(r.status_code))
+
+    r = api("post", "/purchase-orders/direct", buyer, json=against(items=[
+        {"requisition_item_id": line_a, "quantity": 6, "unit_rate": 2000, "gst_rate": 18}]))
+    po_a = data(r)
+    pos.append(po_a.get("id") if r.status_code == 200 else None)
+    check("a PO for one line, on the same requisition, with the form's prices",
+          r.status_code == 200 and po_a["requisition_id"] == desk_pr["id"] and po_a["grand_total"] == 14160
+          and [i["sku"] for i in po_a["items"]] == [SKU], r.text[:200])
+    check("no new requisition was raised for it", prs_now() == before, f"{before} -> {prs_now()}")
+    r = api("post", "/purchase-orders/direct", buyer, json=against(items=[{"requisition_item_id": line_a, "quantity": 1, "unit_rate": 5}]))
+    check("refused: a line already on a PO", r.status_code == 409, f"{r.status_code} {r.text[:160]}")
+    mine = [o for o in data(api("get", "/purchase-orders/requisitions", buyer)) if o["id"] == desk_pr["id"]]
+    check("the requisition now shows 2 open lines", mine and mine[0]["open_lines"] == 2, str(mine))
+
+    r = api("post", "/purchase-orders/direct", buyer, json=against(vendor_id=quoting_vendor, items=[
+        {"requisition_item_id": line_b, "quantity": 3, "unit_rate": 1, "gst_rate": 0}]))
+    po_b = data(r)
+    pos.append(po_b.get("id") if r.status_code == 200 else None)
+    check("a vendor who quoted is held to the quotation, not the form's prices",
+          r.status_code == 200 and po_b["items"][0]["unit_rate"] == 700 and po_b["grand_total"] == 2478, r.text[:200])
+
+    r = api("post", "/purchase-orders/direct", buyer, json=against(vendor_id=late_vendor, items=[
+        {"requisition_item_id": line_c, "quantity": 2, "unit_rate": 950, "gst_rate": 18}]))
+    po_c = data(r)
+    pos.append(po_c.get("id") if r.status_code == 200 else None)
+    check("an expired quotation: the form's prices become its revision",
+          r.status_code == 200 and po_c["items"][0]["unit_rate"] == 950 and po_c["grand_total"] == 2242, r.text[:200])
+    statuses = [row[0] for row in SessionLocal().execute(text(
+        "select status from vendor_quotation where requisition_id = :r and vendor_id = :v order by version"),
+        {"r": desk_pr["id"], "v": late_vendor})]
+    check("and the expired one is kept as revised", statuses == ["REVISED", "SELECTED"], str(statuses))
+    mine = [o for o in data(api("get", "/purchase-orders/requisitions", buyer)) if o["id"] == desk_pr["id"]]
+    check("with every line on a PO, it is no longer offered", mine == [], str(mine))
 finally:
     with SessionLocal() as session:
         prs = [r[0] for r in session.execute(text("select requisition_id from purchase_order where id = any(:p)"),
                                              {"p": [p for p in pos if p] or [-1]})]
+        prs = list({*prs, *[p for p in extra_prs if p]})
         q = lambda sql, **p: session.execute(text(sql), p)  # noqa: E731
         q("delete from procurement_activity where requisition_id = any(:r) or (entity_type = 'purchase_order' and entity_id = any(:p))",
           r=prs or [-1], p=[p for p in pos if p] or [-1])

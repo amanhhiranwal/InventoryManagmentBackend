@@ -94,8 +94,9 @@ SIDEBARS = {
         # Stock Out is the super admin's until Roles & Access hands it out.
         ("SCM", ["Inventory", "Stock", "Stock In", "Stock Out", "Logistics"]),
         ("Customers", []),
-        # Accounts approve and pay PO instalments from the Payment Calendar.
-        ("Accounts", ["Accounts Desk", "Payment Calendar"]),
+        # Accounts approve and pay PO instalments on Payment Approvals,
+        # as a list or a calendar.
+        ("Accounts", ["Accounts Desk", "Payment Approvals"]),
         ("Reports", []),
         ("Masters", [
             "Companies", "Locations", "Customer Type", "Product Type",
@@ -105,7 +106,8 @@ SIDEBARS = {
             "Departments", "Product Categories", "PR Approval Matrix",
         ]),
         ("Workflows", []),
-        ("Procurement", ["My Requisitions", "Procurement Desk", "Purchase Orders", "Vendors", "Payment Calendar"]),
+        # The Payment Calendar is a view of Purchase Orders.
+        ("Procurement", ["My Requisitions", "Procurement Desk", "Purchase Orders", "Vendors"]),
     ],
     # The sales floor all see the same screens. What separates them is the
     # reporting line - whose records show up inside those screens - not the
@@ -143,9 +145,9 @@ SIDEBARS = {
     # A desk gets its desk and nothing else of the sales CRM - not even the
     # dashboard, so the app drops them straight onto the screen they work.
     # The Accounts role approves and pays purchase-order instalments
-    # (purchase_order.pay), so it has the Payment Calendar beside its desk.
+    # (purchase_order.pay), so it has Payment Approvals beside its desk.
     "accounts": [
-        ("Accounts", ["Accounts Desk", "Payment Calendar"]),
+        ("Accounts", ["Accounts Desk", "Payment Approvals"]),
         EVERYONE_PROCUREMENT,
     ],
     # The warehouse keeps the catalogue and works no desk.
