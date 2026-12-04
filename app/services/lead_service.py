@@ -408,6 +408,34 @@ class LeadService:
         return page_of(query.order_by(Lead.created_at.desc()), page, size)
 
     @staticmethod
+    def product_categories(current_user: dict, db: Session) -> list[str]:
+        """The lead form's product categories: the Product Types master
+        (Masters > Product Type). A super admin sees them all; anyone else
+        the types their own companies' products are (and the shared
+        catalogue's)."""
+
+        from app.models.product_type import ProductType
+        from app.services.company_scope_service import CompanyScopeService
+        from app.services.inventory_service import InventoryService
+
+        companies = CompanyScopeService.visible_company_ids(current_user, db)
+        query = db.query(ProductType.name)
+        if companies is not None:
+            codes = InventoryService.items_col.distinct(
+                "product_type_code", {"company_id": {"$in": [*[str(c) for c in companies], None]}}
+            )
+            query = query.filter(ProductType.code.in_([str(c) for c in codes if c] or [""]))
+        return sorted({name.strip() for (name,) in query.all() if name and name.strip()}, key=str.lower)
+
+    @staticmethod
+    def check_product_category(value: str | None, current_user: dict, db: Session) -> None:
+        """A category given must be one of the caller's companies' own."""
+
+        name = (value or "").strip()
+        if name and name not in LeadService.product_categories(current_user, db):
+            raise HTTPException(status_code=400, detail=f"'{name}' is not a product category of your company.")
+
+    @staticmethod
     def create_lead(request, creator_id: UUID, db: Session) -> Lead:
         assigned_to_uuid = UUID(request.assigned_to_id) if getattr(request, "assigned_to_id", None) else None
 
@@ -437,6 +465,7 @@ class LeadService:
             customer_type_id=getattr(request, "customer_type_id", None),
             state_id=getattr(request, "state_id", None),
             lead_source_id=getattr(request, "lead_source_id", None),
+            product_category=(getattr(request, "product_category", None) or "").strip() or None,
 
             creator_id=creator_id,
             assigned_to_id=assigned_to_uuid
@@ -615,6 +644,10 @@ class LeadService:
 
         if getattr(request, "assigned_to_id", None) is not None:
             lead.assigned_to_id = UUID(request.assigned_to_id) if request.assigned_to_id else None
+
+        # Sent as "" to clear it; left out, it stays as it was.
+        if getattr(request, "product_category", None) is not None:
+            lead.product_category = request.product_category.strip() or None
 
         db.commit()
         db.refresh(lead)

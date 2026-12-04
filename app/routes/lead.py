@@ -70,6 +70,7 @@ def create_lead(
     check_gstin(request.gst_number)
     check_pan(request.pan_number)
     check_pin(request.zip_code)
+    LeadService.check_product_category(request.product_category, current_user, db)
 
     lead = LeadService.create_lead(request, UUID(user_id), db)
     return {
@@ -100,6 +101,7 @@ def create_lead(
             "state_name": lead.state.name if lead.state else None,
             "lead_source_id": lead.lead_source_id,
             "lead_source_name": lead.lead_source.name if lead.lead_source else None,
+            "product_category": lead.product_category,
             "creator_id": str(lead.creator_id),
             "creator_name": creator_name,
             "assigned_to_id": str(lead.assigned_to_id) if lead.assigned_to_id else None,
@@ -180,6 +182,7 @@ def get_leads(
                 "state_name": lead_row.state.name if lead_row.state else None,
                 "lead_source_id": lead_row.lead_source_id,
                 "lead_source_name": lead_row.lead_source.name if lead_row.lead_source else None,
+                "product_category": lead_row.product_category,
                 "creator_id": str(lead_row.creator_id),
                 "creator_name": names_map.get(str(lead_row.creator_id), "Unknown"),
                 "assigned_to_id": str(lead_row.assigned_to_id) if lead_row.assigned_to_id else None,
@@ -193,6 +196,12 @@ def get_leads(
         "total": total,
         "summary": LeadService.summarise(user_id, is_super_admin, db, search),
     }
+
+@router.get("/product-categories")
+def lead_product_categories(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """The product categories of the caller's own companies, for the lead form."""
+    return {"success": True, "data": LeadService.product_categories(current_user, db)}
+
 
 @router.get("/{lead_id}")
 def get_lead(
@@ -256,6 +265,7 @@ def get_lead(
             "lead_source_name": (
                 lead.lead_source.name if lead.lead_source else None
             ),
+            "product_category": lead.product_category,
             "creator_id": str(lead.creator_id),
             "creator_name": names_map.get(str(lead.creator_id), "Unknown"),
             "assigned_to_id": (
@@ -405,6 +415,16 @@ def update_lead(
     role_id = current_user.get("role_id")
     role_ids = {role_id} if role_id else set()
 
+    # Checked only when it changes: a category someone else set stays
+    # through an edit by a person whose company does not have it.
+    if request.product_category is not None:
+        from app.models.lead import Lead
+
+        current = (
+            db.query(Lead.product_category).filter(Lead.id == int(lead_id)).scalar() if lead_id.isdigit() else None
+        )
+        if (request.product_category or "").strip() != (current or ""):
+            LeadService.check_product_category(request.product_category, current_user, db)
     lead = LeadService.update_lead(lead_id, request, user_id, is_super_admin, role_ids, db)
     return {
         "success": True,
@@ -435,6 +455,7 @@ def update_lead(
             "state_name": lead.state.name if lead.state else None,
             "lead_source_id": lead.lead_source_id,
             "lead_source_name": lead.lead_source.name if lead.lead_source else None,
+            "product_category": lead.product_category,
             "creator_id": str(lead.creator_id),
             "assigned_to_id": str(lead.assigned_to_id) if lead.assigned_to_id else None,
             "created_at": iso(lead.created_at),
