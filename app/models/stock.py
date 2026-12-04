@@ -141,6 +141,8 @@ class StockDocument(Base):
     reason_code = Column(String(30), nullable=True)
     #: Vendor returns: the GRN the goods came in on.
     grn_id = Column(Integer, ForeignKey("goods_receipt.id", ondelete="RESTRICT"), nullable=True, index=True)
+    #: A department issue: the purchase requisition it fills from stock.
+    requisition_id = Column(Integer, ForeignKey("purchase_requisition.id", ondelete="RESTRICT"), nullable=True, index=True)
     remarks = Column(Text, nullable=True)
     created_by = Column(UUID(as_uuid=True), nullable=True)
     created_by_name = Column(String(200), nullable=True)
@@ -181,6 +183,8 @@ class StockDocumentLine(Base):
     #: The stock status the line moves: UNRESTRICTED, or for a vendor
     #: return the REJECTED / BLOCKED goods the GRN set aside.
     stock_status = Column(String(20), nullable=True)
+    #: A department issue: the requisition line this quantity fills.
+    requisition_item_id = Column(Integer, ForeignKey("purchase_requisition_item.id", ondelete="RESTRICT"), nullable=True, index=True)
     #: Vendor returns: the GRN line the goods came in on.
     grn_line_id = Column(Integer, ForeignKey("goods_receipt_line.id", ondelete="RESTRICT"), nullable=True)
 

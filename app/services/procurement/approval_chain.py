@@ -3,7 +3,8 @@
 A requisition needs only the requester's reporting manager, who confirms
 the need. A purchase order carries the price, so it runs the amount bands
 of the approval matrix (Masters > PR Approval Matrix): the reporting
-manager, then the department head and finance, then the director.
+manager and department head of the procurement person who raised it, then
+finance, then the founder.
 
 Nobody ever decides a step on a record they raised; where nobody else
 holds a step, the super admins stand in, and the step says so.
@@ -165,7 +166,7 @@ def build(steps: list[str], *, requester_id, department_id, exclude: set[str], d
 
 #: What to set up so a step has someone to decide it.
 _SETUP = {
-    ApprovalStep.REPORTING_MANAGER: "set the requester's reporting manager on Users",
+    ApprovalStep.REPORTING_MANAGER: "set a reporting manager on Users for whoever raised it",
     ApprovalStep.DEPARTMENT_HEAD: "set a head for the department in Masters > Departments",
     ApprovalStep.FINANCE: "give someone the Finance role",
     ApprovalStep.DIRECTOR: "give someone the Director role",

@@ -23,7 +23,7 @@ from datetime import date, datetime, timedelta
 from io import BytesIO
 
 from fastapi import HTTPException
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.procurement import (
@@ -43,6 +43,7 @@ from app.models.procurement import (
     PurchaseOrderItem,
     PurchaseOrderPayment,
     PurchaseRequisition,
+    PurchaseRequisitionItem,
     VendorQuotation,
 )
 from app.services.procurement import approval_chain, masters, requisitions
@@ -61,6 +62,7 @@ from app.services.procurement.common import (
     require,
     text,
     today,
+    user_row,
 )
 
 MODULE = "purchase_order"
@@ -109,16 +111,61 @@ def _bill_to(db: Session) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def ordered_items(requisition_id: int, db: Session) -> set[int]:
-    """The requisition lines already on a live (not cancelled) PO."""
+def needed(item: PurchaseRequisitionItem) -> float:
+    """How much of a requisition line is to be bought: what procurement
+    approved, else what was asked for."""
+
+    return float(item.approved_quantity if item.approved_quantity is not None else item.quantity or 0)
+
+
+def ordered_quantities(requisition_id: int, db: Session) -> dict[int, float]:
+    """How much of each requisition line is on live (not cancelled) POs. A
+    line can be split across vendors, so it may be on several."""
 
     rows = (
-        db.query(PurchaseOrderItem.requisition_item_id)
+        db.query(PurchaseOrderItem.requisition_item_id, func.sum(PurchaseOrderItem.quantity))
         .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.purchase_order_id)
-        .filter(PurchaseOrder.requisition_id == requisition_id, PurchaseOrder.status.in_(LIVE))
+        .filter(PurchaseOrder.requisition_id == requisition_id, PurchaseOrder.status.in_(LIVE),
+                PurchaseOrderItem.requisition_item_id.isnot(None))
+        .group_by(PurchaseOrderItem.requisition_item_id)
         .all()
     )
-    return {row[0] for row in rows if row[0]}
+    return {item_id: float(qty or 0) for item_id, qty in rows}
+
+
+def issued_quantities(requisition_id: int, db: Session, *, excluding_document: int | None = None,
+                      posted_only: bool = False) -> dict[int, float]:
+    """How much of each requisition line is issued from stock, or about to
+    be: issues to the department not rejected (a draft or one awaiting the
+    store holds its quantity, so it is not bought as well)."""
+
+    from app.core.stock import DEPARTMENT_ISSUE_DOC, DRAFT, POSTED, SUBMITTED
+    from app.models.stock import StockDocument, StockDocumentLine
+
+    query = (
+        db.query(StockDocumentLine.requisition_item_id, func.sum(StockDocumentLine.quantity))
+        .join(StockDocument, StockDocument.id == StockDocumentLine.document_id)
+        .filter(StockDocument.doc_type == DEPARTMENT_ISSUE_DOC, StockDocument.requisition_id == requisition_id,
+                StockDocument.status.in_((POSTED,) if posted_only else (DRAFT, SUBMITTED, POSTED)),
+                StockDocumentLine.requisition_item_id.isnot(None))
+    )
+    if excluding_document:
+        query = query.filter(StockDocument.id != excluding_document)
+    return {item_id: float(qty or 0) for item_id, qty in query.group_by(StockDocumentLine.requisition_item_id).all()}
+
+
+def ordered_items(requisition_id: int, db: Session) -> set[int]:
+    """The requisition lines fully covered: their whole needed quantity is
+    on live POs (one vendor or split across several) or issued from stock."""
+
+    ordered = ordered_quantities(requisition_id, db)
+    issued = issued_quantities(requisition_id, db)
+    ids = set(ordered) | set(issued)
+    if not ids:
+        return set()
+    items = db.query(PurchaseRequisitionItem).filter(PurchaseRequisitionItem.id.in_(list(ids))).all()
+    return {item.id for item in items
+            if ordered.get(item.id, 0) + issued.get(item.id, 0) + 1e-9 >= needed(item)}
 
 
 def _sync_requisition(pr: PurchaseRequisition, db: Session) -> None:
@@ -133,6 +180,11 @@ def _sync_requisition(pr: PurchaseRequisition, db: Session) -> None:
         PurchaseOrder.requisition_id == pr.id, PurchaseOrder.status.in_(LIVE)
     ).all()
     if not live:
+        issued = issued_quantities(pr.id, db, posted_only=True)
+        if pr.items and all(issued.get(item.id, 0) + 1e-9 >= needed(item) for item in pr.items):
+            # Every line given from stock: nothing left to buy.
+            pr.procurement_status = ProcurementStatus.COMPLETED
+            return
         # Every PO was cancelled: the lines are back to being sourced.
         if pr.procurement_status in (ProcurementStatus.PO_APPROVAL, ProcurementStatus.PO_GENERATED):
             pr.procurement_status = ProcurementStatus.COMPARISON
@@ -258,6 +310,114 @@ def _rebuild_schedule(po: PurchaseOrder, db: Session) -> None:
 # ----------------------------------------------------------------------
 # Creating a PO from a quotation
 # ----------------------------------------------------------------------
+def _transport(payload: dict) -> tuple[bool | None, float | None]:
+    """Transport on the PO: (True, 0) in the product price; (False, amount)
+    paid separately; (None, None) when not chosen, keeping the quoted freight."""
+
+    if "transport_included" not in payload or payload.get("transport_included") is None:
+        return None, None
+    included = payload.get("transport_included")
+    if not isinstance(included, bool):
+        raise HTTPException(status_code=400, detail="Say whether transport is included in the price.")
+    if included:
+        return True, 0.0
+    try:
+        amount = float(payload.get("transport_charge"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Enter the transport charge paid separately.")
+    if not amount > 0 or amount > 1e9:
+        raise HTTPException(status_code=400, detail="The transport charge must be more than 0.")
+    return False, money(amount)
+
+
+def _quantities(payload: dict, lines: list, pr: PurchaseRequisition, db: Session) -> dict[int, float]:
+    """The quantity each chosen line goes on this PO at.
+
+    ``quantities`` ({requisition_item_id: qty}) splits a line across
+    vendors: each part is at most what this vendor quoted and at most what
+    is still to be ordered. A line left out takes the quoted quantity, or,
+    once part of it is on another PO, what is still open.
+    """
+
+    raw = payload.get("quantities") or {}
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="Quantities must be given per line.")
+    ordered = ordered_quantities(pr.id, db)
+    issued = issued_quantities(pr.id, db)
+    items = {item.id: item for item in pr.items}
+    take: dict[int, float] = {}
+    for line in lines:
+        item_id = line.requisition_item_id
+        item = items.get(item_id)
+        # What other POs and issues from stock already cover.
+        already = ordered.get(item_id, 0.0) + issued.get(item_id, 0.0)
+        still_open = max(0.0, needed(item) - already) if item is not None else float(line.quantity or 0)
+        value = raw.get(str(item_id), raw.get(item_id))
+        if value is None:
+            quantity = float(line.quantity or 0) if already == 0 else min(float(line.quantity or 0), still_open)
+        else:
+            try:
+                quantity = float(value)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"{line.product_name}: the quantity is not a number.")
+            if not quantity > 0:
+                raise HTTPException(status_code=400, detail=f"{line.product_name}: the quantity must be more than 0.")
+            if quantity > float(line.quantity or 0) + 1e-9:
+                raise HTTPException(status_code=400, detail=f"{line.product_name}: more than the {line.quantity:g} this vendor quoted.")
+            if quantity > still_open + 1e-9:
+                raise HTTPException(status_code=409, detail=f"{line.product_name}: only {still_open:g} is still to be ordered.")
+        if not quantity > 0:
+            raise HTTPException(status_code=409, detail=f"Already fully ordered: {line.product_name}.")
+        take[item_id] = quantity
+    return take
+
+
+def create_many(pr_id: int, payload: dict, current_user: dict, db: Session) -> list[PurchaseOrder]:
+    """One draft PO per vendor, from the vendor chosen for each line.
+
+    ``orders`` is a list of {quotation_id, requisition_item_ids, quantities,
+    payment terms, delivery_terms, warranty_terms, transport_included,
+    transport_charge, remarks}. Every quotation must be for this
+    requisition. A line may be split across orders by quantity; each order
+    is checked against what the ones before it took, and either every PO is
+    created or none is.
+    """
+
+    orders = payload.get("orders")
+    if not isinstance(orders, list) or not orders:
+        raise HTTPException(status_code=400, detail="Choose a vendor for at least one line.")
+    if len(orders) > 50:
+        raise HTTPException(status_code=400, detail="At most 50 purchase orders at once.")
+
+    seen_quotes: set[int] = set()
+    for order in orders:
+        if not isinstance(order, dict):
+            raise HTTPException(status_code=400, detail="Each order must say its quotation and lines.")
+        try:
+            qid = int(order.get("quotation_id") or 0)
+            items = {int(i) for i in order.get("requisition_item_ids") or []}
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Each order must say its quotation and lines.")
+        if not qid or not items:
+            raise HTTPException(status_code=400, detail="Each order must say its quotation and at least one line.")
+        if qid in seen_quotes:
+            raise HTTPException(status_code=400, detail="One order per vendor: the same quotation was sent twice.")
+        quote = db.query(VendorQuotation.requisition_id).filter(VendorQuotation.id == qid).first()
+        if quote is None or quote.requisition_id != pr_id:
+            raise HTTPException(status_code=400, detail="Every quotation must be for this requisition.")
+        seen_quotes.add(qid)
+
+    try:
+        created = [create(order, current_user, db, commit=False) for order in orders]
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    for po in created:
+        db.refresh(po)
+    return created
+
+
 def create(payload: dict, current_user: dict, db: Session, *, commit: bool = True) -> PurchaseOrder:
     """A draft PO to the vendor of ``quotation_id``, for the chosen lines.
 
@@ -300,8 +460,10 @@ def create(payload: dict, current_user: dict, db: Session, *, commit: bool = Tru
         raise HTTPException(status_code=409, detail=f"Already on another PO: {', '.join(clash)}.")
     if not lines:
         raise HTTPException(status_code=400, detail="Choose at least one line for this PO.")
+    take = _quantities(payload, lines, pr, db)
 
     terms = _payment_terms(payload) if payload.get("payment_term_type") else None
+    transport_included, transport_charge = _transport(payload)
 
     from app.services.sales_order_service import _hsn_for_sku
 
@@ -328,9 +490,15 @@ def create(payload: dict, current_user: dict, db: Session, *, commit: bool = Tru
         bill_to=text(payload.get("bill_to"), 600) or _bill_to(db),
         ship_to=text(payload.get("ship_to"), 600) or pr.delivery_location or _bill_to(db),
         payment_terms=(terms or {}).get("payment_terms") or quotation.payment_terms or vendor.payment_terms,
-        delivery_terms=quotation.delivery_terms,
-        freight_terms=quotation.freight_terms or vendor.freight_terms,
-        warranty_terms=quotation.warranty_terms or vendor.warranty_terms,
+        delivery_terms=text(payload.get("delivery_terms"), 300) or quotation.delivery_terms,
+        freight_terms=(
+            "Included in the product price" if transport_included
+            else f"Paid separately: Rs. {transport_charge:,.2f}" if transport_included is False
+            else quotation.freight_terms or vendor.freight_terms
+        ),
+        warranty_terms=text(payload.get("warranty_terms"), 300) or quotation.warranty_terms or vendor.warranty_terms,
+        transport_included=transport_included,
+        transport_charge=transport_charge,
         terms=[t for t in (payload.get("terms") or DEFAULT_TERMS) if str(t).strip()],
         expected_delivery=expected,
         currency=quotation.currency,
@@ -345,7 +513,16 @@ def create(payload: dict, current_user: dict, db: Session, *, commit: bool = Tru
 
     sums = {"gross": 0.0, "discount": 0.0, "taxable": 0.0, "gst": 0.0, "charges": 0.0, "total": 0.0}
     for line in lines:
-        charges = (line.freight or 0) + (line.packing or 0) + (line.other_charges or 0)
+        # Part of a split line: every quoted amount in proportion to the
+        # quantity this vendor supplies.
+        quantity = take[line.requisition_item_id]
+        part = quantity / line.quantity if line.quantity else 1.0
+        # Transport chosen on the PO replaces the freight quoted per line,
+        # so it is never counted twice.
+        quoted_freight = (line.freight or 0) * part
+        freight = 0.0 if transport_included is not None else quoted_freight
+        other = ((line.packing or 0) + (line.other_charges or 0)) * part
+        line_total = money((line.total or 0) * part - (quoted_freight - freight))
         po.items.append(PurchaseOrderItem(
             requisition_item_id=line.requisition_item_id,
             quotation_item_id=line.id,
@@ -354,22 +531,25 @@ def create(payload: dict, current_user: dict, db: Session, *, commit: bool = Tru
             hsn=line.hsn or (_hsn_for_sku(line.sku) if line.sku else None),
             description=", ".join(p for p in (line.brand, line.vendor_model) if p) or None,
             uom=line.uom,
-            quantity=line.quantity,
+            quantity=quantity,
             unit_rate=line.unit_rate,
-            discount_amount=line.discount_amount,
-            taxable_amount=line.taxable_amount,
+            discount_amount=money((line.discount_amount or 0) * part),
+            taxable_amount=money((line.taxable_amount or 0) * part),
             gst_rate=line.gst_rate,
-            gst_amount=line.gst_amount,
-            freight=line.freight or 0,
-            other_charges=money((line.packing or 0) + (line.other_charges or 0)),
-            total=line.total,
+            gst_amount=money((line.gst_amount or 0) * part),
+            freight=money(freight),
+            other_charges=money(other),
+            total=line_total,
         ))
-        sums["gross"] += line.quantity * line.unit_rate
-        sums["discount"] += line.discount_amount
-        sums["taxable"] += line.taxable_amount
-        sums["gst"] += line.gst_amount
-        sums["charges"] += charges
-        sums["total"] += line.total
+        sums["gross"] += quantity * line.unit_rate
+        sums["discount"] += (line.discount_amount or 0) * part
+        sums["taxable"] += (line.taxable_amount or 0) * part
+        sums["gst"] += (line.gst_amount or 0) * part
+        sums["charges"] += freight + other
+        sums["total"] += line_total
+    if transport_charge:
+        sums["charges"] += transport_charge
+        sums["total"] += transport_charge
 
     po.subtotal = money(sums["gross"])
     po.discount_total = money(sums["discount"])
@@ -499,10 +679,14 @@ def _submit(po: PurchaseOrder, current_user: dict, db: Session) -> None:
 
     pr = db.query(PurchaseRequisition).filter(PurchaseRequisition.id == po.requisition_id).first()
     po.approval_round = (po.approval_round or 0) + 1
+    # The PO is the procurement person's: its chain runs up their reporting
+    # line and their department (procurement), not the requester's. A PO
+    # with no recorded creator falls back to the requester, as before.
+    raiser = user_row(po.created_by, db) if po.created_by else None
     rows = approval_chain.build(
         masters.steps_for_amount(po.grand_total, db),
-        requester_id=pr.requested_by if pr else None,
-        department_id=pr.department_id if pr else None,
+        requester_id=raiser.id if raiser else (pr.requested_by if pr else None),
+        department_id=raiser.department_id if raiser else (pr.department_id if pr else None),
         exclude=_creator(po), db=db,
         company_id=pr.company_id if pr else None,
     )
@@ -979,6 +1163,8 @@ def serialize(po: PurchaseOrder, db: Session, *, full: bool = True, current_user
         "delivery_terms": po.delivery_terms,
         "freight_terms": po.freight_terms,
         "warranty_terms": po.warranty_terms,
+        "transport_included": po.transport_included,
+        "transport_charge": po.transport_charge,
         "terms": po.terms or [],
         "expected_delivery": po.expected_delivery.isoformat() if po.expected_delivery else None,
         "currency": po.currency,

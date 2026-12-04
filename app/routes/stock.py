@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.stock import (
     ADJUSTMENT_IN,
+    DEPARTMENT_ISSUE_DOC,
     DOCUMENT_PERMISSIONS,
     OPENING,
     VENDOR_RETURN_DOC,
@@ -178,6 +179,7 @@ def _document_routes(path: str, doc_type: str, noun: str) -> None:
 _document_routes("opening", OPENING, "Opening stock")
 _document_routes("adjustments", ADJUSTMENT_IN, "Adjustment")
 _document_routes("vendor-returns", VENDOR_RETURN_DOC, "Vendor return")
+_document_routes("department-issues", DEPARTMENT_ISSUE_DOC, "Issue to department")
 
 
 # ----------------------------------------------------------------------

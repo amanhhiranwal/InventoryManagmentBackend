@@ -3,7 +3,7 @@
 from datetime import date, datetime, timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.procurement import PRStatus, ProcurementStatus
@@ -494,3 +494,71 @@ def analytics(db: Session, days: int = 90) -> dict:
         },
         "quotes_per_pr": {"average": _average(quotes), "basis": len(quotes)},
     }
+
+
+def stock_for(pr, current_user: dict, db: Session) -> list[dict]:
+    """Per line of an approved requisition: its catalogue product, how much
+    is still open after POs and issues, and how much is available in each
+    store of the requisition's company the caller may see."""
+
+    import re
+    from decimal import Decimal
+    from uuid import UUID
+
+    from app.core.stock import UNRESTRICTED
+    from app.models.location import Location
+    from app.models.stock import StockBalance
+    from app.services.company_scope_service import CompanyScopeService
+    from app.services.inventory_service import InventoryService
+    from app.services.procurement import purchase_orders
+
+    ordered = purchase_orders.ordered_quantities(pr.id, db)
+    issued = purchase_orders.issued_quantities(pr.id, db)
+    allowed = CompanyScopeService.visible_warehouse_ids(current_user, db)
+    company = str(pr.company_id) if pr.company_id else None
+
+    out = []
+    for item in pr.items:
+        sku = (item.sku or "").strip().upper()
+        scope = {"company_id": {"$in": [company, None]}} if company else {}
+        if not sku and item.product_name:
+            # A line typed without a code: the catalogue product of that exact name.
+            match = InventoryService.items_col.find_one(
+                {**scope, "name": {"$regex": f"^{re.escape(item.product_name.strip())}$", "$options": "i"},
+                 "attributes.model_number": {"$nin": [None, ""]}},
+                {"attributes.model_number": 1})
+            sku = str(((match or {}).get("attributes") or {}).get("model_number") or "").strip().upper()
+        serialised = bool(sku) and InventoryService.items_col.count_documents(
+            {**scope, "attributes.model_number": {"$regex": f"^{re.escape(sku)}$", "$options": "i"},
+             "serial_number": {"$nin": [None, ""]}}, limit=1) > 0
+
+        stores = []
+        if sku:
+            query = (
+                db.query(Location.id, Location.location_name,
+                         func.sum(StockBalance.qty_on_hand - StockBalance.qty_reserved))
+                .join(StockBalance, StockBalance.warehouse_id == Location.id)
+                .filter(StockBalance.sku == sku, StockBalance.stock_status == UNRESTRICTED)
+                .group_by(Location.id, Location.location_name)
+            )
+            if company:
+                query = query.filter(StockBalance.company_id == UUID(company))
+            if allowed is not None:
+                query = query.filter(Location.id.in_([UUID(a) for a in allowed] or [UUID(int=0)]))
+            stores = [{"warehouse_id": str(wid), "warehouse_name": name, "available": float(qty or 0)}
+                      for wid, name, qty in query.all() if Decimal(qty or 0) > 0]
+
+        need = purchase_orders.needed(item)
+        out.append({
+            "requisition_item_id": item.id,
+            "product_name": item.product_name,
+            "sku": sku or None,
+            "has_serials": serialised,
+            "needed": need,
+            "ordered": ordered.get(item.id, 0.0),
+            "issued": issued.get(item.id, 0.0),
+            "open": max(0.0, need - ordered.get(item.id, 0.0) - issued.get(item.id, 0.0)),
+            "available": sum(s["available"] for s in stores),
+            "stores": stores,
+        })
+    return out

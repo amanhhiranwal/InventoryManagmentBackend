@@ -130,6 +130,11 @@ MOVED_CHILD_ORDER = {
     ("Logistics", "/fulfilment/logistics"): ((2,), 5),
     # Some databases have it at 3, level with Stock In.
     ("Stock Out", "/inventory/stock-out"): ((3,), 4),
+    # SCM in the order goods move: received (Stock In), held (Inventory,
+    # Stock), sent out (Stock Out), delivered (Logistics).
+    ("Stock In", "/inventory/stock-in"): ((3,), 1),
+    ("Inventory", "/inventory"): ((1,), 2),
+    ("Stock", "/inventory/stock"): ((2,), 3),
 }
 
 #: Top-level menus the design moved: title -> (old defaults, new default).
@@ -143,12 +148,15 @@ MOVED_DEFAULT_ORDER = {
   "Business Coordinator": ((7, 8), 4),
   "Users": ((4,), 5),
   "Technology": ((5, 8, 9), 6),
-  "SCM": ((5, 6), 7),
-  "Customers": ((2, 6, 7), 8),
-  "Accounts": ((7, 8), 9),
-  "Reports": ((6, 7, 8), 10),
-  "Masters": ((8, 9), 11),
-  "Workflows": ((9, 10), 12),
+  # Procurement sits right above SCM: requisition, purchase order, then
+  # the stock it brings in. Everything from SCM down moved one place.
+  "Procurement": ((13,), 7),
+  "SCM": ((5, 6, 7), 8),
+  "Customers": ((2, 6, 7, 8), 9),
+  "Accounts": ((7, 8, 9), 10),
+  "Reports": ((6, 7, 8, 10), 11),
+  "Masters": ((8, 9, 11), 12),
+  "Workflows": ((9, 10, 12), 13),
 }
 
 #: Set once the default menus have been checked in this process.
@@ -172,8 +180,8 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuContact",
     "path": "/sales/customers",
     "permission_key": "customer.read",
-    # After Inventory, as in the design.
-    "order_index": 8,
+    # After SCM.
+    "order_index": 9,
     "children": []
   },
   {
@@ -209,15 +217,15 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuWarehouse",
     "path": None,
     "permission_key": "inventory.read",
-    "order_index": 7,
+    "order_index": 8,
     "children": [
       # The catalogue: what is sold, with a product's stock per warehouse.
-      {"title": "Inventory", "icon": "LuPackage", "path": "/inventory", "permission_key": "inventory.read", "order_index": 1},
+      {"title": "Inventory", "icon": "LuPackage", "path": "/inventory", "permission_key": "inventory.read", "order_index": 2},
       # Stock on the shelf and everything that moves it there: ledger,
       # transfers, counts, adjustments, opening stock, vendor returns.
-      {"title": "Stock", "icon": "LuWarehouse", "path": "/inventory/stock", "permission_key": "stock.read", "order_index": 2},
+      {"title": "Stock", "icon": "LuWarehouse", "path": "/inventory/stock", "permission_key": "stock.read", "order_index": 3},
       # Goods arriving: GRN, quality check, customer returns.
-      {"title": "Stock In", "icon": "LuPackagePlus", "path": "/inventory/stock-in", "permission_key": "grn.read", "order_index": 3},
+      {"title": "Stock In", "icon": "LuPackagePlus", "path": "/inventory/stock-in", "permission_key": "grn.read", "order_index": 1},
       # Goods leaving: dispatch orders, and the earlier issued-units record.
       {"title": "Stock Out", "icon": "LuPackageMinus", "path": "/inventory/stock-out", "permission_key": "dispatch.read", "order_index": 4},
       {"title": "Logistics", "icon": "LuTruck", "path": "/fulfilment/logistics", "permission_key": "logistics_desk.read", "order_index": 5},
@@ -247,7 +255,7 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuWallet",
     "path": None,
     "permission_key": "payment_desk.read",
-    "order_index": 9,
+    "order_index": 10,
     "children": [
       {"title": "Accounts Desk", "icon": "LuWallet", "path": "/fulfilment/accounts", "permission_key": "payment_desk.read", "order_index": 1},
       # Accounts' own queue of the PO instalments procurement submit: approve
@@ -273,7 +281,7 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuTrendingUp",
     "path": "/reports",
     "permission_key": "reports.read",
-    "order_index": 10,
+    "order_index": 11,
     "children": []
   },
   {
@@ -281,7 +289,7 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuDatabase",
     "path": None,
     "permission_key": "masters.menu",
-    "order_index": 11,
+    "order_index": 12,
     "children": [
       {"title": "Companies", "icon": "LuBuilding", "path": "/companies", "permission_key": "company.read", "order_index": 1},
       {"title": "Locations", "icon": "LuMapPin", "path": "/locations", "permission_key": "location.read", "order_index": 2},
@@ -329,7 +337,7 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuGitBranch",
     "path": "/workflows",
     "permission_key": "workflow.read",
-    "order_index": 12,
+    "order_index": 13,
     "children": []
   },
   # Buying: a requisition an employee raises, up to the purchase order.
@@ -342,7 +350,7 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuShoppingCart",
     "path": None,
     "permission_key": None,
-    "order_index": 13,
+    "order_index": 7,
     "children": [
       # Approvals are a tab on My Requisitions ("Waiting on me") and are
       # decided on the requisition or PO itself, so they need no page.

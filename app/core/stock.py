@@ -29,12 +29,14 @@ VENDOR_RETURN = "VENDOR_RETURN"
 STOCK_ADJUSTMENT_IN = "STOCK_ADJUSTMENT_IN"
 STOCK_ADJUSTMENT_OUT = "STOCK_ADJUSTMENT_OUT"
 REVERSAL = "REVERSAL"
+#: Stock handed to a department against an approved purchase requisition.
+DEPARTMENT_ISSUE = "DEPARTMENT_ISSUE"
 #: Quality check moving received goods out of quarantine: to available,
 #: rejected or blocked.
 QC_STATUS_TRANSFER = "QC_STATUS_TRANSFER"
 MOVEMENT_TYPES = (QC_STATUS_TRANSFER, 
     OPENING_BALANCE, PURCHASE_RECEIPT, SALES_DISPATCH, TRANSFER_OUT, TRANSFER_IN,
-    CUSTOMER_RETURN, VENDOR_RETURN, STOCK_ADJUSTMENT_IN, STOCK_ADJUSTMENT_OUT, REVERSAL,
+    CUSTOMER_RETURN, VENDOR_RETURN, STOCK_ADJUSTMENT_IN, STOCK_ADJUSTMENT_OUT, REVERSAL, DEPARTMENT_ISSUE,
 )
 
 #: Where a serial-numbered unit is in its life.
@@ -59,13 +61,17 @@ OPENING = "OPENING"
 ADJUSTMENT_IN = "ADJUSTMENT_IN"
 ADJUSTMENT_OUT = "ADJUSTMENT_OUT"
 VENDOR_RETURN_DOC = "VENDOR_RETURN"
-DOCUMENT_TYPES = (OPENING, ADJUSTMENT_IN, ADJUSTMENT_OUT, VENDOR_RETURN_DOC)
+#: Requisitioned goods given from stock to the requester's department,
+#: instead of being bought.
+DEPARTMENT_ISSUE_DOC = "DEPARTMENT_ISSUE"
+DOCUMENT_TYPES = (OPENING, ADJUSTMENT_IN, ADJUSTMENT_OUT, VENDOR_RETURN_DOC, DEPARTMENT_ISSUE_DOC)
 
 #: Number prefix per document type: COA-OPN-2026-00001.
-DOCUMENT_PREFIX = {OPENING: "OPN", ADJUSTMENT_IN: "ADJ", ADJUSTMENT_OUT: "ADJ", VENDOR_RETURN_DOC: "VRT"}
+DOCUMENT_PREFIX = {OPENING: "OPN", ADJUSTMENT_IN: "ADJ", ADJUSTMENT_OUT: "ADJ", VENDOR_RETURN_DOC: "VRT",
+                   DEPARTMENT_ISSUE_DOC: "DIS"}
 
 #: Stock out of the warehouse (negative) or into it (positive).
-DOCUMENT_SIGN = {OPENING: 1, ADJUSTMENT_IN: 1, ADJUSTMENT_OUT: -1, VENDOR_RETURN_DOC: -1}
+DOCUMENT_SIGN = {OPENING: 1, ADJUSTMENT_IN: 1, ADJUSTMENT_OUT: -1, VENDOR_RETURN_DOC: -1, DEPARTMENT_ISSUE_DOC: -1}
 
 #: Why stock was adjusted. Required on every adjustment.
 ADJUSTMENT_REASONS = ("DAMAGE", "LOSS", "THEFT", "FOUND", "EXPIRY", "DATA_CORRECTION", "COUNT_VARIANCE", "OTHER")
@@ -165,12 +171,16 @@ APPROVE_ADJUSTMENT = "stock.adjust.approve"
 FINANCE_ADJUSTMENT = "stock.adjust.finance"
 CREATE_VENDOR_RETURN = "vendor_return.create"
 APPROVE_VENDOR_RETURN = "vendor_return.approve"
+CREATE_DEPARTMENT_ISSUE = "department_issue.create"
+APPROVE_DEPARTMENT_ISSUE = "department_issue.approve"
 PERMISSIONS.update({
     CREATE_ADJUSTMENT: "Request a stock adjustment (damage, loss, found, correction) with a reason",
     APPROVE_ADJUSTMENT: "Approve a stock adjustment, which posts it to the ledger",
     FINANCE_ADJUSTMENT: "Approve stock adjustments above the finance value limit",
     CREATE_VENDOR_RETURN: "Prepare a return of received goods to the vendor, against its GRN",
     APPROVE_VENDOR_RETURN: "Approve a vendor return, which takes the goods out of stock",
+    CREATE_DEPARTMENT_ISSUE: "Ask the store to issue a requisitioned item from stock to the requester's department",
+    APPROVE_DEPARTMENT_ISSUE: "Approve an issue to a department, which takes the goods out of stock",
 })
 
 #: Which permissions draft and approve each kind of stock document.
@@ -179,6 +189,7 @@ DOCUMENT_PERMISSIONS = {
     ADJUSTMENT_IN: (CREATE_ADJUSTMENT, APPROVE_ADJUSTMENT),
     ADJUSTMENT_OUT: (CREATE_ADJUSTMENT, APPROVE_ADJUSTMENT),
     VENDOR_RETURN_DOC: (CREATE_VENDOR_RETURN, APPROVE_VENDOR_RETURN),
+    DEPARTMENT_ISSUE_DOC: (CREATE_DEPARTMENT_ISSUE, APPROVE_DEPARTMENT_ISSUE),
 }
 
 # ----------------------------------------------------------------------

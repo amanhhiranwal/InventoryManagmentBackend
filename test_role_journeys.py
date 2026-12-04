@@ -91,8 +91,11 @@ SIDEBARS = {
         ("Business Coordinator", ["Sales Order"]),
         ("Users", []),
         ("Technology", ["Production"]),
+        # Procurement then SCM, in the order goods move: requisition,
+        # purchase order, received, held, sent out, delivered.
+        ("Procurement", ["My Requisitions", "Procurement Desk", "Purchase Orders", "Vendors"]),
         # Stock Out is the super admin's until Roles & Access hands it out.
-        ("SCM", ["Inventory", "Stock", "Stock In", "Stock Out", "Logistics"]),
+        ("SCM", ["Stock In", "Inventory", "Stock", "Stock Out", "Logistics"]),
         ("Customers", []),
         # Accounts approve and pay PO instalments on Payment Approvals,
         # as a list or a calendar.
@@ -106,8 +109,6 @@ SIDEBARS = {
             "Departments", "Product Categories", "PR Approval Matrix",
         ]),
         ("Workflows", []),
-        # The Payment Calendar is a view of Purchase Orders.
-        ("Procurement", ["My Requisitions", "Procurement Desk", "Purchase Orders", "Vendors"]),
     ],
     # The sales floor all see the same screens. What separates them is the
     # reporting line - whose records show up inside those screens - not the
@@ -121,10 +122,10 @@ SIDEBARS = {
         ("Dashboard", []),
         ("Sales", ["Leads", "Opportunity", "Proposal", "Sales Order"]),
         ("Users", []),
+        EVERYONE_PROCUREMENT,
         ("Customers", []),
         ("Reports", []),
         ("Masters", ["Reporting Chart"]),
-        EVERYONE_PROCUREMENT,
     ],
     # The founder sells like the rest of the line but holds the masters
     # that decide what is sold and at what price - which is why every
@@ -135,25 +136,25 @@ SIDEBARS = {
         ("Dashboard", []),
         ("Sales", ["Leads", "Opportunity", "Proposal", "Sales Order"]),
         ("Users", []),
+        EVERYONE_PROCUREMENT,
         ("Customers", []),
         ("Accounts", ["Accounts Desk"]),
         ("Reports", []),
         ("Masters", ["Reporting Chart"]),
         ("Workflows", []),
-        EVERYONE_PROCUREMENT,
     ],
     # A desk gets its desk and nothing else of the sales CRM - not even the
     # dashboard, so the app drops them straight onto the screen they work.
     # The Accounts role approves and pays purchase-order instalments
     # (purchase_order.pay), so it has Payment Approvals beside its desk.
     "accounts": [
-        ("Accounts", ["Accounts Desk", "Payment Approvals"]),
         EVERYONE_PROCUREMENT,
+        ("Accounts", ["Accounts Desk", "Payment Approvals"]),
     ],
     # The warehouse keeps the catalogue and works no desk.
     "inventory": [
-        ("SCM", ["Inventory"]),
         EVERYONE_PROCUREMENT,
+        ("SCM", ["Inventory"]),
     ],
     "production": [
         ("Technology", ["Production"]),
@@ -164,8 +165,8 @@ SIDEBARS = {
         EVERYONE_PROCUREMENT,
     ],
     "logistics": [
-        ("SCM", ["Logistics"]),
         EVERYONE_PROCUREMENT,
+        ("SCM", ["Logistics"]),
     ],
 }
 

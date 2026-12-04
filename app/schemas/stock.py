@@ -19,6 +19,8 @@ class DocumentLine(BaseModel):
     #: Vendor returns: the GRN line and which of its goods go back.
     grn_line_id: int | None = None
     stock_status: Literal["UNRESTRICTED", "REJECTED", "BLOCKED"] | None = None
+    #: Department issues: the requisition line this quantity fills.
+    requisition_item_id: int | None = None
 
 
 class DocumentUpdate(BaseModel):
@@ -31,6 +33,8 @@ class DocumentUpdate(BaseModel):
     reason_code: str | None = Field(default=None, max_length=30)
     #: Vendor returns: the GRN the goods came in on.
     grn_id: int | None = None
+    #: Department issues: the approved requisition filled from stock.
+    requisition_id: int | None = None
     lines: list[DocumentLine] = Field(..., min_length=1, max_length=500)
 
 

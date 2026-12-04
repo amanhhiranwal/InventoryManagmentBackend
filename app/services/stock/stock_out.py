@@ -6,6 +6,8 @@ Two views, read from the stock documents that move the goods:
               back to the supplier against their GRN.
   written_off Stock adjustments out: damage, loss, theft, expiry and the
               like, each with its reason code.
+  to_departments  Issues to a department: requisitioned goods given
+              from stock instead of being bought.
 
 Each row is one document line. "out" lists what has been posted (the goods
 have gone); "pending" lists what is waiting for approval. The figures across
@@ -21,12 +23,12 @@ from fastapi import HTTPException
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from app.core.stock import ADJUSTMENT_OUT, POSTED, SUBMITTED, VENDOR_RETURN_DOC
+from app.core.stock import ADJUSTMENT_OUT, DEPARTMENT_ISSUE_DOC, POSTED, SUBMITTED, VENDOR_RETURN_DOC
 from app.models.goods_receipt import GoodsReceipt
 from app.models.stock import StockDocument, StockDocumentLine
 from app.services.stock.queries import lookups, scope
 
-KINDS = {"returned": VENDOR_RETURN_DOC, "written_off": ADJUSTMENT_OUT}
+KINDS = {"returned": VENDOR_RETURN_DOC, "written_off": ADJUSTMENT_OUT, "to_departments": DEPARTMENT_ISSUE_DOC}
 STAGES = {"out": POSTED, "pending": SUBMITTED}
 
 
@@ -71,11 +73,18 @@ def report(kind: str, current_user: dict, db: Session, *, stage: str = "out", se
         g.id: g
         for g in (db.query(GoodsReceipt).filter(GoodsReceipt.id.in_(grn_ids)).all() if grn_ids else [])
     }
+    pr_ids = {doc.requisition_id for _, doc in page_rows if doc.requisition_id}
+    prs = {}
+    if pr_ids:
+        from app.models.procurement import PurchaseRequisition
+
+        prs = {p.id: p for p in db.query(PurchaseRequisition).filter(PurchaseRequisition.id.in_(pr_ids)).all()}
     _companies, warehouses, _bins = lookups(db)
 
     rows = []
     for line, doc in page_rows:
         grn = grns.get(doc.grn_id)
+        pr = prs.get(doc.requisition_id)
         value = _value(line.quantity, line.unit_cost)
         rows.append({
             "document_id": doc.id,
@@ -96,6 +105,10 @@ def report(kind: str, current_user: dict, db: Session, *, stage: str = "out", se
             "grn_id": doc.grn_id,
             "grn_number": grn.grn_number if grn else None,
             "supplier_name": grn.supplier_name if grn else None,
+            "requisition_id": doc.requisition_id,
+            "pr_number": pr.pr_number if pr else None,
+            "requester_name": pr.requester_name if pr else None,
+            "department_name": pr.department_name if pr else None,
             "created_by_name": doc.created_by_name,
             "approved_by_name": doc.approved_by_name,
             "posted_at": doc.posted_at.isoformat() if doc.posted_at else None,
@@ -132,6 +145,7 @@ def _summary(kind: str, filters: tuple, db: Session) -> dict:
     # Returns are grouped by what went back (rejected, damaged, good stock);
     # write-offs by their reason code.
     group = (func.coalesce(StockDocumentLine.stock_status, "UNRESTRICTED") if kind == "returned"
+             else func.coalesce(StockDocumentLine.product_name, StockDocumentLine.sku) if kind == "to_departments"
              else func.coalesce(StockDocument.reason_code, "OTHER"))
     top = (
         db.query(group, func.sum(StockDocumentLine.quantity).label("qty"))
@@ -151,5 +165,6 @@ def _summary(kind: str, filters: tuple, db: Session) -> dict:
         "pending_documents": pending_documents,
         "pending_lines": pending_lines,
         "pending_units": float(pending_units),
-        "top_reason": {"code": str(top[0]).upper(), "units": float(top[1])} if top else None,
+        "top_reason": {"code": str(top[0]) if kind == "to_departments" else str(top[0]).upper(),
+                       "units": float(top[1])} if top else None,
     }

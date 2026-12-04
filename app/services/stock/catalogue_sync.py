@@ -18,6 +18,7 @@ only stock-out, and the Inventory list is only the catalogue.
 
 import re
 import uuid
+from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy.orm import Session
@@ -229,6 +230,62 @@ def add_accepted_to_catalogue(grn, db: Session, undo: list) -> list:
                 record["received_on_grn"] = grn.grn_number
                 undo.append(("delete", items.insert_one(record).inserted_id, None))
     return undo
+
+
+def issue_off_inventory(doc, undo: list) -> None:
+    """Goods issued to a department, taken off the Inventory list while the
+    ledger is off. Every change goes on ``undo`` so the caller can reverse it.
+
+    A serial-numbered unit is marked issued (it drops out of the list); a
+    counted product is counted down, never below nothing. What the list did
+    not hold is logged, not hidden: the ledger, which is checked first,
+    is the record the issue posted against.
+    """
+
+    import logging
+
+    from app.services.inventory_service import InventoryService
+
+    items = InventoryService.items_col
+    company_id = str(doc.company_id)
+    log = logging.getLogger(__name__)
+    note = {"issued_to_department": True, "issued_document": doc.doc_number}
+
+    for line in doc.lines:
+        model = {"$regex": f"^{re.escape(line.sku)}$", "$options": "i"}
+        scope = {"attributes.model_number": model, "company_id": {"$in": [company_id, None]}, "issued": {"$ne": True}}
+
+        for serial in line.serials or []:
+            unit = items.find_one({**scope, "serial_number": {"$regex": f"^{re.escape(serial)}$", "$options": "i"}})
+            if unit is None:
+                log.warning("%s: serial %s is not on the Inventory list; the ledger was updated", doc.doc_number, serial)
+                continue
+            before = {k: unit.get(k) for k in ("attributes", "issued", "issued_at", "issued_to_department", "issued_document")}
+            attributes = dict(unit.get("attributes") or {})
+            attributes["instock"] = 0
+            items.update_one({"_id": unit["_id"]}, {"$set": {
+                "attributes": attributes, "issued": True, "issued_at": datetime.utcnow(), **note}})
+            undo.append(("restore", unit["_id"], before))
+
+        if line.serials:
+            continue
+        left = Decimal(line.quantity)
+        for counted in items.find({**scope, "serial_number": {"$in": ["", None]}}):
+            if left <= 0:
+                break
+            attributes = dict(counted.get("attributes") or {})
+            field = "instock" if "instock" in attributes or "stock" not in attributes else "stock"
+            have = Decimal(str(attributes.get(field) or 0))
+            take = min(have, left)
+            if take <= 0:
+                continue
+            before = {"attributes": dict(attributes)}
+            attributes[field] = float(have - take)
+            items.update_one({"_id": counted["_id"]}, {"$set": {"attributes": attributes}})
+            undo.append(("restore", counted["_id"], before))
+            left -= take
+        if left > 0:
+            log.warning("%s: %s short by %s on the Inventory list; the ledger was updated", doc.doc_number, line.sku, left)
 
 
 def undo_catalogue(undo: list) -> None:

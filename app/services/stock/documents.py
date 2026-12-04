@@ -34,6 +34,8 @@ from app.core.stock import (
     ADJUSTMENT_OUT,
     ADJUSTMENT_REASONS,
     BLOCKED,
+    DEPARTMENT_ISSUE,
+    DEPARTMENT_ISSUE_DOC,
     DOCUMENT_PERMISSIONS,
     DOCUMENT_PREFIX,
     DOCUMENT_SIGN,
@@ -68,6 +70,7 @@ MOVEMENT_FOR = {
     ADJUSTMENT_IN: STOCK_ADJUSTMENT_IN,
     ADJUSTMENT_OUT: STOCK_ADJUSTMENT_OUT,
     VENDOR_RETURN_DOC: VENDOR_RETURN,
+    DEPARTMENT_ISSUE_DOC: DEPARTMENT_ISSUE,
 }
 
 LABEL = {
@@ -75,6 +78,7 @@ LABEL = {
     ADJUSTMENT_IN: "Stock adjustment (in)",
     ADJUSTMENT_OUT: "Stock adjustment (out)",
     VENDOR_RETURN_DOC: "Vendor return",
+    DEPARTMENT_ISSUE_DOC: "Issue to department",
 }
 
 
@@ -148,6 +152,7 @@ def document_dict(doc: StockDocument, names=None) -> dict:
             "serials": line.serials or [],
             "stock_status": line.stock_status or UNRESTRICTED,
             "grn_line_id": line.grn_line_id,
+            "requisition_item_id": line.requisition_item_id,
         }
         for line in doc.lines
     ]
@@ -165,6 +170,7 @@ def document_dict(doc: StockDocument, names=None) -> dict:
         "reason": doc.reason,
         "reason_code": doc.reason_code,
         "grn_id": doc.grn_id,
+        "requisition_id": doc.requisition_id,
         "remarks": doc.remarks,
         "created_by": str(doc.created_by) if doc.created_by else None,
         "created_by_name": doc.created_by_name,
@@ -301,6 +307,47 @@ class StockDocumentService:
         return lines
 
     @staticmethod
+    def _department_issue_lines(doc: StockDocument, payload, warehouse: Location, db: Session) -> list[StockDocumentLine]:
+        """Lines of an issue to a department: products from the store, each
+        against a line of the approved requisition, never more than that
+        line still needs after its purchase orders and other issues."""
+
+        from app.core.procurement import PRStatus, ProcurementStatus
+        from app.models.procurement import PurchaseRequisition
+        from app.services.procurement import purchase_orders
+
+        requisition_id = getattr(payload, "requisition_id", None) or doc.requisition_id
+        pr = db.query(PurchaseRequisition).filter(PurchaseRequisition.id == requisition_id).first() if requisition_id else None
+        if pr is None:
+            raise HTTPException(status_code=400, detail="Choose the requisition the goods are issued against.")
+        if pr.status != PRStatus.APPROVED:
+            raise HTTPException(status_code=409, detail=f"{pr.pr_number} is not approved, so nothing can be issued against it.")
+        if pr.procurement_status in (ProcurementStatus.CANCELLED, ProcurementStatus.ON_HOLD):
+            raise HTTPException(status_code=409, detail=f"{pr.pr_number} is on hold or cancelled.")
+        if pr.company_id and str(pr.company_id) != str(warehouse.company_id):
+            raise HTTPException(status_code=400, detail=f"Issue from a store of {pr.pr_number}'s company.")
+        doc.requisition_id = pr.id
+
+        lines = StockDocumentService._lines(DEPARTMENT_ISSUE_DOC, payload.lines, warehouse, db)
+        items = {item.id: item for item in pr.items}
+        ordered = purchase_orders.ordered_quantities(pr.id, db)
+        issued = purchase_orders.issued_quantities(pr.id, db, excluding_document=doc.id)
+        asked: dict[int, Decimal] = {}
+        for index, (line, raw) in enumerate(zip(lines, payload.lines), start=1):
+            item = items.get(raw.requisition_item_id) if raw.requisition_item_id else None
+            if item is None:
+                raise HTTPException(status_code=400, detail=f"Line {index}: choose the requisition line it fills.")
+            asked[item.id] = asked.get(item.id, Decimal(0)) + Decimal(line.quantity)
+            still = Decimal(str(purchase_orders.needed(item))) - Decimal(str(ordered.get(item.id, 0))) - Decimal(str(issued.get(item.id, 0)))
+            if asked[item.id] > still:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Line {index}: {item.product_name} needs only {max(still, Decimal(0)).normalize()} more.",
+                )
+            line.requisition_item_id = item.id
+        return lines
+
+    @staticmethod
     def _lines(doc_type: str, payload_lines, warehouse: Location, db: Session) -> list[StockDocumentLine]:
         if not payload_lines:
             raise HTTPException(status_code=400, detail="Add at least one product.")
@@ -407,6 +454,8 @@ class StockDocumentService:
             if not doc.grn_id:
                 raise HTTPException(status_code=400, detail="Choose the GRN the goods came in on.")
             lines = StockDocumentService._vendor_return_lines(doc, payload.lines, warehouse, db)
+        elif doc_type == DEPARTMENT_ISSUE_DOC:
+            lines = StockDocumentService._department_issue_lines(doc, payload, warehouse, db)
         else:
             lines = StockDocumentService._lines(doc_type, payload.lines, warehouse, db)
 
@@ -559,7 +608,11 @@ class StockDocumentService:
                             source_line_id=str(line.id),
                             unit_cost=Decimal(line.unit_cost) if line.unit_cost is not None else None,
                             serials=list(line.serials or []),
-                            serial_status_after="RETURNED_TO_VENDOR" if doc.doc_type == VENDOR_RETURN_DOC else "WRITTEN_OFF",
+                            serial_status_after=(
+                                "RETURNED_TO_VENDOR" if doc.doc_type == VENDOR_RETURN_DOC
+                                else "ISSUED" if doc.doc_type == DEPARTMENT_ISSUE_DOC
+                                else "WRITTEN_OFF"
+                            ),
                         )
                         for line in doc.lines
                     ],
@@ -573,9 +626,37 @@ class StockDocumentService:
         doc.approved_by = user_id
         doc.approved_by_name = name
         doc.posted_at = datetime.utcnow()
-        db.commit()
+
+        undo: list = []
+        if doc.doc_type == DEPARTMENT_ISSUE_DOC:
+            try:
+                StockDocumentService._department_issue_posted(doc, db, undo)
+                db.commit()
+            except Exception:
+                db.rollback()
+                from app.services.stock.catalogue_sync import undo_catalogue
+
+                undo_catalogue(undo)
+                raise
+        else:
+            db.commit()
         db.refresh(doc)
         return document_dict(doc, lookups(db))
+
+    @staticmethod
+    def _department_issue_posted(doc: StockDocument, db: Session, undo: list) -> None:
+        """After an issue posts: the requisition counts the lines filled, and
+        while the ledger is off the Inventory list gives the goods up too."""
+
+        from app.models.procurement import PurchaseRequisition
+        from app.services.procurement.purchase_orders import _sync_requisition
+        from app.services.stock.catalogue_sync import issue_off_inventory, ledger_off
+
+        pr = db.query(PurchaseRequisition).filter(PurchaseRequisition.id == doc.requisition_id).first()
+        if pr is not None:
+            _sync_requisition(pr, db)
+        if ledger_off(db):
+            issue_off_inventory(doc, undo)
 
     @staticmethod
     def can_draft(doc_type: str, current_user: dict, db: Session) -> bool:

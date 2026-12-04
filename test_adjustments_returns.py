@@ -41,6 +41,10 @@ def data(response):
     return body.get("data", body) if isinstance(body, dict) else body
 
 
+def ok(response):
+    return response.status_code == 200
+
+
 def sql(statement, **params):
     session = SessionLocal()
     try:
@@ -205,6 +209,71 @@ try:
     r = api("post", f"/stock/vendor-returns/{ret['id']}/approve", manager)
     check("it cannot be posted twice", r.status_code == 409, str(r.status_code))
 
+    print("\nIssue to a department, from an approved requisition")
+    from app.models.procurement import PurchaseOrder as _PO
+    from app.models.procurement import PurchaseRequisition as _PR
+    from app.models.procurement import PurchaseRequisitionItem as _PRI
+
+    buyer = person("buyer", ["stock.read", "procurement.read", "department_issue.create"], [a], [wa["id"]])
+    storeman = person("store", ["stock.read", "department_issue.approve"], [a], [wa["id"]])
+    s_pr = SessionLocal()
+    pr = _PR(pr_number=f"PR-ADJ-{TAG}", requested_by=uuid.UUID(user_ids[0]), requester_name="Adj Requester",
+             department_name="Design", purchase_type="OFFICE", status="APPROVED", company_id=uuid.UUID(a), purpose="Issue test")
+    pr.items.append(_PRI(line_no=1, product_name=f"Adj Panel {TAG}", sku=SKU, uom="Nos", quantity=4))
+    s_pr.add(pr)
+    s_pr.commit()
+    pr_id, pr_item = pr.id, pr.items[0].id
+    s_pr.close()
+    # The Inventory list holds what the ledger holds, as it does while the ledger is off.
+    InventoryService.items_col.update_one({"adj_test_tag": TAG, "attributes.model_number": SKU},
+                                          {"$set": {"attributes.instock": on_hand(a, SKU)}})
+    shelf_before = on_hand(a, SKU)
+    list_before = float(InventoryService.items_col.find_one({"adj_test_tag": TAG})["attributes"]["instock"])
+
+    r = api("get", f"/procurement/requisitions/{pr_id}/stock", buyer)
+    line = (data(r) or [{}])[0] if r.status_code == 200 else {}
+    check("procurement sees the line is in stock, store by store",
+          r.status_code == 200 and line.get("sku") == SKU and line.get("available") == shelf_before and line.get("open") == 4
+          and [s["warehouse_id"] for s in line.get("stores", [])] == [wa["id"]], r.text[:200])
+
+    issue = {"warehouse_id": wa["id"], "requisition_id": pr_id,
+             "lines": [{"sku": SKU, "quantity": 3, "requisition_item_id": pr_item}]}
+    r = api("post", "/stock/department-issues", buyer, json={**issue, "lines": [{**issue["lines"][0], "quantity": 5}]})
+    check("refused: more than the requisition line needs", r.status_code == 409 and "needs only 4" in r.text, r.text[:150])
+    r = api("post", "/stock/department-issues", buyer, json={**issue, "lines": [{"sku": SKU, "quantity": 1}]})
+    check("refused: a line not tied to the requisition", r.status_code == 400, r.text[:150])
+    r = api("post", "/stock/department-issues", keeper, json=issue)
+    check("refused: someone without department_issue.create", r.status_code == 403, str(r.status_code))
+    r = api("post", "/stock/department-issues", buyer, json=issue)
+    dis = data(r) if ok(r) else {}
+    check("procurement drafts the issue of 3 against the requisition", ok(r) and dis.get("doc_type") == "DEPARTMENT_ISSUE"
+          and dis.get("requisition_id") == pr_id, r.text[:200])
+    r = api("get", f"/procurement/requisitions/{pr_id}/stock", buyer)
+    check("the draft holds its 3: only 1 is still open", data(r)[0]["open"] == 1 and data(r)[0]["issued"] == 3, r.text[:200])
+    r = api("post", "/stock/department-issues", buyer, json={**issue, "lines": [{**issue["lines"][0], "quantity": 2}]})
+    check("refused: a second issue past what is still open", r.status_code == 409 and "needs only 1" in r.text, r.text[:150])
+    api("post", f"/stock/department-issues/{dis['id']}/submit", buyer)
+    check("refused: the person who asked approves it",
+          api("post", f"/stock/department-issues/{dis['id']}/approve", buyer).status_code == 403)
+    r = api("post", f"/stock/department-issues/{dis['id']}/approve", storeman)
+    check("the store approves: the goods leave the ledger", ok(r) and on_hand(a, SKU) == shelf_before - 3
+          and rows(dis["id"], "DEPARTMENT_ISSUE") == 1, r.text[:200])
+    list_after = float(InventoryService.items_col.find_one({"adj_test_tag": TAG})["attributes"]["instock"])
+    check("and the Inventory list gives them up too", list_after == list_before - 3, f"{list_before} -> {list_after}")
+    check("the requisition is not done: 1 is still to be bought or issued",
+          scalar("select procurement_status from purchase_requisition where id = :p", p=pr_id) != "COMPLETED")
+    r = api("post", "/stock/department-issues", buyer, json={**issue, "lines": [{**issue["lines"][0], "quantity": 1}]})
+    last = data(r) if ok(r) else {}
+    api("post", f"/stock/department-issues/{last.get('id')}/submit", buyer)
+    r = api("post", f"/stock/department-issues/{last.get('id')}/approve", storeman)
+    check("the last one issued completes the requisition from stock",
+          ok(r) and scalar("select procurement_status from purchase_requisition where id = :p", p=pr_id) == "COMPLETED", r.text[:200])
+    r = api("get", "/stock/out/to_departments", admin, params={"search": dis["doc_number"]})
+    out_rows = r.json().get("data", [])
+    check("Stock Out lists it under Issued to Departments, with the requisition and department",
+          r.status_code == 200 and len(out_rows) == 1 and out_rows[0]["pr_number"] == f"PR-ADJ-{TAG}"
+          and out_rows[0]["department_name"] == "Design" and out_rows[0]["quantity"] == 3, r.text[:200])
+
     print("\nStock Out: Returned to Vendors and Written Off")
     r = api("get", "/stock/out/returned", admin, params={"search": ret["doc_number"]})
     returned = r.json().get("data", [])
@@ -242,6 +311,10 @@ finally:
         for table in ("stock_serial", "inventory_ledger", "stock_balance", "stock_document", "goods_receipt"):
             session.execute(text(f"delete from {table} where company_id = :c"), {"c": cid})
         session.execute(text("delete from document_counter where name like :n"), {"n": f"grn:{cid}:%"})
+    # The test requisition, once the issues against it are gone.
+    session.execute(text("delete from purchase_requisition_item where requisition_id in "
+                         "(select id from purchase_requisition where pr_number = :n)"), {"n": f"PR-ADJ-{TAG}"})
+    session.execute(text("delete from purchase_requisition where pr_number = :n"), {"n": f"PR-ADJ-{TAG}"})
     for uid in user_ids:
         held = [r[0] for r in session.execute(text("select role_id from user_roles where user_id = :u"), {"u": uid})]
         for table in ("user_warehouses", "user_roles", "user_companies"):

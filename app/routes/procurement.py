@@ -353,6 +353,9 @@ def _workspace(pr: PurchaseRequisition, current_user: dict, db: Session) -> dict
     data["collections"] = desk.collections(pr, db)
     data["purchase_orders"] = purchase_orders.list_orders(db, requisition_id=pr.id, size=100)["data"]
     data["ordered_item_ids"] = sorted(purchase_orders.ordered_items(pr.id, db))
+    # A line split across vendors: how much of it is on POs so far.
+    data["ordered_quantities"] = {str(k): v for k, v in purchase_orders.ordered_quantities(pr.id, db).items()}
+    data["issued_quantities"] = {str(k): v for k, v in purchase_orders.issued_quantities(pr.id, db).items()}
     return data
 
 
@@ -363,6 +366,18 @@ def procurement_requisition(pr_id: int, db: Session = Depends(get_db),
     if pr.status != "APPROVED":
         raise HTTPException(status_code=404, detail="That requisition is not with procurement.")
     return _ok(_workspace(pr, current_user, db))
+
+
+@router.get("/procurement/requisitions/{pr_id}/stock")
+def requisition_stock(pr_id: int, db: Session = Depends(get_db),
+                      current_user=Depends(require_permission("procurement.read"))):
+    """What of an approved requisition is already in stock, per line: the
+    available quantity of its product in each store of the requisition's
+    company the caller may see, so it can be issued instead of bought."""
+    pr = requisitions.get(pr_id, db)
+    if pr.status != "APPROVED":
+        raise HTTPException(status_code=404, detail="That requisition is not with procurement.")
+    return _ok(desk.stock_for(pr, current_user, db))
 
 
 @router.post("/procurement/requisitions/{pr_id}/assign")
@@ -545,6 +560,17 @@ def create_purchase_order(payload: Body, db: Session = Depends(get_db),
     """A draft PO from a vendor's quotation: {quotation_id, requisition_item_ids, payment terms...}."""
     po = purchase_orders.create(payload, current_user, db)
     return _ok(purchase_orders.serialize(po, db, current_user=current_user), f"{po.po_number} created as a draft.")
+
+
+@router.post("/procurement/requisitions/{pr_id}/purchase-orders")
+def create_vendor_purchase_orders(pr_id: int, payload: Body, db: Session = Depends(get_db),
+                                  current_user=Depends(require_permission("purchase_order.manage"))):
+    """Draft POs, one per vendor, from the vendor chosen for each line:
+    {orders: [{quotation_id, requisition_item_ids, terms...}]}."""
+    pos = purchase_orders.create_many(pr_id, payload, current_user, db)
+    numbers = ", ".join(po.po_number for po in pos)
+    return _ok([purchase_orders.serialize(po, db, current_user=current_user) for po in pos],
+               f"{len(pos)} purchase order{'s' if len(pos) != 1 else ''} created as drafts: {numbers}.")
 
 
 @router.get("/purchase-orders/form-meta")

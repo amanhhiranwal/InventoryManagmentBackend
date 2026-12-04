@@ -478,6 +478,10 @@ class PurchaseOrder(Base):
     delivery_terms = Column(String(300), nullable=True)
     freight_terms = Column(String(300), nullable=True)
     warranty_terms = Column(String(300), nullable=True)
+    #: Transport: True, in the product price (no charge); False, paid
+    #: separately (``transport_charge``, part of the total); None, as quoted.
+    transport_included = Column(Boolean, nullable=True)
+    transport_charge = Column(Float, nullable=True)
     terms = Column(JSON, nullable=True)
     expected_delivery = Column(Date, nullable=True)
     currency = Column(String(10), nullable=False, default="INR")
