@@ -29,6 +29,8 @@ class CreateLeadRequest(BaseModel):
     state_id: Optional[int] = None
     lead_source_id: Optional[int] = None
     assigned_to_id: Optional[str] = None
+    #: One of /leads/product-categories; "" clears it on an update.
+    product_category: Optional[str] = None
 
 class UpdateLeadRequest(BaseModel):
     title: Optional[str] = None
@@ -57,6 +59,8 @@ class UpdateLeadRequest(BaseModel):
     state_id: Optional[int] = None
     lead_source_id: Optional[int] = None
     assigned_to_id: Optional[str] = None
+    #: One of /leads/product-categories; "" clears it on an update.
+    product_category: Optional[str] = None
 
 class ProgressLeadRequest(BaseModel):
     stage: str

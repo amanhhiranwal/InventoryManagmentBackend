@@ -39,6 +39,10 @@ class Lead(Base):
     customer_type_id = Column(Integer, ForeignKey("sales_customer_type.id"), nullable=True)
     state_id = Column(Integer, ForeignKey("sales_state.id"), nullable=True)
     lead_source_id = Column(Integer, ForeignKey("sales_lead_source.id"), nullable=True)
+    #: The product category the enquiry is about: a Product Type of the
+    #: user's own companies' products. Null on leads raised before it was
+    #: asked.
+    product_category = Column(String(100), nullable=True)
 
     # Auth User UUID Foreign Keys
     creator_id = Column(UUID(as_uuid=True), nullable=False)
