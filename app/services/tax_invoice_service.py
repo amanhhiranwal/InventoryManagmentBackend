@@ -36,7 +36,7 @@ REQUIRED = {
     "vehicle_number": "Motor Vehicle No.",
 }
 LIMITS = {
-    "mode_of_payment": 120, "reference": 200, "buyer_order_no": 100, "other_references": 200,
+    "mode_of_payment": 500, "reference": 200, "buyer_order_no": 100, "other_references": 200,
     "dispatched_through": 120, "destination": 120, "terms_of_delivery": 300, "vehicle_number": 30,
 }
 
@@ -218,7 +218,10 @@ def prefill(order_id: int, current_user: dict, db: Session) -> dict:
             "order_number": order.order_number,
             "pi_number": pi.pi_number,
             "pi_date": data.get("issue_date"),
-            "mode_of_payment": f"{float(advance if advance is not None else 30):g}% Advance",
+            # The PI's payment terms as written; a PI without any falls
+            # back to its advance share, as before.
+            "mode_of_payment": (pi.payment_terms or "").strip()
+            or f"{float(advance if advance is not None else 30):g}% Advance",
             "reference": f"{pi.pi_number or ''} dt. {_short(data.get('issue_date'))}".strip(),
             "buyer_order_no": order.po_number or "",
             "buyer_order_date": order.po_date.date().isoformat() if order.po_date else None,

@@ -11,7 +11,7 @@ from io import BytesIO
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
-from app.services.proforma_invoice_pdf_service import BOLD, CELL_H, LEFT_W, M, _Document, _Page, _short_date
+from app.services.proforma_invoice_pdf_service import BOLD, LEFT_W, M, _Document, _Page, _short_date
 
 
 class _TaxInvoice(_Document):
@@ -47,8 +47,7 @@ class _TaxInvoice(_Document):
     def _head(self, top: float) -> float:
         bottom = super()._head(top)
         if self.invoice.terms_of_delivery:
-            grid_h = (len(self._cells({})) // 2) * CELL_H
-            self.page.text(M + LEFT_W + 1, top + grid_h + 7.2, self.invoice.terms_of_delivery[:90], 10.5, BOLD)
+            self.page.text(M + LEFT_W + 1, top + self.grid_h + 7.2, self.invoice.terms_of_delivery[:90], 10.5, BOLD)
         return bottom
 
     def _item_extra(self, item: dict) -> list[str]:

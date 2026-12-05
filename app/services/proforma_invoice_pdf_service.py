@@ -457,16 +457,38 @@ class _Document:
 
         # Right: the voucher grid.
         cells = self._cells(ship)
-
-        grid_h = (len(cells) // 2) * CELL_H
-        bottom = max(cursor, top + grid_h + 14)
         rx = M + LEFT_W
         half = RIGHT_W / 2
+
+        # A value too long for one line (payment terms in the PI's own
+        # words) wraps, smaller, and its row grows to hold it. Every value
+        # that fits draws exactly as before.
+        def wrapped(value):
+            text = str(value or "")
+            if not text or page.width(text, 11, BOLD) <= half - 2:
+                return None
+            return _p(text, 8.5, BOLD, 10.5)
+
+        def row_height(row):
+            height = CELL_H
+            for index in (2 * row, 2 * row + 1):
+                para = wrapped(cells[index][1]) if index and index < len(cells) else None
+                if para is not None:
+                    _, h = para.wrap((half - 2) * mm, PAGE_H)
+                    height = max(height, 4.6 + h / mm + 1.4)
+            return height
+
+        rows = [row_height(r) for r in range(len(cells) // 2)]
+        row_tops = [top + sum(rows[:r]) for r in range(len(rows))]
+        grid_h = sum(rows)
+        #: Where the grid ends, for Terms of Delivery drawn by a subclass.
+        self.grid_h = grid_h
+        bottom = max(cursor, top + grid_h + 14)
 
         for index, (label, value) in enumerate(cells):
             row, col = divmod(index, 2)
             x = rx + col * half
-            cell_top = top + row * CELL_H
+            cell_top = row_tops[row]
 
             if index == 0:
                 page.text(x + 1, cell_top + 3.2, "Invoice No.", 10)
@@ -476,10 +498,13 @@ class _Document:
                     page.text(x + half / 2 + 0.5, cell_top + 7.2, self.eway_bill_no(), 9, BOLD)
             else:
                 page.text(x + 1, cell_top + 3.2, label, 10)
-                if value:
+                para = wrapped(value)
+                if para is not None:
+                    page.para(para, x + 1, cell_top + 4.6, half - 2)
+                elif value:
                     page.text(x + 1, cell_top + 7.2, str(value), 11, BOLD)
 
-            page.hline(x, x + half, cell_top + CELL_H)
+            page.hline(x, x + half, cell_top + rows[row])
 
         page.vline(rx + half, top, top + grid_h)
         page.text(rx + 1, top + grid_h + 3.2, "Terms of Delivery", 10)

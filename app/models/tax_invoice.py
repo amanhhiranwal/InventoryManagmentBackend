@@ -45,7 +45,8 @@ class TaxInvoice(Base):
     grand_total = Column(Float, nullable=False, default=0.0)
 
     # The voucher grid, as Accounts fill it in.
-    mode_of_payment = Column(String(120), nullable=True)
+    #: The PI's payment terms, as written there (up to its own 500).
+    mode_of_payment = Column(String(500), nullable=True)
     reference = Column(String(200), nullable=True)
     buyer_order_no = Column(String(100), nullable=True)
     buyer_order_date = Column(Date, nullable=True)

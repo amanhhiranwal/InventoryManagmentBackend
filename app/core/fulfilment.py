@@ -105,7 +105,7 @@ DESKS: dict[str, Desk] = {
     SalesOrderStatus.READY: Desk(
         role=ACCOUNTS,
         asks=(
-            "Create the tax invoice. Above Rs 50,000, generate the e-way bill, "
+            "Create the tax invoice. At ₹50,000 or more, generate the e-way bill, "
             "then send the order to logistics."
         ),
         approves_to=SalesOrderStatus.INVOICED,

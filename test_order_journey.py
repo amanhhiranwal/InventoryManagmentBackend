@@ -407,8 +407,12 @@ try:
 
     form = api("get", f"/tax-invoices/orders/{oid}/form", token["accounts"]).json()["data"]
     draft = form.get("draft") or {}
+    pis = rows(api("get", "/proforma-invoices", admin, params={"sales_order_id": oid}))
+    pi_terms = (max(pis, key=lambda p: p["id"]).get("payment_terms") or "").strip() if pis else ""
     check("the form is filled from the latest PI", draft.get("reference", "").startswith("PI-")
-          and draft.get("mode_of_payment") == "30% Advance", str({k: draft.get(k) for k in ("reference", "mode_of_payment")}))
+          and draft.get("mode_of_payment") == (pi_terms or "30% Advance"),
+          str({k: draft.get(k) for k in ("reference", "mode_of_payment")}) + f" PI terms: {pi_terms!r}")
+    check("its payment terms are the PI's own words", bool(pi_terms) and draft.get("mode_of_payment") == pi_terms)
     check("with the serials production issued", sorted((draft.get("items") or [{}])[0].get("serials") or []) == SERIALS[:2],
           str((draft.get("items") or [{}])[0].get("serials")))
     check("below Rs 50,000 no e-way bill is needed", draft.get("needs_eway_bill") is False)
