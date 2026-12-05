@@ -285,10 +285,10 @@ def _when(value: str | None) -> datetime | None:
 
 
 def _accounts_invoice(invoice_id: int, current_user: dict, db: Session) -> TaxInvoice:
-    from app.core.fulfilment import ACCOUNTS
-    from app.services.fulfilment_desk_service import FulfilmentDeskService
+    from app.services.tax_invoice_service import assert_can_raise
 
-    FulfilmentDeskService.assert_staffs(ACCOUNTS, current_user, db)
+    # The same Roles & Access tick as raising the invoice.
+    assert_can_raise(current_user, db)
     invoice = db.query(TaxInvoice).filter(TaxInvoice.id == invoice_id).with_for_update().first()
     if invoice is None or invoice.status != "GENERATED":
         raise HTTPException(status_code=404, detail="Tax invoice not found.")

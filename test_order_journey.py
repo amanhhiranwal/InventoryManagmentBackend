@@ -408,11 +408,17 @@ try:
     form = api("get", f"/tax-invoices/orders/{oid}/form", token["accounts"]).json()["data"]
     draft = form.get("draft") or {}
     pis = rows(api("get", "/proforma-invoices", admin, params={"sales_order_id": oid}))
-    pi_terms = (max(pis, key=lambda p: p["id"]).get("payment_terms") or "").strip() if pis else ""
-    check("the form is filled from the latest PI", draft.get("reference", "").startswith("PI-")
-          and draft.get("mode_of_payment") == (pi_terms or "30% Advance"),
-          str({k: draft.get(k) for k in ("reference", "mode_of_payment")}) + f" PI terms: {pi_terms!r}")
-    check("its payment terms are the PI's own words", bool(pi_terms) and draft.get("mode_of_payment") == pi_terms)
+    latest_pi = max(pis, key=lambda p: p["id"]) if pis else {}
+    advance = latest_pi.get("advance_percent")
+    pi_mode = f"{30 if advance is None else float(advance):g}% Advance"
+    check("the form is filled from the latest PI", draft.get("reference", "").startswith("PI-"),
+          str({k: draft.get(k) for k in ("reference", "mode_of_payment")}))
+    check("Mode/Terms of Payment is as the PI prints it", draft.get("mode_of_payment") == pi_mode,
+          f"{draft.get('mode_of_payment')!r} vs PI {pi_mode!r}")
+    pi_terms_list = [str(t).strip() for t in (latest_pi.get("commercial_terms") or []) if str(t).strip()]
+    check("the PI's terms & conditions come with it", draft.get("terms") == pi_terms_list, str(draft.get("terms"))[:120])
+    check("the seller is the PI's: the company is known, nobody is asked", bool(form.get("company_id")),
+          str(form.get("company_id")))
     check("the consignee comes filled (the PI's address, else the order's)",
           (draft.get("ship_to") or {}).get("city") == "Noida", str(draft.get("ship_to")))
     check("with the serials production issued", sorted((draft.get("items") or [{}])[0].get("serials") or []) == SERIALS[:2],
@@ -428,12 +434,21 @@ try:
     r = api("post", f"/tax-invoices/orders/{oid}", token["accounts"], json={**fields, "vehicle_number": ""})
     check("it is not generated with the vehicle number missing", r.status_code == 400 and "Motor Vehicle" in r.text, r.text[:140])
     r = api("post", f"/tax-invoices/orders/{oid}", token["production"], json={**fields, "vehicle_number": "UP14JT1003"})
-    check("production cannot raise it", r.status_code == 403, str(r.status_code))
+    check("production cannot raise it (not ticked in Roles & Access)",
+          r.status_code == 403 and "Roles & Access" in r.text, f"{r.status_code} {r.text[:120]}")
     r = api("post", f"/tax-invoices/orders/{oid}", token["accounts"],
             json={**fields, "vehicle_number": "UP14JT1003", "ship_to": {"street": "Elsewhere", "city": "Delhi"}})
     check("changing the ship-to needs its permission", r.status_code == 403, str(r.status_code))
-    r = api("post", f"/tax-invoices/orders/{oid}", token["accounts"], json={**fields, "vehicle_number": "up 14 jt 1003"})
+    # As the screen sends it: only the buyer's order and the vehicle.
+    screen = {"buyer_order_no": "PO-JOURNEY-1", "vehicle_number": "up 14 jt 1003"}
+    if not form.get("company_id"):
+        screen["company_id"] = fields["company_id"]
+    r = api("post", f"/tax-invoices/orders/{oid}", token["accounts"], json=screen)
     tax = r.json().get("data") or {}
+    check("the rest of the voucher is the PI's", tax.get("mode_of_payment") == pi_mode
+          and tax.get("reference") == draft.get("reference") and tax.get("dispatched_through") == "By Road"
+          and tax.get("buyer_order_no") == "PO-JOURNEY-1", str({k: tax.get(k) for k in ("mode_of_payment", "reference", "dispatched_through", "buyer_order_no")}))
+    check("the invoice carries the PI's terms", tax.get("terms") == pi_terms_list, str(tax.get("terms"))[:120])
     check("accounts generate the tax invoice", r.status_code == 200 and tax.get("invoice_number", "").startswith("TI/"),
           r.text[:160])
     check("numbered TI/<n>/<yy-yy>", bool(__import__("re").fullmatch(r"TI/\d+/\d{2}-\d{2}", tax.get("invoice_number", ""))),

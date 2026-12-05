@@ -54,9 +54,7 @@ class _TaxInvoice(_Document):
         serials = [s for s in item.get("serials") or [] if s]
         return ["Serial No-", *serials] if serials else []
 
-    def _terms(self) -> list[str]:
-        # A tax invoice carries the declaration only, not the proposal terms.
-        return []
+    # Terms & conditions: the PI's own (the base _terms), as on the PI.
 
 
 class TaxInvoicePDFService:

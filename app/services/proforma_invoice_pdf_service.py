@@ -201,6 +201,15 @@ class _Page:
         return (s * 0.62) / mm
 
 
+def mode_of_payment(data: dict) -> str:
+    """What the PI prints under Mode/Terms of Payment: its advance share.
+    30 only when no figure was set; a 0% advance is a real term (100%
+    against delivery) and prints as 0. The tax invoice carries the same."""
+
+    advance = data.get("advance_percent")
+    return f"{30 if advance is None else float(advance):g}% Advance"
+
+
 def _style(size: float, font: str = REGULAR, leading: float | None = None) -> ParagraphStyle:
     return ParagraphStyle(
         "pi",
@@ -519,15 +528,11 @@ class _Document:
 
         data = self.data
         order = data.get("sales_order") or {}
-        # 30 only when no figure was set; a 0% advance is a real term
-        # (100% against delivery) and must print as 0, as the screen does.
-        advance = data.get("advance_percent")
-        advance = 30 if advance is None else float(advance)
         return [
             (None, None),
             ("Dated", _short_date(data.get("issue_date"))),
             ("Delivery Note", ""),
-            ("Mode/Terms of Payment", f"{advance:g}% Advance"),
+            ("Mode/Terms of Payment", mode_of_payment(data)),
             ("Reference No. & Date.", order.get("order_number") or ""),
             ("Other References", ""),
             ("Buyer's Order No.", order.get("po_number") or ""),

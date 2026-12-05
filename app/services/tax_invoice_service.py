@@ -1,12 +1,12 @@
 """Tax invoices: raised by Accounts once production marks an order ready.
 
-The form is filled from the order's latest proforma invoice: the PI number
-and date as the reference, its payment terms, the buyer's order, the
-destination. Accounts complete the voucher (dispatched through, motor
-vehicle number and the rest) and generate it; the goods, rates and taxes
-are the PI's, frozen at that moment, with the serials production issued
-printed under each line. Numbered TI/<n>/<yy-yy> per selling company, from
-1 each April.
+Everything comes from the order's latest proforma invoice: the seller, the
+PI number and date as the reference, its Mode/Terms of Payment, the
+addresses, the goods, rates, taxes and terms, frozen at that moment, with
+the serials production issued printed under each line. Accounts add only
+the buyer's order and the motor vehicle number. Numbered TI/<n>/<yy-yy>
+per selling company, from 1 each April. Raising one needs the
+tax_invoice.create tick in Roles & Access.
 
 At or above Rs 50,000 the e-way bill comes next (eway_bill_service); the
 order goes on to logistics only once it has one.
@@ -17,7 +17,7 @@ from datetime import date, datetime
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.core.fulfilment import ACCOUNTS, EDIT_SHIP_TO, EWAY_BILL_THRESHOLD, LOGISTICS
+from app.core.fulfilment import ACCOUNTS, EDIT_SHIP_TO, EWAY_BILL_THRESHOLD, LOGISTICS, RAISE_TAX_INVOICE
 from app.core.timezone import now_ist
 from app.core.workflow_status import SalesOrderStatus
 from app.models.company import Company
@@ -27,12 +27,11 @@ from app.models.tax_invoice import TaxInvoice
 GENERATED = "GENERATED"
 CANCELLED = "CANCELLED"
 
-#: What Accounts must fill in before the invoice can be generated.
+#: What the invoice cannot go without. All but the vehicle come from the PI.
 REQUIRED = {
     "mode_of_payment": "Mode/Terms of Payment",
     "reference": "Reference No. & Date",
     "dispatched_through": "Dispatched through",
-    "destination": "Destination",
     "vehicle_number": "Motor Vehicle No.",
 }
 LIMITS = {
@@ -88,6 +87,16 @@ def _order(order_id: int, db: Session, *, lock: bool = False) -> SalesOrder:
     if order is None:
         raise HTTPException(status_code=404, detail="Sales order not found.")
     return order
+
+
+def assert_can_raise(current_user: dict, db: Session) -> None:
+    """Raising a tax invoice or its e-way bill: the Roles & Access tick."""
+
+    if not _has(current_user, RAISE_TAX_INVOICE, db):
+        raise HTTPException(
+            status_code=403,
+            detail="Raising tax invoices is not ticked for your role. Ask for it in Roles & Access.",
+        )
 
 
 def assert_can_see(order: SalesOrder, current_user: dict, db: Session) -> None:
@@ -148,12 +157,32 @@ def _with_serials(order: SalesOrder, items: list[dict]) -> list[dict]:
     return out
 
 
-def known_company(order: SalesOrder, db: Session | None = None):
-    """The company an order is sold from, when the system knows it: the
-    order's selling company, else the one its issued units belong to, else
-    the company the sale was raised under (the order's, then its
-    proposal's). None only when nothing records it."""
+def _pi_seller(db: Session):
+    """The company the PI is issued by: the one whose GSTIN is the seller's
+    printed on it (the Company Profile). None if no company carries it."""
 
+    from app.services.proforma_invoice_service import ProformaInvoiceService
+
+    gstin = (ProformaInvoiceService.company_profile(db).get("gstin") or "").strip().upper()
+    if not gstin:
+        return None
+    from sqlalchemy import func
+
+    row = db.query(Company.id).filter(func.upper(func.trim(Company.gst_number)) == gstin).first()
+    return row[0] if row else None
+
+
+def known_company(order: SalesOrder, db: Session | None = None):
+    """The company an order is sold from: the PI's seller (the invoice prints
+    it, so it numbers it too), else the order's selling company, else the
+    one its issued units belong to, else the company the sale was raised
+    under (the order's, then its proposal's). None only when nothing
+    records it, and only then are Accounts asked."""
+
+    if db is not None:
+        seller = _pi_seller(db)
+        if seller:
+            return seller
     if order.selling_company_id:
         return order.selling_company_id
     from app.services.stock.gate_pass import _rows_from_order
@@ -205,6 +234,25 @@ def _latest_pi(order: SalesOrder, db: Session):
     return pi
 
 
+def _voucher(order: SalesOrder, pi, data: dict, ship: dict) -> dict:
+    """The voucher fields as the PI gives them; the vehicle is Accounts'."""
+
+    from app.services.proforma_invoice_pdf_service import mode_of_payment
+
+    return {
+        # As the PI prints it under Mode/Terms of Payment.
+        "mode_of_payment": mode_of_payment(data),
+        "reference": f"{pi.pi_number or ''} dt. {_short(data.get('issue_date'))}".strip(),
+        "buyer_order_no": order.po_number or "",
+        "buyer_order_date": order.po_date.date().isoformat() if order.po_date else None,
+        "other_references": order.order_number or "",
+        "dispatched_through": "By Road",
+        "destination": ship.get("city") or "",
+        "terms_of_delivery": "",
+        "vehicle_number": "",
+    }
+
+
 def prefill(order_id: int, current_user: dict, db: Session) -> dict:
     """The form Accounts see: the voucher filled from the latest PI, the
     goods with their serials, and the invoice if it is already raised."""
@@ -213,13 +261,16 @@ def prefill(order_id: int, current_user: dict, db: Session) -> dict:
     assert_can_see(order, current_user, db)
     existing = live_invoice(order, db)
     if existing is not None:
-        return {"invoice": serialize(existing), "can_edit_ship_to": _has(current_user, EDIT_SHIP_TO, db)}
+        return {
+            "invoice": serialize(existing),
+            "can_edit_ship_to": _has(current_user, EDIT_SHIP_TO, db),
+            "can_raise": _has(current_user, RAISE_TAX_INVOICE, db),
+        }
 
     from app.services.proforma_invoice_service import serialize_proforma_invoice
 
     pi = _latest_pi(order, db)
     data = serialize_proforma_invoice(pi)
-    advance = data.get("advance_percent")
     bill, ship = _addresses(order, data)
     from app.services.company_scope_service import CompanyScopeService
 
@@ -231,6 +282,7 @@ def prefill(order_id: int, current_user: dict, db: Session) -> dict:
     return {
         "invoice": None,
         "can_edit_ship_to": _has(current_user, EDIT_SHIP_TO, db),
+        "can_raise": _has(current_user, RAISE_TAX_INVOICE, db),
         "eway_threshold": EWAY_BILL_THRESHOLD,
         # None: the system cannot tell, so Accounts choose from these.
         "company_id": str(known) if known else None,
@@ -240,18 +292,8 @@ def prefill(order_id: int, current_user: dict, db: Session) -> dict:
             "order_number": order.order_number,
             "pi_number": pi.pi_number,
             "pi_date": data.get("issue_date"),
-            # The PI's payment terms as written; a PI without any falls
-            # back to its advance share, as before.
-            "mode_of_payment": (pi.payment_terms or "").strip()
-            or f"{float(advance if advance is not None else 30):g}% Advance",
-            "reference": f"{pi.pi_number or ''} dt. {_short(data.get('issue_date'))}".strip(),
-            "buyer_order_no": order.po_number or "",
-            "buyer_order_date": order.po_date.date().isoformat() if order.po_date else None,
-            "other_references": order.order_number or "",
-            "dispatched_through": "By Road",
-            "destination": ship.get("city") or "",
-            "terms_of_delivery": "",
-            "vehicle_number": "",
+            **_voucher(order, pi, data, ship),
+            "terms": [str(t).strip() for t in (data.get("commercial_terms") or []) if str(t).strip()],
             "bill_to": bill,
             "ship_to": ship,
             "party": data.get("company_name") or data.get("customer_name"),
@@ -274,11 +316,10 @@ def generate(order_id: int, payload: dict, current_user: dict, db: Session) -> T
     so two clicks cannot raise two, and the company row so two orders cannot
     take the same number."""
 
-    from app.services.fulfilment_desk_service import FulfilmentDeskService
     from app.services.procurement.common import actor
     from app.services.proforma_invoice_service import serialize_proforma_invoice
 
-    FulfilmentDeskService.assert_staffs(ACCOUNTS, current_user, db)
+    assert_can_raise(current_user, db)
     order = _order(order_id, db, lock=True)
     if order.status != SalesOrderStatus.READY:
         raise HTTPException(status_code=409, detail=f"{order.order_number} is not ready for its tax invoice.")
@@ -286,7 +327,14 @@ def generate(order_id: int, payload: dict, current_user: dict, db: Session) -> T
         raise HTTPException(status_code=409, detail=f"{order.order_number} already has a tax invoice.")
     company_id = _selling_company(order, payload.get("company_id"), current_user, db)
 
-    fields = {key: _text(payload, key) for key in LIMITS}
+    pi = _latest_pi(order, db)
+    data = serialize_proforma_invoice(pi)
+    bill_to, ship_to = _addresses(order, data)
+    data["billing_address"], data["shipping_address"] = bill_to, ship_to
+    # The PI's values, unless the caller sends its own (the screen sends
+    # only the buyer's order and the vehicle).
+    defaults = _voucher(order, pi, data, ship_to)
+    fields = {key: _text(payload, key) or _text(defaults, key) for key in LIMITS}
     missing = [label for key, label in REQUIRED.items() if not fields[key]]
     if missing:
         raise HTTPException(status_code=400, detail=f"Fill in {', '.join(missing)} to generate the tax invoice.")
@@ -299,10 +347,6 @@ def generate(order_id: int, payload: dict, current_user: dict, db: Session) -> T
         except ValueError:
             raise HTTPException(status_code=400, detail="The buyer's order date is not a date.")
 
-    pi = _latest_pi(order, db)
-    data = serialize_proforma_invoice(pi)
-    bill_to, ship_to = _addresses(order, data)
-    data["billing_address"], data["shipping_address"] = bill_to, ship_to
     if payload.get("ship_to") is not None and payload.get("ship_to") != ship_to:
         if not _has(current_user, EDIT_SHIP_TO, db):
             raise HTTPException(status_code=403, detail="You may not change the ship-to address. Ask for it in Roles & Access.")
@@ -379,6 +423,8 @@ def serialize(invoice: TaxInvoice) -> dict:
         "ship_to": invoice.ship_to,
         "party": (invoice.data or {}).get("company_name") or (invoice.data or {}).get("customer_name"),
         "items": (invoice.data or {}).get("items") or [],
+        # The PI's terms & conditions, printed on the invoice too.
+        "terms": [str(t).strip() for t in ((invoice.data or {}).get("commercial_terms") or []) if str(t).strip()],
         "needs_eway_bill": needs_eway_bill(invoice),
         "eway_status": invoice.eway_status,
         "eway_bill_no": invoice.eway_bill_no,
