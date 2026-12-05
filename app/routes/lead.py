@@ -70,9 +70,10 @@ def create_lead(
     check_gstin(request.gst_number)
     check_pan(request.pan_number)
     check_pin(request.zip_code)
-    LeadService.check_product_category(request.product_category, current_user, db)
+    company_id = LeadService.company_for_new_lead(request.company_id, current_user, db)
+    LeadService.check_product_category(request.product_category, current_user, db, company_id)
 
-    lead = LeadService.create_lead(request, UUID(user_id), db)
+    lead = LeadService.create_lead(request, UUID(user_id), db, company_id)
     return {
         "success": True,
         "message": "Lead created successfully.",
@@ -102,6 +103,7 @@ def create_lead(
             "lead_source_id": lead.lead_source_id,
             "lead_source_name": lead.lead_source.name if lead.lead_source else None,
             "product_category": lead.product_category,
+            "company_id": str(lead.company_id) if lead.company_id else None,
             "creator_id": str(lead.creator_id),
             "creator_name": creator_name,
             "assigned_to_id": str(lead.assigned_to_id) if lead.assigned_to_id else None,
@@ -183,6 +185,7 @@ def get_leads(
                 "lead_source_id": lead_row.lead_source_id,
                 "lead_source_name": lead_row.lead_source.name if lead_row.lead_source else None,
                 "product_category": lead_row.product_category,
+                "company_id": str(lead_row.company_id) if lead_row.company_id else None,
                 "creator_id": str(lead_row.creator_id),
                 "creator_name": names_map.get(str(lead_row.creator_id), "Unknown"),
                 "assigned_to_id": str(lead_row.assigned_to_id) if lead_row.assigned_to_id else None,
@@ -198,9 +201,14 @@ def get_leads(
     }
 
 @router.get("/product-categories")
-def lead_product_categories(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    """The product categories of the caller's own companies, for the lead form."""
-    return {"success": True, "data": LeadService.product_categories(current_user, db)}
+def lead_product_categories(
+    company_id: str | None = None,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """The product categories of the caller's own companies, for the lead
+    form; of the one company chosen there when given."""
+    return {"success": True, "data": LeadService.product_categories(current_user, db, company_id)}
 
 
 @router.get("/{lead_id}")
@@ -266,6 +274,7 @@ def get_lead(
                 lead.lead_source.name if lead.lead_source else None
             ),
             "product_category": lead.product_category,
+            "company_id": str(lead.company_id) if lead.company_id else None,
             "creator_id": str(lead.creator_id),
             "creator_name": names_map.get(str(lead.creator_id), "Unknown"),
             "assigned_to_id": (
@@ -456,6 +465,7 @@ def update_lead(
             "lead_source_id": lead.lead_source_id,
             "lead_source_name": lead.lead_source.name if lead.lead_source else None,
             "product_category": lead.product_category,
+            "company_id": str(lead.company_id) if lead.company_id else None,
             "creator_id": str(lead.creator_id),
             "assigned_to_id": str(lead.assigned_to_id) if lead.assigned_to_id else None,
             "created_at": iso(lead.created_at),
@@ -600,6 +610,9 @@ def import_leads(
     }
 
     creator_id = UUID(str(current_user["user_id"]))
+    # Imported leads go under the company in use (picked at the top, or
+    # the importer's only one).
+    import_company = LeadService.company_for_new_lead(None, current_user, db)
 
     created: list[int] = []
     skipped: list[dict] = []
@@ -699,7 +712,7 @@ def import_leads(
         )
 
         try:
-            lead = LeadService.create_lead(payload, creator_id, db)
+            lead = LeadService.create_lead(payload, creator_id, db, import_company)
         except Exception as exc:  # noqa: BLE001 - one bad row, not the file
             db.rollback()
             skip(str(getattr(exc, "detail", exc))[:140])

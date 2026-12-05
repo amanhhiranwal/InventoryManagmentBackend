@@ -202,7 +202,8 @@ def sales_order_options(search: str | None = None, db: Session = Depends(get_db)
     from app.services.sales_order_service import SalesOrderService
 
     # Only the orders this person could open on the Sales Order list.
-    query = SalesOrderService.visible_query(current_user, db, search=search)
+    # Procurement does not follow the company switcher.
+    query = SalesOrderService.visible_query(current_user, db, search=search, by_company=False)
     rows = query.order_by(SalesOrder.id.desc()).limit(20).all()
     return _ok([
         {"id": r.id, "order_number": r.order_number, "customer_name": r.company_name or r.customer_name}
@@ -353,6 +354,9 @@ def _workspace(pr: PurchaseRequisition, current_user: dict, db: Session) -> dict
     data["collections"] = desk.collections(pr, db)
     data["purchase_orders"] = purchase_orders.list_orders(db, requisition_id=pr.id, size=100)["data"]
     data["ordered_item_ids"] = sorted(purchase_orders.ordered_items(pr.id, db))
+    # A line split across vendors: how much of it is on POs so far.
+    data["ordered_quantities"] = {str(k): v for k, v in purchase_orders.ordered_quantities(pr.id, db).items()}
+    data["issued_quantities"] = {str(k): v for k, v in purchase_orders.issued_quantities(pr.id, db).items()}
     return data
 
 
@@ -363,6 +367,18 @@ def procurement_requisition(pr_id: int, db: Session = Depends(get_db),
     if pr.status != "APPROVED":
         raise HTTPException(status_code=404, detail="That requisition is not with procurement.")
     return _ok(_workspace(pr, current_user, db))
+
+
+@router.get("/procurement/requisitions/{pr_id}/stock")
+def requisition_stock(pr_id: int, db: Session = Depends(get_db),
+                      current_user=Depends(require_permission("procurement.read"))):
+    """What of an approved requisition is already in stock, per line: the
+    available quantity of its product in each store of the requisition's
+    company the caller may see, so it can be issued instead of bought."""
+    pr = requisitions.get(pr_id, db)
+    if pr.status != "APPROVED":
+        raise HTTPException(status_code=404, detail="That requisition is not with procurement.")
+    return _ok(desk.stock_for(pr, current_user, db))
 
 
 @router.post("/procurement/requisitions/{pr_id}/assign")
@@ -547,6 +563,52 @@ def create_purchase_order(payload: Body, db: Session = Depends(get_db),
     return _ok(purchase_orders.serialize(po, db, current_user=current_user), f"{po.po_number} created as a draft.")
 
 
+@router.post("/procurement/requisitions/{pr_id}/purchase-orders")
+def create_vendor_purchase_orders(pr_id: int, payload: Body, db: Session = Depends(get_db),
+                                  current_user=Depends(require_permission("purchase_order.manage"))):
+    """Draft POs, one per vendor, from the vendor chosen for each line:
+    {orders: [{quotation_id, requisition_item_ids, terms...}]}."""
+    pos = purchase_orders.create_many(pr_id, payload, current_user, db)
+    numbers = ", ".join(po.po_number for po in pos)
+    return _ok([purchase_orders.serialize(po, db, current_user=current_user) for po in pos],
+               f"{len(pos)} purchase order{'s' if len(pos) != 1 else ''} created as drafts: {numbers}.")
+
+
+@router.get("/purchase-orders/form-meta")
+def purchase_order_form_meta(db: Session = Depends(get_db), current_user=Depends(require_permission("purchase_order.manage"))):
+    """New Purchase Order: the caller's companies with Bill To and warehouses, and the standard terms."""
+    return _ok(purchase_orders.form_meta(current_user, db))
+
+
+@router.get("/purchase-orders/catalogue")
+def purchase_order_catalogue(company_id: str, search: str | None = None, db: Session = Depends(get_db),
+                             current_user=Depends(require_permission("purchase_order.manage"))):
+    return _ok(purchase_orders.catalogue(company_id, search, current_user, db))
+
+
+@router.get("/purchase-orders/requisitions")
+def purchase_order_requisitions(db: Session = Depends(get_db),
+                                current_user=Depends(require_permission("purchase_order.manage"))):
+    """Approved desk requisitions with lines still to order, for New Purchase Order."""
+    return _ok(purchase_orders.requisition_options(current_user, db))
+
+
+@router.get("/purchase-orders/requisitions/{pr_id}")
+def purchase_order_requisition_prefill(pr_id: int, db: Session = Depends(get_db),
+                                       current_user=Depends(require_permission("purchase_order.manage"))):
+    """A requisition's details, open lines and vendors' quotations, to fill the form."""
+    return _ok(purchase_orders.requisition_prefill(pr_id, current_user, db))
+
+
+@router.post("/purchase-orders/direct")
+def create_direct_purchase_order(payload: Body, db: Session = Depends(get_db),
+                                 current_user=Depends(require_permission("purchase_order.manage"))):
+    """A draft PO from the New Purchase Order form: vendor, products and
+    prices, payment schedule, addresses and terms (procurement.manage too)."""
+    po = purchase_orders.create_direct(payload, current_user, db)
+    return _ok(purchase_orders.serialize(po, db, current_user=current_user), f"{po.po_number} created as a draft.")
+
+
 @router.get("/purchase-orders/{po_id}")
 def get_purchase_order(po_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     po = purchase_orders.get(po_id, db)
@@ -599,6 +661,13 @@ def update_payment(po_id: int, payment_id: int, payload: Body, db: Session = Dep
     return _ok(purchase_orders.serialize(po, db, current_user=current_user), "Payment details saved.")
 
 
+@router.get("/purchase-orders/{po_id}/payments/{payment_id}")
+def get_payment(po_id: int, payment_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """One instalment in full, with its PO, the whole schedule and its history.
+    For the purchase team and accounts (checked in the service)."""
+    return _ok(purchase_orders.payment_detail(po_id, payment_id, current_user, db))
+
+
 @router.post("/purchase-orders/{po_id}/payments/{payment_id}/action")
 def payment_action(po_id: int, payment_id: int, payload: Body, db: Session = Depends(get_db),
                    current_user=Depends(get_current_user)):
@@ -606,7 +675,7 @@ def payment_action(po_id: int, payment_id: int, payload: Body, db: Session = Dep
     submits (purchase_order.manage); accounts approve, return or mark paid
     (purchase_order.pay). Checked in the service, per action."""
     po = purchase_orders.payment_action(po_id, payment_id, payload.get("action"), payload.get("remarks"),
-                                        current_user, db)
+                                        current_user, db, paid=payload)
     messages = {"SUBMIT": "Submitted to accounts.", "APPROVE": "Payment approved.",
                 "REJECT": "Returned to procurement.", "MARK_PAID": "Marked paid."}
     return _ok(purchase_orders.serialize(po, db, current_user=current_user),

@@ -28,6 +28,8 @@ RENAMED_DEFAULT_TITLES = {
 #: "Users" and the name is freed up for the desk.
 RENAMED_BY_PATH = {
   ("Accounts", "/users"): "Users",
+  # Briefly called Products; the catalogue is Inventory again.
+  ("Products", "/inventory"): "Inventory",
 }
 
 #: Default headings renamed with what is under them, matched on the old
@@ -49,6 +51,8 @@ RENAMED_DEFAULT_GROUPS = {
 #: or already moved is left where it is.
 MOVED_UNDER_HEADING = {
     ("Inventory", "/inventory"): "SCM",
+    # The same page after its rename to Products, which runs first.
+    ("Products", "/inventory"): "SCM",
 }
 
 #: Default icons changed after they shipped: (title, old icon) -> new icon.
@@ -74,6 +78,16 @@ REICONED_DEFAULTS = {
 #: by a longer way round.
 RETIRED_DEFAULT_MENUS = {"Fulfilment", "Order Tracking"}
 
+#: A default child retired from one heading only, when the same title and
+#: path stay under another: (heading, title, path).
+RETIRED_DEFAULT_CHILDREN_UNDER = {
+    # Accounts see the calendar as a view of Payment Approvals now; it stays
+    # under Procurement.
+    ("Accounts", "Payment Calendar", "/procurement/payment-calendar"),
+    # And for procurement, a view of Purchase Orders.
+    ("Procurement", "Payment Calendar", "/procurement/payment-calendar"),
+}
+
 #: The same, for a menu that sits under another one. Matched on title and
 #: path together, so a heading somebody made themselves is never swept up.
 RETIRED_DEFAULT_CHILDREN = {
@@ -87,6 +101,40 @@ RETIRED_DEFAULT_CHILDREN = {
     ("Approved Orders", "/fulfilment/coordination"),
     # A requisition's cost centre is now the company it is for.
     ("Cost Centers", "/cost-centers"),
+    # SCM regrouped into Products, Stock, Stock In, Stock Out, Logistics:
+    # these are tabs of the Stock and Stock Out pages now.
+    ("Warehouse", "/inventory/warehouse"),
+    ("Transfers", "/inventory/transfers"),
+    ("Stock Count", "/inventory/counts"),
+    ("Dispatch", "/inventory/dispatch"),
+}
+
+#: Default pages whose view permission changed: (title, path) -> (old, new).
+#: A row still on the old key moves; one somebody changed is left alone.
+#: Stock Out now opens on dispatch orders; its earlier issued-units record
+#: keeps stock_out.read as a tick inside the page.
+REKEYED_DEFAULT_CHILDREN = {
+    ("Stock Out", "/inventory/stock-out"): ("stock_out.read", "dispatch.read"),
+}
+
+#: Pages shown in the sidebar for more than their own permission: path ->
+#: other permissions that also open it. Stock Out holds both dispatch
+#: orders (dispatch.read) and the earlier issued-units record
+#: (stock_out.read); either is a reason to see it.
+SIDEBAR_ALSO_FOR = {
+    "/inventory/stock-out": ("stock_out.read",),
+}
+
+#: Default pages under a heading that moved: (title, path) -> (olds, new).
+MOVED_CHILD_ORDER = {
+    ("Logistics", "/fulfilment/logistics"): ((2,), 5),
+    # Some databases have it at 3, level with Stock In.
+    ("Stock Out", "/inventory/stock-out"): ((3,), 4),
+    # SCM in the order goods move: received (Stock In), held (Inventory,
+    # Stock), sent out (Stock Out), delivered (Logistics).
+    ("Stock In", "/inventory/stock-in"): ((3,), 1),
+    ("Inventory", "/inventory"): ((1,), 2),
+    ("Stock", "/inventory/stock"): ((2,), 3),
 }
 
 #: Top-level menus the design moved: title -> (old defaults, new default).
@@ -100,12 +148,15 @@ MOVED_DEFAULT_ORDER = {
   "Business Coordinator": ((7, 8), 4),
   "Users": ((4,), 5),
   "Technology": ((5, 8, 9), 6),
-  "SCM": ((5, 6), 7),
-  "Customers": ((2, 6, 7), 8),
-  "Accounts": ((7, 8), 9),
-  "Reports": ((6, 7, 8), 10),
-  "Masters": ((8, 9), 11),
-  "Workflows": ((9, 10), 12),
+  # Procurement sits right above SCM: requisition, purchase order, then
+  # the stock it brings in. Everything from SCM down moved one place.
+  "Procurement": ((13,), 7),
+  "SCM": ((5, 6, 7), 8),
+  "Customers": ((2, 6, 7, 8), 9),
+  "Accounts": ((7, 8, 9), 10),
+  "Reports": ((6, 7, 8, 10), 11),
+  "Masters": ((8, 9, 11), 12),
+  "Workflows": ((9, 10, 12), 13),
 }
 
 #: Set once the default menus have been checked in this process.
@@ -129,8 +180,8 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuContact",
     "path": "/sales/customers",
     "permission_key": "customer.read",
-    # After Inventory, as in the design.
-    "order_index": 8,
+    # After SCM.
+    "order_index": 9,
     "children": []
   },
   {
@@ -166,11 +217,18 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuWarehouse",
     "path": None,
     "permission_key": "inventory.read",
-    "order_index": 7,
+    "order_index": 8,
     "children": [
-      {"title": "Inventory", "icon": "LuPackage", "path": "/inventory", "permission_key": "inventory.read", "order_index": 1},
-      {"title": "Logistics", "icon": "LuTruck", "path": "/fulfilment/logistics", "permission_key": "logistics_desk.read", "order_index": 2},
-      {"title": "Stock Out", "icon": "LuPackageMinus", "path": "/inventory/stock-out", "permission_key": "stock_out.read", "order_index": 3},
+      # The catalogue: what is sold, with a product's stock per warehouse.
+      {"title": "Inventory", "icon": "LuPackage", "path": "/inventory", "permission_key": "inventory.read", "order_index": 2},
+      # Stock on the shelf and everything that moves it there: ledger,
+      # transfers, counts, adjustments, opening stock, vendor returns.
+      {"title": "Stock", "icon": "LuWarehouse", "path": "/inventory/stock", "permission_key": "stock.read", "order_index": 3},
+      # Goods arriving: GRN, quality check, customer returns.
+      {"title": "Stock In", "icon": "LuPackagePlus", "path": "/inventory/stock-in", "permission_key": "grn.read", "order_index": 1},
+      # Goods leaving: dispatch orders, and the earlier issued-units record.
+      {"title": "Stock Out", "icon": "LuPackageMinus", "path": "/inventory/stock-out", "permission_key": "dispatch.read", "order_index": 4},
+      {"title": "Logistics", "icon": "LuTruck", "path": "/fulfilment/logistics", "permission_key": "logistics_desk.read", "order_index": 5},
     ]
   },
   {
@@ -197,12 +255,13 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuWallet",
     "path": None,
     "permission_key": "payment_desk.read",
-    "order_index": 9,
+    "order_index": 10,
     "children": [
       {"title": "Accounts Desk", "icon": "LuWallet", "path": "/fulfilment/accounts", "permission_key": "payment_desk.read", "order_index": 1},
-      # The same page as under Procurement: accounts approve and pay the
-      # instalments procurement submit.
-      {"title": "Payment Calendar", "icon": "LuCalendarDays", "path": "/procurement/payment-calendar", "permission_key": "purchase_order.pay", "order_index": 2},
+      # Accounts' own queue of the PO instalments procurement submit: approve
+      # or return them, then mark them paid, as a list or on a calendar. Not
+      # mixed with sales approvals.
+      {"title": "Payment Approvals", "icon": "LuBadgeCheck", "path": "/accounts/payment-approvals", "permission_key": "purchase_order.pay", "order_index": 2},
     ]
   },
   {
@@ -222,7 +281,7 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuTrendingUp",
     "path": "/reports",
     "permission_key": "reports.read",
-    "order_index": 10,
+    "order_index": 11,
     "children": []
   },
   {
@@ -230,7 +289,7 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuDatabase",
     "path": None,
     "permission_key": "masters.menu",
-    "order_index": 11,
+    "order_index": 12,
     "children": [
       {"title": "Companies", "icon": "LuBuilding", "path": "/companies", "permission_key": "company.read", "order_index": 1},
       {"title": "Locations", "icon": "LuMapPin", "path": "/locations", "permission_key": "location.read", "order_index": 2},
@@ -278,7 +337,7 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuGitBranch",
     "path": "/workflows",
     "permission_key": "workflow.read",
-    "order_index": 12,
+    "order_index": 13,
     "children": []
   },
   # Buying: a requisition an employee raises, up to the purchase order.
@@ -291,7 +350,7 @@ DEFAULT_MENUS_DATA = [
     "icon": "LuShoppingCart",
     "path": None,
     "permission_key": None,
-    "order_index": 13,
+    "order_index": 7,
     "children": [
       # Approvals are a tab on My Requisitions ("Waiting on me") and are
       # decided on the requisition or PO itself, so they need no page.
@@ -299,8 +358,7 @@ DEFAULT_MENUS_DATA = [
       {"title": "Procurement Desk", "icon": "LuBriefcase", "path": "/procurement/desk", "permission_key": "procurement.read", "order_index": 2},
       {"title": "Purchase Orders", "icon": "LuFileCheck", "path": "/procurement/purchase-orders", "permission_key": "purchase_order.read", "order_index": 3},
       {"title": "Vendors", "icon": "LuStore", "path": "/procurement/vendors", "permission_key": "vendor.read", "order_index": 4},
-      # Every approved PO's instalments by week, for whoever pays them.
-      {"title": "Payment Calendar", "icon": "LuCalendarDays", "path": "/procurement/payment-calendar", "permission_key": "purchase_order.read", "order_index": 5},
+      # The Payment Calendar is the Calendar view of Purchase Orders.
     ]
   },
 ]
@@ -434,12 +492,13 @@ class MenuService:
                     db.flush()
                     rows.append(parent)
 
+                # By path: the default may have been renamed since it moved.
                 spec = next(
                     c
                     for g in DEFAULT_MENUS_DATA
                     if g["title"] == heading
                     for c in g["children"]
-                    if c["title"] == title
+                    if (c.get("path") or "") == path
                 )
 
                 row.parent_id = parent.id
@@ -449,6 +508,7 @@ class MenuService:
         # Defaults withdrawn before anyone could have arranged them. Matched
         # on the title and on the path the default shipped with, so a menu
         # somebody built themselves is never swept up.
+        headings = {row.id: row.title for row in rows if row.parent_id is None}
         retired = duplicates + [
             row
             for row in rows
@@ -460,6 +520,11 @@ class MenuService:
             for row in rows
             if row.parent_id is not None
             and (row.title, row.path or "") in RETIRED_DEFAULT_CHILDREN
+        ] + [
+            row
+            for row in rows
+            if row.parent_id is not None
+            and (headings.get(row.parent_id), row.title, row.path or "") in RETIRED_DEFAULT_CHILDREN_UNDER
         ]
 
         for row in retired:
@@ -474,6 +539,18 @@ class MenuService:
             rows = [
                 r for r in rows if r.id not in gone and r.parent_id not in gone
             ]
+
+        for row in rows:
+            if row.parent_id is None:
+                continue
+            rekey = REKEYED_DEFAULT_CHILDREN.get((row.title, row.path or ""))
+            if rekey and row.permission_key == rekey[0]:
+                row.permission_key = rekey[1]
+                changed = True
+            move = MOVED_CHILD_ORDER.get((row.title, row.path or ""))
+            if move and row.order_index in move[0]:
+                row.order_index = move[1]
+                changed = True
 
         # Default positions the design changed (Customers now sits after
         # Inventory). Checked against the old defaults first, so moving one
@@ -610,7 +687,11 @@ class MenuService:
             if item["children"]:
                 allowed_children = [
                     ch for ch in item["children"]
-                    if ch["is_active"] and (not ch["permission_key"] or ch["permission_key"] in user_permissions)
+                    if ch["is_active"] and (
+                        not ch["permission_key"]
+                        or ch["permission_key"] in user_permissions
+                        or any(p in user_permissions for p in SIDEBAR_ALSO_FOR.get(ch.get("path") or "", ()))
+                    )
                 ]
                 if allowed_children:
                     item_copy = dict(item)

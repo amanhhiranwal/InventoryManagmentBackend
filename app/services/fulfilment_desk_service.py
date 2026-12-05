@@ -18,7 +18,6 @@ from datetime import date, datetime
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.core.timezone import iso, now_ist
 from app.core.fulfilment import (
     ACCOUNTS,
     BUSINESS_COORDINATOR,
@@ -30,10 +29,12 @@ from app.core.fulfilment import (
     desk_for,
     holds_desk,
 )
+from app.core.timezone import iso, now_ist
 from app.core.workflow_status import ProformaInvoiceStatus, SalesOrderStatus
 from app.models.proforma_invoice import ProformaInvoice
 from app.models.sales_order import SalesOrder
 from app.models.user import User
+
 logger = logging.getLogger(__name__)
 
 def _user(current_user: dict, db: Session) -> User | None:
@@ -413,6 +414,11 @@ class FulfilmentDeskService:
 
         lines: list[dict] = []
 
+        from app.services.stock.dispatch import ledger_live
+
+        if ledger_live(db):
+            return FulfilmentDeskService._ledger_stock(order, db)
+
         try:
             from app.services.inventory_service import InventoryService
 
@@ -488,6 +494,29 @@ class FulfilmentDeskService:
             })
 
         return lines
+
+    @staticmethod
+    def _ledger_stock(order: SalesOrder, db: Session) -> list[dict]:
+        """The same rows from the stock ledger: what is held for each line
+        (reserved, or already dispatched) plus what is still available in
+        the warehouse it ships from. Before a warehouse is chosen nothing is
+        known, which is shown as unknown rather than as zero."""
+
+        from app.services.stock.dispatch import _available, _reserved_open, ensure_lines
+
+        rows = []
+        for line in ensure_lines(order, db):
+            wanted = float(line.qty_ordered)
+            if not order.dispatch_warehouse_id:
+                rows.append({"product": line.product_name or line.sku, "sku": line.sku, "wanted": wanted,
+                             "available": None, "short": False, "known": False})
+                continue
+            held = float(_reserved_open(line.id, db) + line.qty_dispatched)
+            free = float(_available(order.selling_company_id, order.dispatch_warehouse_id, line.sku, db))
+            rows.append({"product": line.product_name or line.sku, "sku": line.sku, "wanted": wanted,
+                         "available": held + free, "short": held < wanted, "known": True})
+        db.commit()
+        return rows
 
     # ------------------------------------------------------------------
     # The numbers
@@ -839,7 +868,7 @@ class FulfilmentDeskService:
         )
 
     @staticmethod
-    def take_serials(order: SalesOrder, serials: list | None) -> list[dict]:
+    def take_serials(order: SalesOrder, serials: list | None, db: Session | None = None) -> list[dict]:
         """Check every serial production named, line by line.
 
         One serial per unit, none twice, every one on the shelf. All the
@@ -886,7 +915,7 @@ class FulfilmentDeskService:
                 )
 
         for pick in picks:
-            result = check_serial(pick["serial"], lines[pick["line"]])
+            result = check_serial(pick["serial"], lines[pick["line"]], db)
 
             if not result["found"] or not result["in_stock"] or not result["matches_line"]:
                 problems.append(result["message"])
@@ -1080,8 +1109,18 @@ class FulfilmentDeskService:
                 f"Balance {format_inr(order.outstanding_balance)}."
             )
 
+        from app.services.stock.dispatch import assert_dispatched, assert_stock_ready, ledger_live
+
+        live = ledger_live(db)
+
+        # With the stock ledger live, serials are picked on the dispatch
+        # order and stock leaves when it is committed; production confirm
+        # the goods are reserved instead of naming serials here.
         if approve and order.status == SalesOrderStatus.PROCUREMENT:
-            picks = FulfilmentDeskService.take_serials(order, serials)
+            if live:
+                assert_stock_ready(order, db)
+            else:
+                picks = FulfilmentDeskService.take_serials(order, serials, db)
 
         # Out for delivery: logistics name the vehicle and the driver
         # taking it, so the client and the desk know who is on the road.
@@ -1107,6 +1146,24 @@ class FulfilmentDeskService:
             order.delivery_driver_name = driver
             notes.append(f"Vehicle {vehicle}, driver {driver}.")
 
+            # The goods leave the gate on a gate pass. One that cannot be
+            # made (no selling company on an old order) does not hold the
+            # delivery up; the reason goes on the order's activity, and
+            # logistics can make it later from the order.
+            from app.services.stock.gate_pass import for_out_for_delivery
+
+            savepoint = db.begin_nested()
+            try:
+                gate_pass = for_out_for_delivery(order, current_user, db)
+                savepoint.commit()
+                notes.append(f"Gate pass {gate_pass.gate_pass_no}.")
+            except HTTPException as refused:
+                savepoint.rollback()
+                notes.append(f"No gate pass yet: {refused.detail}")
+
+        if approve and order.status == SalesOrderStatus.READY and live:
+            assert_dispatched(order, db)
+
         if approve and order.status == SalesOrderStatus.READY:
             missing = [
                 label
@@ -1128,6 +1185,7 @@ class FulfilmentDeskService:
                     order,
                     picks,
                     current_user.get("name") or current_user.get("email"),
+                    db,
                 )
             except ValueError as error:
                 raise HTTPException(status_code=409, detail=str(error))

@@ -57,6 +57,16 @@ def data(response):
     return response.json().get("data")
 
 
+def scalar(sql, **params):
+    """One value straight from the database, for what the API does not show."""
+    from sqlalchemy import text as _sql
+
+    from app.database.postgres import SessionLocal as _Session
+
+    with _Session() as session:
+        return session.execute(_sql(sql), params).scalar()
+
+
 def upload(token, name="doc.pdf"):
     content = b"%PDF-1.4\n% test document\n%%EOF\n"
     r = requests.post(f"{BASE}/attachments", headers={"Authorization": f"Bearer {token}"},
@@ -312,6 +322,34 @@ try:
 
     # ------------------------------------------------------------------
     banner("9. POs created from the chosen quotations, with payment terms")
+    # A procurement-only person, reporting to Priya: raises POs, may not approve or pay.
+    from app.database.postgres import SessionLocal as _S11
+    from app.models.permission import Permission as _Perm
+    from app.models.role import Role as _Role
+    from app.models.role_permission import RolePermission as _RP
+    from app.models.user import User as _User
+    from app.models.user_role import UserRole as _UR
+    from app.services.password_service import PasswordService as _PS
+
+    s11 = _S11()
+    buyer_role = _Role(role_name=f"Test Buyer {TAG}", description="test_procurement_flow")
+    s11.add(buyer_role)
+    s11.flush()
+    made["roles"].append(str(buyer_role.id))
+    manage_perm = s11.query(_Perm).filter(_Perm.permission_name == "purchase_order.manage").one()
+    s11.add(_RP(role_id=buyer_role.id, permission_id=manage_perm.id))
+    buyer = _User(first_name="Test", last_name=f"Buyer {TAG}", email=f"buyer.{TAG.lower()}@mailinator.com",
+                  password=_PS.hash_password(TEAM_PASSWORD), employee_id=f"TB-{TAG}",
+                  is_active=True, is_super_admin=False, must_change_password=False,
+                  # Procurement reports to Priya: a PO they raise goes up their line.
+                  reports_to_id=s11.query(_User.id).filter(_User.email == email_for("zh_north")).scalar())
+    s11.add(buyer)
+    s11.flush()
+    s11.add(_UR(user_id=buyer.id, role_id=buyer_role.id))
+    s11.commit()
+    made["users"].append(str(buyer.id))
+    s11.close()
+    buyer_token = login(f"buyer.{TAG.lower()}@mailinator.com", TEAM_PASSWORD)
     laptops_from = quotes[2]     # not the cheapest - the fastest
     r = api("post", "/purchase-orders", admin, json={
         "quotation_id": laptops_from["id"], "requisition_item_ids": [line_a["id"]],
@@ -324,7 +362,7 @@ try:
     check("a line the vendor did not quote is refused", r.status_code == 400, r.text[:150])
     r = api("post", "/purchase-orders", deepa, json={"quotation_id": laptops_from["id"]})
     check("an employee cannot create a PO", r.status_code == 403, f"{r.status_code}")
-    r = api("post", "/purchase-orders", admin, json={
+    r = api("post", "/purchase-orders", buyer_token, json={
         "quotation_id": laptops_from["id"], "requisition_item_ids": [line_a["id"]],
         "payment_term_type": "ADVANCE_CREDIT", "advance_percent": 30, "credit_days": 45, "payment_mode": "PDC",
     })
@@ -347,7 +385,7 @@ try:
     r = api("post", "/purchase-orders", admin, json={"quotation_id": quotes[0]["id"], "requisition_item_ids": [line_a["id"]]})
     check("a line already on a PO cannot go on another", r.status_code == 409, r.text[:150])
 
-    r = api("post", "/purchase-orders", admin, json={"quotation_id": quotes[0]["id"], "requisition_item_ids": [line_b["id"]]})
+    r = api("post", "/purchase-orders", buyer_token, json={"quotation_id": quotes[0]["id"], "requisition_item_ids": [line_b["id"]]})
     check("the monitors go to another vendor - a split purchase", ok(r), r.text[:150])
     po_b = data(r)
     r = api("post", f"/purchase-orders/{po_b['id']}/action", admin, json={"action": "SUBMIT"})
@@ -362,6 +400,87 @@ try:
     check("both lines show as ordered", sorted(ws["ordered_item_ids"]) == sorted([line_a["id"], line_b["id"]]))
 
     # ------------------------------------------------------------------
+    banner("9a. A vendor per item: one PO per vendor, generated together")
+    r = api("post", "/purchase-requisitions", anil, json=pr_payload([LINE_A, LINE_B], submit=True))
+    vw = data(r)
+    api("post", f"/purchase-requisitions/{vw['id']}/decision", priya, json={"decision": "APPROVE"})
+    vw = data(api("get", f"/procurement/requisitions/{vw['id']}", admin))
+    vw_a, vw_b = vw["items"][0], vw["items"][1]
+    vw_quotes = []
+    for vid, rate_a, rate_b in ((vendor_ids[0], 9000, 2000), (vendor_ids[1], 9500, 1700)):
+        r = api("post", "/vendor-quotations", admin, json={
+            "requisition_id": vw["id"], "vendor_id": vid, "quotation_date": date.today().isoformat(),
+            "valid_until": IN_A_WEEK, "attachments": [upload(admin, "quote.pdf")],
+            "items": [{"requisition_item_id": vw_a["id"], "quantity": 2, "unit_rate": rate_a, "gst_rate": 18, "freight": 300},
+                      {"requisition_item_id": vw_b["id"], "quantity": 3, "unit_rate": rate_b, "gst_rate": 18, "freight": 150}],
+        })
+        check(f"vendor {vid} quotes both lines", ok(r), r.text[:150])
+        vw_quotes.append(data(r))
+    q_a, q_b = vw_quotes          # laptops from the first vendor, monitors from the second
+    line_total = {(q["id"], i["requisition_item_id"]): i for q in vw_quotes for i in q["items"]}
+    terms = {"payment_term_type": "CREDIT_100", "credit_days": 30, "payment_mode": "BANK_TRANSFER"}
+    order_a = {"quotation_id": q_a["id"], "requisition_item_ids": [vw_a["id"]], **terms,
+               "delivery_terms": "Door delivery, Noida", "warranty_terms": "3 years onsite", "transport_included": True}
+    order_b = {"quotation_id": q_b["id"], "requisition_item_ids": [vw_b["id"]], **terms,
+               "transport_included": False, "transport_charge": 500}
+    url_vw = f"/procurement/requisitions/{vw['id']}/purchase-orders"
+    pos_before = scalar("select count(*) from purchase_order where requisition_id = :p", p=vw["id"])
+
+    check("an employee cannot generate POs", api("post", url_vw, deepa, json={"orders": [order_a]}).status_code == 403)
+    r = api("post", url_vw, buyer_token, json={"orders": [order_a, {**order_b, "requisition_item_ids": [vw_a["id"]]}]})
+    check("refused: a whole line on two orders (the first already took all of it)",
+          r.status_code == 409 and "Already" in r.text, r.text[:150])
+    r = api("post", url_vw, buyer_token, json={"orders": [
+        {**order_a, "quantities": {str(vw_a["id"]): 1}},
+        {**order_b, "requisition_item_ids": [vw_a["id"]], "quantities": {str(vw_a["id"]): 2}}]})
+    check("refused: split parts that add up to more than is needed", r.status_code == 409 and "still to be ordered" in r.text,
+          r.text[:150])
+    r = api("post", url_vw, buyer_token, json={"orders": [{**order_a, "quantities": {str(vw_a["id"]): 0}}]})
+    check("refused: a quantity of 0", r.status_code == 400, r.text[:150])
+    r = api("post", url_vw, buyer_token, json={"orders": [{**order_a, "quotation_id": quotes[0]["id"]}]})
+    check("refused: a quotation from another requisition", r.status_code == 400, r.text[:150])
+    r = api("post", url_vw, buyer_token, json={"orders": [order_a, {**order_b, "transport_charge": None}]})
+    check("refused: transport paid separately with no charge", r.status_code == 400 and "transport" in r.text.lower(), r.text[:150])
+    check("and none of the POs was created - all or nothing",
+          scalar("select count(*) from purchase_order where requisition_id = :p", p=vw["id"]) == pos_before)
+
+    # The laptops are split, one from each vendor; the monitors come from the second.
+    split_a = {**order_a, "quantities": {str(vw_a["id"]): 1}}
+    split_b = {**order_b, "requisition_item_ids": [vw_a["id"], vw_b["id"]], "quantities": {str(vw_a["id"]): 1}}
+    r = api("post", url_vw, buyer_token, json={"orders": [split_a, split_b]})
+    made_pos = data(r) if ok(r) else []
+    check("two POs generated, one per vendor", ok(r) and len(made_pos) == 2
+          and [p["vendor_id"] for p in made_pos] == [q_a["vendor_id"], q_b["vendor_id"]], r.text[:200])
+    if len(made_pos) == 2:
+        pa, pb = made_pos
+        a_from_a, a_from_b = line_total[(q_a["id"], vw_a["id"])], line_total[(q_b["id"], vw_a["id"])]
+        b_from_b = line_total[(q_b["id"], vw_b["id"])]
+        check("the laptops are split across both POs by quantity",
+              [(i["requisition_item_id"], i["quantity"]) for i in pa["items"]] == [(vw_a["id"], 1)]
+              and sorted((i["requisition_item_id"], i["quantity"]) for i in pb["items"]) == sorted([(vw_a["id"], 1), (vw_b["id"], 3)]),
+              str([(i["requisition_item_id"], i["quantity"]) for p in made_pos for i in p["items"]]))
+        check("transport in the price: half the laptop line, its quoted freight dropped, nothing added",
+              pa["transport_included"] is True and abs(pa["grand_total"] - (a_from_a["total"] / 2 - 150)) < 0.02
+              and "Included" in (pa["freight_terms"] or ""), f"{pa['grand_total']} vs {a_from_a['total'] / 2 - 150}")
+        expected_b = (a_from_b["total"] / 2 - 150) + (b_from_b["total"] - 150) + 500
+        check("transport paid separately: the charge replaces the quoted freight",
+              pb["transport_included"] is False and pb["transport_charge"] == 500
+              and abs(pb["grand_total"] - expected_b) < 0.02, f"{pb['grand_total']} vs {expected_b}")
+        check("delivery and warranty are as entered", pa["delivery_terms"] == "Door delivery, Noida"
+              and pa["warranty_terms"] == "3 years onsite")
+        check("the payments add up to each PO's total",
+              all(abs(sum(x["amount"] for x in p["payments"]) - p["grand_total"]) < 0.01 for p in made_pos))
+        ws_vw = data(api("get", f"/procurement/requisitions/{vw['id']}", admin))
+        check("both lines are fully ordered, the laptops in two parts",
+              sorted(ws_vw["ordered_item_ids"]) == sorted([vw_a["id"], vw_b["id"]])
+              and ws_vw["ordered_quantities"][str(vw_a["id"])] == 2, str(ws_vw.get("ordered_quantities")))
+    r = api("post", url_vw, buyer_token, json={"orders": [order_a]})
+    check("refused: generating again for lines already on a PO", r.status_code == 409, r.text[:150])
+    # Cancelled again, so the KPIs further down count only section 9's POs.
+    for p in made_pos:
+        api("post", f"/purchase-orders/{p['id']}/action", admin, json={"action": "CANCEL", "remarks": "Test done"})
+
+    # ------------------------------------------------------------------
     banner("10. The PO is approved by amount - and not by whoever created it")
     r = api("post", f"/purchase-orders/{po_a['id']}/payments/{po_a['payments'][0]['id']}/action",
             admin, json={"action": "SUBMIT"})
@@ -370,7 +489,7 @@ try:
     r = api("post", f"/purchase-orders/{po_a['id']}/action", admin, json={"action": "SUBMIT"})
     check("submitted for approval", ok(r) and data(r)["status"] == "PENDING_APPROVAL", r.text[:150])
     po_a = data(api("get", f"/purchase-orders/{po_a['id']}", admin))
-    check("under the first band it goes to the requester's manager", [s["step"] for s in po_a["approvals"]] == ["REPORTING_MANAGER"]
+    check("under the first band it goes to the manager of the procurement person who raised it", [s["step"] for s in po_a["approvals"]] == ["REPORTING_MANAGER"]
           and "Priya" in po_a["waiting_on"]["approver_label"], str(po_a["approvals"]))
 
     waiting = data(api("get", "/purchase-requisitions/approvals", priya))["purchase_orders"]
@@ -378,7 +497,7 @@ try:
     r = api("get", f"/purchase-orders/{po_a['id']}", priya)
     check("the manager can open it without procurement access", ok(r) and data(r)["can_decide"] is True, r.text[:150])
     check("a colleague cannot", api("get", f"/purchase-orders/{po_a['id']}", deepa).status_code == 403)
-    r = api("post", f"/purchase-orders/{po_a['id']}/decision", admin, json={"decision": "APPROVE"})
+    r = api("post", f"/purchase-orders/{po_a['id']}/decision", buyer_token, json={"decision": "APPROVE"})
     check("the person who created it cannot approve it", r.status_code == 403, f"{r.status_code}")
     r = api("post", f"/purchase-orders/{po_a['id']}/decision", priya, json={"decision": "REJECT"})
     check("a rejection needs remarks", r.status_code == 400, f"{r.status_code}")
@@ -401,32 +520,6 @@ try:
     def instalment(response, pid=None):
         return next(p for p in data(response)["payments"] if p["id"] == (pid or advance["id"])) if ok(response) else {}
 
-    # A procurement-only person: may submit, may not approve or pay.
-    from app.database.postgres import SessionLocal as _S11
-    from app.models.permission import Permission as _Perm
-    from app.models.role import Role as _Role
-    from app.models.role_permission import RolePermission as _RP
-    from app.models.user import User as _User
-    from app.models.user_role import UserRole as _UR
-    from app.services.password_service import PasswordService as _PS
-
-    s11 = _S11()
-    buyer_role = _Role(role_name=f"Test Buyer {TAG}", description="test_procurement_flow")
-    s11.add(buyer_role)
-    s11.flush()
-    made["roles"].append(str(buyer_role.id))
-    manage_perm = s11.query(_Perm).filter(_Perm.permission_name == "purchase_order.manage").one()
-    s11.add(_RP(role_id=buyer_role.id, permission_id=manage_perm.id))
-    buyer = _User(first_name="Test", last_name=f"Buyer {TAG}", email=f"buyer.{TAG.lower()}@mailinator.com",
-                  password=_PS.hash_password(TEAM_PASSWORD), employee_id=f"TB-{TAG}",
-                  is_active=True, is_super_admin=False, must_change_password=False)
-    s11.add(buyer)
-    s11.flush()
-    s11.add(_UR(user_id=buyer.id, role_id=buyer_role.id))
-    s11.commit()
-    made["users"].append(str(buyer.id))
-    s11.close()
-    buyer_token = login(f"buyer.{TAG.lower()}@mailinator.com", TEAM_PASSWORD)
 
     check("the instalments take the PO's payment mode", advance["mode"] == "PDC", str(advance))
     check("a status is waiting for procurement", advance["status"] == "PENDING", advance["status"])
@@ -615,8 +708,8 @@ try:
     _db = _Session()
     bands = _masters.steps_for_amount(big_po["grand_total"], _db)
     _db.close()
-    check("above the top band: manager, department head, finance, director",
-          bands == ["REPORTING_MANAGER", "DEPARTMENT_HEAD", "FINANCE", "DIRECTOR"], str(bands))
+    check("above the top band: manager, department head, finance, founder",
+          bands == ["REPORTING_MANAGER", "DEPARTMENT_HEAD", "FINANCE", "ROLE:Founder"], str(bands))
     r = api("post", f"/purchase-orders/{big_po['id']}/action", admin, json={"action": "SUBMIT"})
     if r.status_code == 409:
         # A step nobody holds falls to the super admins - but the only one

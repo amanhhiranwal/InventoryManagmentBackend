@@ -16,6 +16,7 @@ from app.core.workflow_status import (
     normalize_sales_order_status,
 )
 from app.models.approval import ApprovalDocument, ApprovalStatus, SalesApproval
+from app.models.opportunity import Opportunity
 from app.models.opportunity_activity import OpportunityActivity
 from app.models.quotation import Quotation
 from app.models.sales_order import SalesOrder
@@ -711,6 +712,22 @@ def _as_float(value, default: float = 0.0) -> float:
 
 
 
+def _sales_company_of(quotation_id: str | None, opportunity_id: int | None, db: Session):
+    """The company of the proposal an order is raised from, else of its
+    opportunity; None when neither has one."""
+
+    reference = (quotation_id or "").strip()
+    if reference:
+        row = db.query(Quotation.company_id).filter(Quotation.quote_number == reference).first()
+        if row and row[0]:
+            return row[0]
+    if opportunity_id:
+        row = db.query(Opportunity.company_id).filter(Opportunity.id == opportunity_id).first()
+        if row and row[0]:
+            return row[0]
+    return None
+
+
 def _opportunity_from_quotation(quotation_id: str | None, db: Session) -> int | None:
     """Resolve the opportunity behind a quotation reference.
 
@@ -1002,8 +1019,10 @@ class SalesOrderService:
         db: Session,
         search: str | None = None,
         status: str | None = None,
+        by_company: bool = True,
     ):
-        """The orders this person may see, narrowed by a search."""
+        """The orders this person may see, narrowed by a search, and by
+        the company picked at the top unless ``by_company`` is False."""
 
         if coordinates_orders(current_user, db):
             # Every approved order in the business, whoever raised it -
@@ -1015,6 +1034,11 @@ class SalesOrderService:
             query = SalesOrderRepository.visible_query(
                 db, get_visible_creator_user_ids(current_user, db)
             )
+
+        if by_company:
+            from app.services.company_scope_service import CompanyScopeService
+
+            query = CompanyScopeService.narrow_sales(query, SalesOrder.company_id, current_user, db)
 
         clause = search_clause(
             search,
@@ -1306,12 +1330,19 @@ class SalesOrderService:
         last_name = current_user.get("last_name", "")
         creator_name = f"{first_name} {last_name}".strip() or "User"
 
+        from app.services.company_scope_service import CompanyScopeService
+
         order = SalesOrder(
             order_number=(
                 request.order_number
                 or SalesOrderRepository.next_order_number(db)
             ),
             opportunity_id=opportunity_id,
+            # The proposal's company, else its opportunity's, else the one
+            # in use now.
+            company_id=CompanyScopeService.sales_company_for(
+                current_user, db, inherited=_sales_company_of(request.quotation_id, opportunity_id, db)
+            ),
             status=status,
             customer_name=request.customer_name,
             company_name=request.company_name,

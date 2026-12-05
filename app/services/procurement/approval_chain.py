@@ -3,7 +3,8 @@
 A requisition needs only the requester's reporting manager, who confirms
 the need. A purchase order carries the price, so it runs the amount bands
 of the approval matrix (Masters > PR Approval Matrix): the reporting
-manager, then the department head and finance, then the director.
+manager and department head of the procurement person who raised it, then
+finance, then the founder.
 
 Nobody ever decides a step on a record they raised; where nobody else
 holds a step, the super admins stand in, and the step says so.
@@ -17,7 +18,44 @@ from app.services.procurement import masters
 from app.services.procurement.common import names_for, role_holders, super_admin_ids, user_row
 
 
-def approvers_for(step: str, *, requester_id, department_id, exclude: set[str], db: Session) -> tuple[list[str], str | None]:
+#: How far up a reporting line to look; a longer one is a loop in the data.
+MAX_LINE = 25
+
+
+def _up_the_line(requester, holders: set[str], exclude: set[str], db: Session) -> str | None:
+    """The first person above ``requester`` in their reporting line who
+    holds the role (``holders``), skipping anyone in ``exclude``."""
+
+    seen: set[str] = set()
+    person = user_row(requester.reports_to_id, db) if requester and requester.reports_to_id else None
+    while person is not None and len(seen) < MAX_LINE:
+        pid = str(person.id)
+        if pid in seen:
+            break
+        seen.add(pid)
+        if person.is_active and pid in holders and pid not in exclude:
+            return pid
+        person = user_row(person.reports_to_id, db) if person.reports_to_id else None
+    return None
+
+
+def _in_company(user_ids: list[str], company_id, db: Session) -> list[str]:
+    """The ones of ``user_ids`` who work for ``company_id``."""
+
+    from app.models.user_company import UserCompany
+
+    if not user_ids or not company_id:
+        return []
+    rows = (
+        db.query(UserCompany.user_id)
+        .filter(UserCompany.company_id == company_id, UserCompany.user_id.in_(user_ids))
+        .all()
+    )
+    return [str(row[0]) for row in rows]
+
+
+def approvers_for(step: str, *, requester_id, department_id, exclude: set[str], db: Session,
+                  company_id=None) -> tuple[list[str], str | None]:
     """The people who may decide ``step``, and a label when it falls back."""
 
     requester = user_row(requester_id, db) if requester_id else None
@@ -39,9 +77,17 @@ def approvers_for(step: str, *, requester_id, department_id, exclude: set[str], 
         else:
             note = "Super admins (no department head set)"
     else:
-        # Finance, Director, or any role the matrix names ("ROLE:CEO").
+        # Finance, Director, or any role the matrix names ("ROLE:Founder"):
+        # the one person holding it up the requester's reporting line; with
+        # nobody there, its holders in the order's company; with nobody
+        # there either, every holder.
         role = ApprovalStep.role_of(step)
-        ids = role_holders(role, db) if role else []
+        holders = role_holders(role, db) if role else []
+        above = _up_the_line(requester, set(holders), exclude, db)
+        if above:
+            ids = [above]
+        else:
+            ids = _in_company(holders, company_id, db) or holders
         if not ids:
             note = f"Super admins (nobody holds the {role} role)"
 
@@ -90,7 +136,8 @@ def is_approver(user_id, db: Session) -> bool:
     )
 
 
-def build(steps: list[str], *, requester_id, department_id, exclude: set[str], db: Session) -> list[dict]:
+def build(steps: list[str], *, requester_id, department_id, exclude: set[str], db: Session,
+          company_id=None) -> list[dict]:
     """The chain for ``steps``, one dict per step that needs a decision.
 
     The same person twice in a row - a manager who is also the department
@@ -102,7 +149,7 @@ def build(steps: list[str], *, requester_id, department_id, exclude: set[str], d
 
     for step in steps:
         ids, note = approvers_for(step, requester_id=requester_id, department_id=department_id,
-                                  exclude=exclude, db=db)
+                                  exclude=exclude, db=db, company_id=company_id)
         if ids and last is not None and set(ids) == set(last):
             continue
         last = ids
@@ -119,7 +166,7 @@ def build(steps: list[str], *, requester_id, department_id, exclude: set[str], d
 
 #: What to set up so a step has someone to decide it.
 _SETUP = {
-    ApprovalStep.REPORTING_MANAGER: "set the requester's reporting manager on Users",
+    ApprovalStep.REPORTING_MANAGER: "set a reporting manager on Users for whoever raised it",
     ApprovalStep.DEPARTMENT_HEAD: "set a head for the department in Masters > Departments",
     ApprovalStep.FINANCE: "give someone the Finance role",
     ApprovalStep.DIRECTOR: "give someone the Director role",

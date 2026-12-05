@@ -32,6 +32,10 @@ class Opportunity(Base):
         nullable=True,
         index=True,
     )
+    #: The company this sales record belongs to: the top-right switcher
+    #: shows it under that company. Null on records raised before records
+    #: had one; those show under every company.
+    company_id = Column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="SET NULL"), nullable=True, index=True)
 
     title = Column(String(150), nullable=False)
     description = Column(String(2000), nullable=True)

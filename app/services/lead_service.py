@@ -248,7 +248,12 @@ class LeadService:
     def visible_query(user_id: str, is_super_admin: bool, db: Session):
         """The leads this person may see, as a query still to be narrowed."""
 
-        query = db.query(Lead)
+        from app.services.company_scope_service import CompanyScopeService
+
+        # The company picked at the top narrows the leads to its own.
+        query = CompanyScopeService.narrow_sales(
+            db.query(Lead), Lead.company_id, {"user_id": user_id, "is_super_admin": is_super_admin}, db
+        )
 
         if is_super_admin:
             return query
@@ -408,35 +413,46 @@ class LeadService:
         return page_of(query.order_by(Lead.created_at.desc()), page, size)
 
     @staticmethod
-    def product_categories(current_user: dict, db: Session) -> list[str]:
-        """The lead form's product categories: the Product Types master
-        (Masters > Product Type). A super admin sees them all; anyone else
-        the types their own companies' products are (and the shared
-        catalogue's)."""
+    def product_categories(current_user: dict, db: Session, company_id: str | None = None) -> list[str]:
+        """The lead form's product categories: every type in the Product
+        Types master (Masters > Product Type), for everyone, as the super
+        admin sees them. A company chosen on the form must still be one of
+        the caller's own."""
 
         from app.models.product_type import ProductType
         from app.services.company_scope_service import CompanyScopeService
-        from app.services.inventory_service import InventoryService
 
-        companies = CompanyScopeService.visible_company_ids(current_user, db)
-        query = db.query(ProductType.name)
-        if companies is not None:
-            codes = InventoryService.items_col.distinct(
-                "product_type_code", {"company_id": {"$in": [*[str(c) for c in companies], None]}}
-            )
-            query = query.filter(ProductType.code.in_([str(c) for c in codes if c] or [""]))
-        return sorted({name.strip() for (name,) in query.all() if name and name.strip()}, key=str.lower)
+        if company_id:
+            CompanyScopeService.assert_company_allowed(current_user, company_id, db)
+        return sorted(
+            {name.strip() for (name,) in db.query(ProductType.name).all() if name and name.strip()},
+            key=str.lower,
+        )
 
     @staticmethod
-    def check_product_category(value: str | None, current_user: dict, db: Session) -> None:
-        """A category given must be one of the caller's companies' own."""
+    def company_for_new_lead(chosen: str | None, current_user: dict, db: Session):
+        """The company a new lead is filed under: the one chosen on the
+        form (it must be one of the caller's), else the one picked at the
+        top, else the caller's only company. None otherwise - such a lead
+        shows under every company, as leads did before they had one. The
+        form always asks, so None only comes from other callers."""
+
+        from app.services.company_scope_service import CompanyScopeService
+
+        return CompanyScopeService.sales_company_for(current_user, db, chosen=chosen)
+
+    @staticmethod
+    def check_product_category(value: str | None, current_user: dict, db: Session, company_id=None) -> None:
+        """A category given must be one in the Product Types master."""
 
         name = (value or "").strip()
-        if name and name not in LeadService.product_categories(current_user, db):
-            raise HTTPException(status_code=400, detail=f"'{name}' is not a product category of your company.")
+        if name and name not in LeadService.product_categories(
+            current_user, db, str(company_id) if company_id else None
+        ):
+            raise HTTPException(status_code=400, detail=f"'{name}' is not a product category in Masters > Product Type.")
 
     @staticmethod
-    def create_lead(request, creator_id: UUID, db: Session) -> Lead:
+    def create_lead(request, creator_id: UUID, db: Session, company_id=None) -> Lead:
         assigned_to_uuid = UUID(request.assigned_to_id) if getattr(request, "assigned_to_id", None) else None
 
         title_val = getattr(request, "title", None) or getattr(request, "organization_name", None) or getattr(request, "contact_name", None) or "New Lead"
@@ -466,6 +482,7 @@ class LeadService:
             state_id=getattr(request, "state_id", None),
             lead_source_id=getattr(request, "lead_source_id", None),
             product_category=(getattr(request, "product_category", None) or "").strip() or None,
+            company_id=company_id,
 
             creator_id=creator_id,
             assigned_to_id=assigned_to_uuid

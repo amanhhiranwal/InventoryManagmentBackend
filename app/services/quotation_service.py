@@ -498,6 +498,11 @@ class QuotationService:
             current_user.get("user_id"),
         )
 
+        from app.services.company_scope_service import CompanyScopeService
+
+        # The company picked at the top narrows them to its own.
+        query = CompanyScopeService.narrow_sales(query, Quotation.company_id, current_user, db)
+
         clause = search_clause(
             search,
             [getattr(Quotation, name) for name in QuotationService.SEARCHABLE],
@@ -859,6 +864,17 @@ class QuotationService:
             return None
 
     @staticmethod
+    def _company_from_opportunity(opportunity, current_user: dict | None, db: Session):
+        """The opportunity's company, else the one in use (picked at the
+        top); None without either."""
+
+        from app.services.company_scope_service import CompanyScopeService
+
+        if opportunity is not None and opportunity.company_id:
+            return opportunity.company_id
+        return CompanyScopeService.sales_company_for(current_user, db) if current_user else None
+
+    @staticmethod
     def create(
         request,
         creator_id: UUID,
@@ -1001,7 +1017,12 @@ class QuotationService:
             # Which of our companies is selling, so the proposal goes out
             # under the right letterhead. Taken from the form, or from the
             # only company the salesperson belongs to.
-            company_id=QuotationService._selling_company(request, creator_id, db),
+            # The company chosen on the form; else, now that sales records
+            # have one, the opportunity's, else the one picked at the top.
+            company_id=(
+                QuotationService._selling_company(request, creator_id, db)
+                or QuotationService._company_from_opportunity(opportunity, current_user, db)
+            ),
             **totals,
         )
 

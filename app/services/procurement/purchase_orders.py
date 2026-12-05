@@ -23,7 +23,7 @@ from datetime import date, datetime, timedelta
 from io import BytesIO
 
 from fastapi import HTTPException
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.procurement import (
@@ -43,6 +43,7 @@ from app.models.procurement import (
     PurchaseOrderItem,
     PurchaseOrderPayment,
     PurchaseRequisition,
+    PurchaseRequisitionItem,
     VendorQuotation,
 )
 from app.services.procurement import approval_chain, masters, requisitions
@@ -50,6 +51,7 @@ from app.services.procurement import vendors as vendor_service
 from app.services.procurement.common import (
     activity_rows,
     actor,
+    attachments,
     has_permission,
     holders_of,
     is_super_admin,
@@ -60,6 +62,7 @@ from app.services.procurement.common import (
     require,
     text,
     today,
+    user_row,
 )
 
 MODULE = "purchase_order"
@@ -108,16 +111,61 @@ def _bill_to(db: Session) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def ordered_items(requisition_id: int, db: Session) -> set[int]:
-    """The requisition lines already on a live (not cancelled) PO."""
+def needed(item: PurchaseRequisitionItem) -> float:
+    """How much of a requisition line is to be bought: what procurement
+    approved, else what was asked for."""
+
+    return float(item.approved_quantity if item.approved_quantity is not None else item.quantity or 0)
+
+
+def ordered_quantities(requisition_id: int, db: Session) -> dict[int, float]:
+    """How much of each requisition line is on live (not cancelled) POs. A
+    line can be split across vendors, so it may be on several."""
 
     rows = (
-        db.query(PurchaseOrderItem.requisition_item_id)
+        db.query(PurchaseOrderItem.requisition_item_id, func.sum(PurchaseOrderItem.quantity))
         .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.purchase_order_id)
-        .filter(PurchaseOrder.requisition_id == requisition_id, PurchaseOrder.status.in_(LIVE))
+        .filter(PurchaseOrder.requisition_id == requisition_id, PurchaseOrder.status.in_(LIVE),
+                PurchaseOrderItem.requisition_item_id.isnot(None))
+        .group_by(PurchaseOrderItem.requisition_item_id)
         .all()
     )
-    return {row[0] for row in rows if row[0]}
+    return {item_id: float(qty or 0) for item_id, qty in rows}
+
+
+def issued_quantities(requisition_id: int, db: Session, *, excluding_document: int | None = None,
+                      posted_only: bool = False) -> dict[int, float]:
+    """How much of each requisition line is issued from stock, or about to
+    be: issues to the department not rejected (a draft or one awaiting the
+    store holds its quantity, so it is not bought as well)."""
+
+    from app.core.stock import DEPARTMENT_ISSUE_DOC, DRAFT, POSTED, SUBMITTED
+    from app.models.stock import StockDocument, StockDocumentLine
+
+    query = (
+        db.query(StockDocumentLine.requisition_item_id, func.sum(StockDocumentLine.quantity))
+        .join(StockDocument, StockDocument.id == StockDocumentLine.document_id)
+        .filter(StockDocument.doc_type == DEPARTMENT_ISSUE_DOC, StockDocument.requisition_id == requisition_id,
+                StockDocument.status.in_((POSTED,) if posted_only else (DRAFT, SUBMITTED, POSTED)),
+                StockDocumentLine.requisition_item_id.isnot(None))
+    )
+    if excluding_document:
+        query = query.filter(StockDocument.id != excluding_document)
+    return {item_id: float(qty or 0) for item_id, qty in query.group_by(StockDocumentLine.requisition_item_id).all()}
+
+
+def ordered_items(requisition_id: int, db: Session) -> set[int]:
+    """The requisition lines fully covered: their whole needed quantity is
+    on live POs (one vendor or split across several) or issued from stock."""
+
+    ordered = ordered_quantities(requisition_id, db)
+    issued = issued_quantities(requisition_id, db)
+    ids = set(ordered) | set(issued)
+    if not ids:
+        return set()
+    items = db.query(PurchaseRequisitionItem).filter(PurchaseRequisitionItem.id.in_(list(ids))).all()
+    return {item.id for item in items
+            if ordered.get(item.id, 0) + issued.get(item.id, 0) + 1e-9 >= needed(item)}
 
 
 def _sync_requisition(pr: PurchaseRequisition, db: Session) -> None:
@@ -132,6 +180,11 @@ def _sync_requisition(pr: PurchaseRequisition, db: Session) -> None:
         PurchaseOrder.requisition_id == pr.id, PurchaseOrder.status.in_(LIVE)
     ).all()
     if not live:
+        issued = issued_quantities(pr.id, db, posted_only=True)
+        if pr.items and all(issued.get(item.id, 0) + 1e-9 >= needed(item) for item in pr.items):
+            # Every line given from stock: nothing left to buy.
+            pr.procurement_status = ProcurementStatus.COMPLETED
+            return
         # Every PO was cancelled: the lines are back to being sourced.
         if pr.procurement_status in (ProcurementStatus.PO_APPROVAL, ProcurementStatus.PO_GENERATED):
             pr.procurement_status = ProcurementStatus.COMPARISON
@@ -257,7 +310,115 @@ def _rebuild_schedule(po: PurchaseOrder, db: Session) -> None:
 # ----------------------------------------------------------------------
 # Creating a PO from a quotation
 # ----------------------------------------------------------------------
-def create(payload: dict, current_user: dict, db: Session) -> PurchaseOrder:
+def _transport(payload: dict) -> tuple[bool | None, float | None]:
+    """Transport on the PO: (True, 0) in the product price; (False, amount)
+    paid separately; (None, None) when not chosen, keeping the quoted freight."""
+
+    if "transport_included" not in payload or payload.get("transport_included") is None:
+        return None, None
+    included = payload.get("transport_included")
+    if not isinstance(included, bool):
+        raise HTTPException(status_code=400, detail="Say whether transport is included in the price.")
+    if included:
+        return True, 0.0
+    try:
+        amount = float(payload.get("transport_charge"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Enter the transport charge paid separately.")
+    if not amount > 0 or amount > 1e9:
+        raise HTTPException(status_code=400, detail="The transport charge must be more than 0.")
+    return False, money(amount)
+
+
+def _quantities(payload: dict, lines: list, pr: PurchaseRequisition, db: Session) -> dict[int, float]:
+    """The quantity each chosen line goes on this PO at.
+
+    ``quantities`` ({requisition_item_id: qty}) splits a line across
+    vendors: each part is at most what this vendor quoted and at most what
+    is still to be ordered. A line left out takes the quoted quantity, or,
+    once part of it is on another PO, what is still open.
+    """
+
+    raw = payload.get("quantities") or {}
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="Quantities must be given per line.")
+    ordered = ordered_quantities(pr.id, db)
+    issued = issued_quantities(pr.id, db)
+    items = {item.id: item for item in pr.items}
+    take: dict[int, float] = {}
+    for line in lines:
+        item_id = line.requisition_item_id
+        item = items.get(item_id)
+        # What other POs and issues from stock already cover.
+        already = ordered.get(item_id, 0.0) + issued.get(item_id, 0.0)
+        still_open = max(0.0, needed(item) - already) if item is not None else float(line.quantity or 0)
+        value = raw.get(str(item_id), raw.get(item_id))
+        if value is None:
+            quantity = float(line.quantity or 0) if already == 0 else min(float(line.quantity or 0), still_open)
+        else:
+            try:
+                quantity = float(value)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"{line.product_name}: the quantity is not a number.")
+            if not quantity > 0:
+                raise HTTPException(status_code=400, detail=f"{line.product_name}: the quantity must be more than 0.")
+            if quantity > float(line.quantity or 0) + 1e-9:
+                raise HTTPException(status_code=400, detail=f"{line.product_name}: more than the {line.quantity:g} this vendor quoted.")
+            if quantity > still_open + 1e-9:
+                raise HTTPException(status_code=409, detail=f"{line.product_name}: only {still_open:g} is still to be ordered.")
+        if not quantity > 0:
+            raise HTTPException(status_code=409, detail=f"Already fully ordered: {line.product_name}.")
+        take[item_id] = quantity
+    return take
+
+
+def create_many(pr_id: int, payload: dict, current_user: dict, db: Session) -> list[PurchaseOrder]:
+    """One draft PO per vendor, from the vendor chosen for each line.
+
+    ``orders`` is a list of {quotation_id, requisition_item_ids, quantities,
+    payment terms, delivery_terms, warranty_terms, transport_included,
+    transport_charge, remarks}. Every quotation must be for this
+    requisition. A line may be split across orders by quantity; each order
+    is checked against what the ones before it took, and either every PO is
+    created or none is.
+    """
+
+    orders = payload.get("orders")
+    if not isinstance(orders, list) or not orders:
+        raise HTTPException(status_code=400, detail="Choose a vendor for at least one line.")
+    if len(orders) > 50:
+        raise HTTPException(status_code=400, detail="At most 50 purchase orders at once.")
+
+    seen_quotes: set[int] = set()
+    for order in orders:
+        if not isinstance(order, dict):
+            raise HTTPException(status_code=400, detail="Each order must say its quotation and lines.")
+        try:
+            qid = int(order.get("quotation_id") or 0)
+            items = {int(i) for i in order.get("requisition_item_ids") or []}
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Each order must say its quotation and lines.")
+        if not qid or not items:
+            raise HTTPException(status_code=400, detail="Each order must say its quotation and at least one line.")
+        if qid in seen_quotes:
+            raise HTTPException(status_code=400, detail="One order per vendor: the same quotation was sent twice.")
+        quote = db.query(VendorQuotation.requisition_id).filter(VendorQuotation.id == qid).first()
+        if quote is None or quote.requisition_id != pr_id:
+            raise HTTPException(status_code=400, detail="Every quotation must be for this requisition.")
+        seen_quotes.add(qid)
+
+    try:
+        created = [create(order, current_user, db, commit=False) for order in orders]
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    for po in created:
+        db.refresh(po)
+    return created
+
+
+def create(payload: dict, current_user: dict, db: Session, *, commit: bool = True) -> PurchaseOrder:
     """A draft PO to the vendor of ``quotation_id``, for the chosen lines.
 
     The requisition row is locked first, so two people creating POs for
@@ -299,8 +460,10 @@ def create(payload: dict, current_user: dict, db: Session) -> PurchaseOrder:
         raise HTTPException(status_code=409, detail=f"Already on another PO: {', '.join(clash)}.")
     if not lines:
         raise HTTPException(status_code=400, detail="Choose at least one line for this PO.")
+    take = _quantities(payload, lines, pr, db)
 
     terms = _payment_terms(payload) if payload.get("payment_term_type") else None
+    transport_included, transport_charge = _transport(payload)
 
     from app.services.sales_order_service import _hsn_for_sku
 
@@ -327,9 +490,15 @@ def create(payload: dict, current_user: dict, db: Session) -> PurchaseOrder:
         bill_to=text(payload.get("bill_to"), 600) or _bill_to(db),
         ship_to=text(payload.get("ship_to"), 600) or pr.delivery_location or _bill_to(db),
         payment_terms=(terms or {}).get("payment_terms") or quotation.payment_terms or vendor.payment_terms,
-        delivery_terms=quotation.delivery_terms,
-        freight_terms=quotation.freight_terms or vendor.freight_terms,
-        warranty_terms=quotation.warranty_terms or vendor.warranty_terms,
+        delivery_terms=text(payload.get("delivery_terms"), 300) or quotation.delivery_terms,
+        freight_terms=(
+            "Included in the product price" if transport_included
+            else f"Paid separately: Rs. {transport_charge:,.2f}" if transport_included is False
+            else quotation.freight_terms or vendor.freight_terms
+        ),
+        warranty_terms=text(payload.get("warranty_terms"), 300) or quotation.warranty_terms or vendor.warranty_terms,
+        transport_included=transport_included,
+        transport_charge=transport_charge,
         terms=[t for t in (payload.get("terms") or DEFAULT_TERMS) if str(t).strip()],
         expected_delivery=expected,
         currency=quotation.currency,
@@ -344,7 +513,16 @@ def create(payload: dict, current_user: dict, db: Session) -> PurchaseOrder:
 
     sums = {"gross": 0.0, "discount": 0.0, "taxable": 0.0, "gst": 0.0, "charges": 0.0, "total": 0.0}
     for line in lines:
-        charges = (line.freight or 0) + (line.packing or 0) + (line.other_charges or 0)
+        # Part of a split line: every quoted amount in proportion to the
+        # quantity this vendor supplies.
+        quantity = take[line.requisition_item_id]
+        part = quantity / line.quantity if line.quantity else 1.0
+        # Transport chosen on the PO replaces the freight quoted per line,
+        # so it is never counted twice.
+        quoted_freight = (line.freight or 0) * part
+        freight = 0.0 if transport_included is not None else quoted_freight
+        other = ((line.packing or 0) + (line.other_charges or 0)) * part
+        line_total = money((line.total or 0) * part - (quoted_freight - freight))
         po.items.append(PurchaseOrderItem(
             requisition_item_id=line.requisition_item_id,
             quotation_item_id=line.id,
@@ -353,22 +531,25 @@ def create(payload: dict, current_user: dict, db: Session) -> PurchaseOrder:
             hsn=line.hsn or (_hsn_for_sku(line.sku) if line.sku else None),
             description=", ".join(p for p in (line.brand, line.vendor_model) if p) or None,
             uom=line.uom,
-            quantity=line.quantity,
+            quantity=quantity,
             unit_rate=line.unit_rate,
-            discount_amount=line.discount_amount,
-            taxable_amount=line.taxable_amount,
+            discount_amount=money((line.discount_amount or 0) * part),
+            taxable_amount=money((line.taxable_amount or 0) * part),
             gst_rate=line.gst_rate,
-            gst_amount=line.gst_amount,
-            freight=line.freight or 0,
-            other_charges=money((line.packing or 0) + (line.other_charges or 0)),
-            total=line.total,
+            gst_amount=money((line.gst_amount or 0) * part),
+            freight=money(freight),
+            other_charges=money(other),
+            total=line_total,
         ))
-        sums["gross"] += line.quantity * line.unit_rate
-        sums["discount"] += line.discount_amount
-        sums["taxable"] += line.taxable_amount
-        sums["gst"] += line.gst_amount
-        sums["charges"] += charges
-        sums["total"] += line.total
+        sums["gross"] += quantity * line.unit_rate
+        sums["discount"] += (line.discount_amount or 0) * part
+        sums["taxable"] += (line.taxable_amount or 0) * part
+        sums["gst"] += (line.gst_amount or 0) * part
+        sums["charges"] += freight + other
+        sums["total"] += line_total
+    if transport_charge:
+        sums["charges"] += transport_charge
+        sums["total"] += transport_charge
 
     po.subtotal = money(sums["gross"])
     po.discount_total = money(sums["discount"])
@@ -391,6 +572,9 @@ def create(payload: dict, current_user: dict, db: Session) -> PurchaseOrder:
         new={"po": po.po_number, "vendor": vendor.name, "total": po.grand_total,
              "quotation": quotation.quotation_number, "lines": len(lines),
              "procurement_status": pr.procurement_status})
+    if not commit:
+        db.flush()
+        return po
     db.commit()
     db.refresh(po)
     return po
@@ -495,11 +679,16 @@ def _submit(po: PurchaseOrder, current_user: dict, db: Session) -> None:
 
     pr = db.query(PurchaseRequisition).filter(PurchaseRequisition.id == po.requisition_id).first()
     po.approval_round = (po.approval_round or 0) + 1
+    # The PO is the procurement person's: its chain runs up their reporting
+    # line and their department (procurement), not the requester's. A PO
+    # with no recorded creator falls back to the requester, as before.
+    raiser = user_row(po.created_by, db) if po.created_by else None
     rows = approval_chain.build(
         masters.steps_for_amount(po.grand_total, db),
-        requester_id=pr.requested_by if pr else None,
-        department_id=pr.department_id if pr else None,
+        requester_id=raiser.id if raiser else (pr.requested_by if pr else None),
+        department_id=raiser.department_id if raiser else (pr.department_id if pr else None),
         exclude=_creator(po), db=db,
+        company_id=pr.company_id if pr else None,
     )
     approval_chain.assert_decidable(rows, _creator(po), db)
     chain = [PurchaseOrderApproval(purchase_order_id=po.id, round=po.approval_round, **row) for row in rows]
@@ -788,7 +977,7 @@ PAYMENT_ACTIONS = {
 
 
 def payment_action(po_id: int, payment_id: int, action: str | None, remarks: str | None,
-                   current_user: dict, db: Session) -> PurchaseOrder:
+                   current_user: dict, db: Session, *, paid: dict | None = None) -> PurchaseOrder:
     """Move one instalment along: procurement submits it to accounts with
     its details; accounts approve it or return it with a reason, then
     mark it paid once the money has gone."""
@@ -831,13 +1020,28 @@ def payment_action(po_id: int, payment_id: int, action: str | None, remarks: str
         row.returned_reason, row.returned_at, row.returned_by_name = note, now, name
     elif key == "MARK_PAID":
         row.paid_at, row.paid_by, row.paid_by_name = now, who, name
+        # What accounts record with the payment: all optional, all checked.
+        paid = paid or {}
+        row.paid_reference = text(paid.get("paid_reference"), 150)
+        when = paid.get("paid_on")
+        if when not in (None, ""):
+            try:
+                when = date.fromisoformat(str(when)[:10])
+            except ValueError:
+                raise HTTPException(status_code=400, detail="The paid-on date is not a date.")
+            if when > today():
+                raise HTTPException(status_code=400, detail="The paid-on date cannot be in the future.")
+        row.paid_on = when or today()
+        row.proof = attachments(paid.get("proof")) or None
     if note and key != "REJECT":
         row.remarks = note
 
     log(db, current_user, entity_type="purchase_order", entity_id=po.id, requisition_id=po.requisition_id,
         action=entry, remarks=note or None,
         previous={"instalment": row.label, "status": previous},
-        new={"instalment": row.label, "status": target, "mode": row.mode, "amount": row.amount})
+        new={"instalment": row.label, "status": target, "mode": row.mode, "amount": row.amount,
+             **({"paid_reference": row.paid_reference, "paid_on": iso(row.paid_on),
+                 "proof": len(row.proof or [])} if key == "MARK_PAID" else {})})
 
     # Whoever acts next is told: accounts on a submission, procurement when
     # accounts send it back. The daily reminder covers the rest. Added in
@@ -889,6 +1093,9 @@ def payments(po: PurchaseOrder, db: Session) -> list[dict]:
             "returned_by_name": r.returned_by_name,
             "paid_at": iso(r.paid_at),
             "paid_by_name": r.paid_by_name,
+            "paid_reference": r.paid_reference,
+            "paid_on": r.paid_on.isoformat() if r.paid_on else None,
+            "proof": r.proof or [],
             "remarks": r.remarks,
         }
         for r in rows
@@ -956,6 +1163,8 @@ def serialize(po: PurchaseOrder, db: Session, *, full: bool = True, current_user
         "delivery_terms": po.delivery_terms,
         "freight_terms": po.freight_terms,
         "warranty_terms": po.warranty_terms,
+        "transport_included": po.transport_included,
+        "transport_charge": po.transport_charge,
         "terms": po.terms or [],
         "expected_delivery": po.expected_delivery.isoformat() if po.expected_delivery else None,
         "currency": po.currency,
@@ -1075,7 +1284,469 @@ def list_orders(db: Session, *, search: str | None = None, status: str | None = 
     total = query.count()
     size = min(max(size, 1), 100)
     rows = query.order_by(PurchaseOrder.id.desc()).offset(max(0, (page - 1) * size)).limit(size).all()
-    return {"data": serialize_many(rows, db), "total": total, "counts": counts}
+    return {"data": serialize_many(rows, db), "total": total, "counts": counts, "summary": summary(db)}
+
+
+# ----------------------------------------------------------------------
+# New Purchase Order: raised directly, the way a sales order is
+# ----------------------------------------------------------------------
+#: GST slabs a line may carry.
+GST_RATES = (0, 5, 12, 18, 28)
+MAX_DIRECT_LINES = 100
+
+
+def _company_bill_to(company) -> str:
+    """The company's name, address and GSTIN, as the PO's Bill To."""
+
+    place = " ".join(p for p in (company.city, company.state, company.postal_code) if p)
+    lines = [company.company_name, company.address_line_1, company.address_line_2, place]
+    if company.gst_number:
+        lines.append(f"GSTIN: {company.gst_number}")
+    return "\n".join(line for line in lines if line)
+
+
+def form_meta(current_user: dict, db: Session) -> dict:
+    """What the New Purchase Order form offers: the caller's companies, each
+    with its Bill To and active warehouses to ship to, and the standard terms."""
+
+    from app.models.company import Company
+    from app.models.location import Location
+
+    require(current_user, "purchase_order.manage", db)
+    allowed = [c["id"] for c in masters.company_options(current_user, db)]
+    companies = db.query(Company).filter(Company.id.in_(allowed or ["00000000-0000-0000-0000-000000000000"])).all()
+    stores = (
+        db.query(Location)
+        .filter(Location.company_id.in_([c.id for c in companies] or [None]), Location.is_active.is_(True),
+                Location.location_type == "WAREHOUSE")
+        .order_by(Location.location_name)
+        .all()
+    )
+    return {
+        "companies": [
+            {
+                "id": str(c.id),
+                "name": c.company_name,
+                "bill_to": _company_bill_to(c),
+                "warehouses": [
+                    {"id": str(w.id), "name": w.location_name,
+                     "address": "\n".join(p for p in (w.location_name, w.address_line_1, w.address_line_2,
+                                                      " ".join(x for x in (w.city, w.state, w.postal_code) if x)) if p)}
+                    for w in stores if w.company_id == c.id
+                ],
+            }
+            for c in sorted(companies, key=lambda c: c.company_name)
+        ],
+        "terms": DEFAULT_TERMS,
+        "gst_rates": list(GST_RATES),
+    }
+
+
+def catalogue(company_id: str, search: str | None, current_user: dict, db: Session) -> list[dict]:
+    """The company's catalogue for the product picker, with each SKU's HSN.
+    Only for a company the caller may buy for."""
+
+    from app.services.sales_order_service import _hsn_for_sku
+    from app.services.stock.documents import company_catalogue
+
+    require(current_user, "purchase_order.manage", db)
+    if company_id not in {c["id"] for c in masters.company_options(current_user, db)}:
+        raise HTTPException(status_code=404, detail="Company not found.")
+    # Up to 200, so the picker can filter as the buyer types.
+    return [{**p, "hsn": _hsn_for_sku(p["sku"])} for p in company_catalogue(company_id, search, limit=200)]
+
+
+def _direct_date(value, field: str) -> date:
+    if value in (None, ""):
+        raise HTTPException(status_code=400, detail=f"Enter the {field}.")
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"The {field} is not a date.")
+
+
+def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrder:
+    """A PO raised straight from the New Purchase Order form.
+
+    Under the hood it is the same chain the desk builds - a requisition
+    raised by procurement (no manager approval, as on New Procurement), the
+    vendor's prices recorded as their quotation, then the PO - all in one
+    transaction, so a refusal at any step saves nothing. Approvals by
+    amount, payments, goods receipt and the PDF then work as for any PO.
+    """
+
+    from app.services.procurement import quotations
+    from app.services.stock.documents import catalogue_product
+
+    require(current_user, "purchase_order.manage", db)
+    require(current_user, "procurement.manage", db)
+
+    company_id = text(payload.get("company_id"), 60)
+    if company_id not in {c["id"] for c in masters.company_options(current_user, db)}:
+        raise HTTPException(status_code=400, detail="Choose one of your companies to buy for.")
+    try:
+        vendor_id = int(payload.get("vendor_id") or 0)
+    except (TypeError, ValueError):
+        vendor_id = 0
+    if not vendor_id:
+        raise HTTPException(status_code=400, detail="Choose the vendor.")
+    if not payload.get("payment_term_type"):
+        raise HTTPException(status_code=400, detail="Choose the payment terms.")
+    expected = _direct_date(payload.get("expected_delivery"), "expected delivery date")
+    if expected < today():
+        raise HTTPException(status_code=400, detail="The expected delivery date cannot be in the past.")
+    ship_to = text(payload.get("ship_to"), 600)
+    if not ship_to:
+        raise HTTPException(status_code=400, detail="Enter where the goods are to be delivered (Ship To).")
+
+    raw_lines = payload.get("items") or []
+    if not isinstance(raw_lines, list) or not raw_lines:
+        raise HTTPException(status_code=400, detail="Add at least one product.")
+    if len(raw_lines) > MAX_DIRECT_LINES:
+        raise HTTPException(status_code=400, detail=f"A PO takes up to {MAX_DIRECT_LINES} lines.")
+    if any(not isinstance(raw, dict) for raw in raw_lines):
+        raise HTTPException(status_code=400, detail="Each product line must be an object.")
+
+    if payload.get("requisition_id") not in (None, ""):
+        return _direct_against_requisition(payload, raw_lines, company_id, vendor_id, expected, ship_to,
+                                           current_user, db)
+
+    pr_lines, priced = [], []
+    for number, raw in enumerate(raw_lines, start=1):
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail=f"Line {number} is not a product line.")
+        sku = (text(raw.get("sku"), 100) or "").upper() or None
+        name = text(raw.get("product_name"), 300)
+        if sku:
+            product = catalogue_product(sku, company_id)
+            if product is None:
+                raise HTTPException(status_code=400, detail=f"Line {number}: {sku} is not in this company's catalogue.")
+            name = name or product.get("name")
+        if not name:
+            raise HTTPException(status_code=400, detail=f"Line {number} needs a product.")
+        try:
+            gst = float(raw.get("gst_rate") if raw.get("gst_rate") not in (None, "") else 18)
+        except (TypeError, ValueError):
+            gst = -1
+        if gst not in GST_RATES:
+            raise HTTPException(status_code=400, detail=f"Line {number} GST is one of {', '.join(map(str, GST_RATES))}%.")
+        if raw.get("unit_rate") in (None, ""):
+            raise HTTPException(status_code=400, detail=f"Line {number} needs a rate.")
+        uom = text(raw.get("uom"), 30) or "Nos"
+        pr_lines.append({"product_name": name, "sku": sku, "uom": uom, "quantity": raw.get("quantity"),
+                         "est_unit_price": raw.get("unit_rate"), "tax_percent": gst,
+                         "description": text(raw.get("description"), 500)})
+        priced.append({"quantity": raw.get("quantity"), "unit_rate": raw.get("unit_rate"), "gst_rate": gst,
+                       "discount_type": "PERCENT", "discount_value": raw.get("discount_percent") or 0,
+                       "freight": raw.get("freight") or 0, "hsn": text(raw.get("hsn"), 20), "uom": uom,
+                       "warranty": text(raw.get("warranty"), 200)})
+
+    vendor = vendor_service.get(vendor_id, db)
+    vendor_service.assert_usable(vendor)
+
+    pr = requisitions.create_direct({
+        "purchase_type": payload.get("purchase_type") or "STOCK",
+        "priority": payload.get("priority") or "NORMAL",
+        "required_by": expected.isoformat(),
+        "company_id": company_id,
+        "department_id": payload.get("department_id"),
+        "delivery_location": ship_to.splitlines()[0][:300],
+        "purpose": text(payload.get("purpose")) or f"Purchase order to {vendor.name}",
+        "remarks": text(payload.get("remarks")),
+        "items": pr_lines,
+    }, current_user, db, commit=False)
+
+    quotation = quotations.create({
+        "requisition_id": pr.id,
+        "vendor_id": vendor.id,
+        "vendor_reference": text(payload.get("vendor_reference"), 100),
+        "quotation_date": today().isoformat(),
+        "payment_terms": text(payload.get("payment_terms_note"), 300),
+        "delivery_terms": text(payload.get("delivery_terms"), 300),
+        "freight_terms": text(payload.get("freight_terms"), 300),
+        "warranty_terms": text(payload.get("warranty_terms"), 300),
+        "attachments": payload.get("attachments") or [],
+        "items": [{**line, "requisition_item_id": item.id} for item, line in zip(pr.items, priced)],
+    }, current_user, db, commit=False, require_document=False)
+
+    return _finish_direct(payload, pr, quotation, [item.id for item in pr.items], expected, ship_to, current_user, db)
+
+
+def _finish_direct(payload: dict, pr: PurchaseRequisition, quotation: VendorQuotation, item_ids: list[int],
+                   expected: date, ship_to: str, current_user: dict, db: Session) -> PurchaseOrder:
+    """The PO from the quotation, with the form's addresses, terms and
+    delivery date, all committed together."""
+
+    terms = payload.get("terms")
+    po = create({
+        "quotation_id": quotation.id,
+        "requisition_item_ids": item_ids,
+        "payment_term_type": payload.get("payment_term_type"),
+        "advance_percent": payload.get("advance_percent"),
+        "credit_days": payload.get("credit_days"),
+        "payment_mode": payload.get("payment_mode"),
+        "bill_to": payload.get("bill_to"),
+        "ship_to": ship_to,
+        "terms": terms if isinstance(terms, list) and any(str(t).strip() for t in terms) else None,
+        "remarks": payload.get("remarks"),
+    }, current_user, db, commit=False)
+    # What the buyer typed wins over the quotation's own wording.
+    for key in ("delivery_terms", "freight_terms", "warranty_terms"):
+        value = text(payload.get(key), 300)
+        if value:
+            setattr(po, key, value)
+    # The date the buyer agreed with the vendor, and the schedule from it.
+    po.expected_delivery = expected
+    _rebuild_schedule(po, db)
+
+    log(db, current_user, entity_type="purchase_order", entity_id=po.id, requisition_id=pr.id,
+        action="Purchase Order Raised Directly",
+        new={"po": po.po_number, "requisition": pr.pr_number, "quotation": quotation.quotation_number})
+    db.commit()
+    db.refresh(po)
+    return po
+
+
+#: Desk statuses a requisition can still take a PO in.
+_OPEN_FOR_PO_BLOCKED = (ProcurementStatus.CANCELLED, ProcurementStatus.ON_HOLD, ProcurementStatus.COMPLETED)
+
+
+def _my_requisition(pr_id, current_user: dict, db: Session, *, lock: bool = False) -> PurchaseRequisition:
+    """An approved desk requisition of one of the caller's companies, still
+    open for a PO. Anything else is not found, or refused with the reason."""
+
+    try:
+        pr_id = int(pr_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Choose a requisition from the list.")
+    pr = db.query(PurchaseRequisition).filter(PurchaseRequisition.id == pr_id)
+    pr = (pr.with_for_update() if lock else pr).first()
+    mine = {c["id"] for c in masters.company_options(current_user, db)}
+    # No company, no warehouse to receive into: not offered.
+    if pr is None or not pr.company_id or str(pr.company_id) not in mine:
+        raise HTTPException(status_code=404, detail="Requisition not found.")
+    if pr.status != PRStatus.APPROVED:
+        raise HTTPException(status_code=409, detail=f"{pr.pr_number} is not approved yet.")
+    if pr.procurement_status in _OPEN_FOR_PO_BLOCKED:
+        raise HTTPException(status_code=409, detail=f"{pr.pr_number} is {pr.procurement_status.replace('_', ' ').lower()}.")
+    return pr
+
+
+def _latest_quotation(pr_id: int, vendor_id: int, db: Session) -> VendorQuotation | None:
+    return (
+        db.query(VendorQuotation)
+        .filter(VendorQuotation.requisition_id == pr_id, VendorQuotation.vendor_id == vendor_id,
+                VendorQuotation.is_latest.is_(True), VendorQuotation.status != QuotationStatus.REJECTED)
+        .first()
+    )
+
+
+def requisition_options(current_user: dict, db: Session) -> list[dict]:
+    """Approved desk requisitions of the caller's companies with lines not yet
+    on a live PO, newest first, for the form's Requisition picker."""
+
+    require(current_user, "purchase_order.manage", db)
+    require(current_user, "procurement.manage", db)
+    mine = [c["id"] for c in masters.company_options(current_user, db)]
+    rows = (
+        db.query(PurchaseRequisition)
+        .filter(PurchaseRequisition.status == PRStatus.APPROVED,
+                PurchaseRequisition.procurement_status.notin_(_OPEN_FOR_PO_BLOCKED),
+                PurchaseRequisition.company_id.in_(mine or ["00000000-0000-0000-0000-000000000000"]))
+        .order_by(PurchaseRequisition.id.desc())
+        .limit(200)
+        .all()
+    )
+    result = []
+    for pr in rows:
+        taken = ordered_items(pr.id, db)
+        open_lines = [i for i in pr.items if i.id not in taken]
+        if open_lines:
+            result.append({
+                "id": pr.id, "pr_number": pr.pr_number, "purpose": pr.purpose,
+                "company_name": pr.company_name, "requester_name": pr.requester_name,
+                "required_by": iso(pr.required_by), "open_lines": len(open_lines),
+            })
+    return result
+
+
+def requisition_prefill(pr_id, current_user: dict, db: Session) -> dict:
+    """What the form fills in from a chosen requisition: its company,
+    department, type, date, delivery place and open lines, and each
+    vendor's latest quotation on it."""
+
+    from app.services.sales_order_service import _hsn_for_sku
+
+    require(current_user, "purchase_order.manage", db)
+    require(current_user, "procurement.manage", db)
+    pr = _my_requisition(pr_id, current_user, db)
+    taken = ordered_items(pr.id, db)
+    quotations = (
+        db.query(VendorQuotation)
+        .filter(VendorQuotation.requisition_id == pr.id, VendorQuotation.is_latest.is_(True),
+                VendorQuotation.status.notin_((QuotationStatus.REJECTED, QuotationStatus.DRAFT)))
+        .all()
+    )
+    return {
+        "id": pr.id,
+        "pr_number": pr.pr_number,
+        "company_id": str(pr.company_id) if pr.company_id else None,
+        "department_id": pr.department_id,
+        "purchase_type": pr.purchase_type,
+        "required_by": iso(pr.required_by),
+        "delivery_location": pr.delivery_location,
+        "purpose": pr.purpose,
+        "preferred_vendor_id": pr.preferred_vendor_id,
+        "items": [
+            {
+                "id": i.id, "product_name": i.product_name, "sku": i.sku,
+                "hsn": _hsn_for_sku(i.sku) if i.sku else None, "uom": i.uom or "Nos",
+                "quantity": i.approved_quantity if i.approved_quantity is not None else i.quantity,
+                "est_unit_price": i.est_unit_price, "tax_percent": i.tax_percent,
+            }
+            for i in pr.items if i.id not in taken
+        ],
+        "quotations": [
+            {
+                "id": q.id, "quotation_number": q.quotation_number, "version_label": q.version_label,
+                "vendor_id": q.vendor_id, "vendor_name": q.vendor_name,
+                "valid_until": iso(q.valid_until), "expired": bool(q.valid_until and q.valid_until < today()),
+                "lines": {
+                    str(line.requisition_item_id): {
+                        "quantity": line.quantity, "unit_rate": line.unit_rate, "gst_rate": line.gst_rate,
+                        "discount_amount": line.discount_amount, "total": line.total,
+                    }
+                    for line in q.items if line.requisition_item_id
+                },
+            }
+            for q in quotations
+        ],
+    }
+
+
+def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str, vendor_id: int, expected: date,
+                                ship_to: str, current_user: dict, db: Session) -> PurchaseOrder:
+    """The PO for lines of a chosen desk requisition. A vendor who has
+    already quoted on it is held to that quotation, as on the desk's
+    comparison; otherwise the form's prices are recorded as their quote."""
+
+    from app.services.procurement import quotations
+
+    pr = _my_requisition(payload.get("requisition_id"), current_user, db, lock=True)
+    if str(pr.company_id) != company_id:
+        raise HTTPException(status_code=400, detail=f"{pr.pr_number} is for another company.")
+    vendor = vendor_service.get(vendor_id, db)
+    vendor_service.assert_usable(vendor)
+
+    items = {i.id: i for i in pr.items}
+    taken = ordered_items(pr.id, db)
+    chosen, priced = [], []
+    for number, raw in enumerate(raw_lines, start=1):
+        try:
+            item = items.get(int(raw.get("requisition_item_id")))
+        except (TypeError, ValueError):
+            item = None
+        if item is None:
+            raise HTTPException(status_code=400, detail=f"Line {number} is not a line of {pr.pr_number}.")
+        if item.id in taken:
+            raise HTTPException(status_code=409, detail=f"{item.product_name} is already on another PO.")
+        if item.id in chosen:
+            raise HTTPException(status_code=400, detail=f"{item.product_name} is on the form twice.")
+        chosen.append(item.id)
+        priced.append((item, raw))
+
+    quotation = _latest_quotation(pr.id, vendor.id, db)
+    # An expired quotation cannot become a PO: the form's prices are taken as
+    # the vendor's revised offer, recorded as a revision of it.
+    expired = quotation if quotation is not None and quotation.valid_until and quotation.valid_until < today() else None
+    if quotation is None or expired is not None:
+        lines = []
+        for number, (item, raw) in enumerate(priced, start=1):
+            limit = item.approved_quantity if item.approved_quantity is not None else item.quantity
+            try:
+                quantity = float(raw.get("quantity"))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"Line {number} needs a quantity.")
+            if limit and quantity > limit:
+                raise HTTPException(status_code=400,
+                                    detail=f"Line {number}: {pr.pr_number} asks for {limit:g} {item.uom or ''}, not {quantity:g}.")
+            if raw.get("unit_rate") in (None, ""):
+                raise HTTPException(status_code=400, detail=f"Line {number} needs a rate.")
+            try:
+                gst = float(raw.get("gst_rate") if raw.get("gst_rate") not in (None, "") else 18)
+            except (TypeError, ValueError):
+                gst = -1
+            if gst not in GST_RATES:
+                raise HTTPException(status_code=400, detail=f"Line {number} GST is one of {', '.join(map(str, GST_RATES))}%.")
+            lines.append({"requisition_item_id": item.id, "quantity": quantity, "unit_rate": raw.get("unit_rate"),
+                          "gst_rate": gst, "discount_type": "PERCENT", "discount_value": raw.get("discount_percent") or 0,
+                          "hsn": text(raw.get("hsn"), 20), "uom": item.uom})
+        offer = {
+            "requisition_id": pr.id,
+            "vendor_id": vendor.id,
+            "vendor_reference": text(payload.get("vendor_reference"), 100),
+            "quotation_date": today().isoformat(),
+            "delivery_terms": text(payload.get("delivery_terms"), 300),
+            "freight_terms": text(payload.get("freight_terms"), 300),
+            "warranty_terms": text(payload.get("warranty_terms"), 300),
+            "attachments": payload.get("attachments") or [],
+            "remarks": "Prices agreed on New Purchase Order.",
+            "items": lines,
+        }
+        quotation = (
+            quotations.revise(expired.id, offer, current_user, db, commit=False, require_document=False)
+            if expired is not None
+            else quotations.create(offer, current_user, db, commit=False, require_document=False)
+        )
+
+    return _finish_direct(payload, pr, quotation, chosen, expected, ship_to, current_user, db)
+
+
+#: Approved onward and not cancelled: money the business has committed.
+COMMITTED = PAYABLE
+TO_RECEIVE = (POStatus.APPROVED, POStatus.SENT, POStatus.ACKNOWLEDGED, POStatus.PARTIALLY_RECEIVED)
+RECEIVED = (POStatus.FULLY_RECEIVED, POStatus.CLOSED)
+
+
+def summary(db: Session) -> dict:
+    """The KPI row over Purchase Orders, across every PO (not the page or
+    tab on screen): what is committed, waiting, still to come in, paid."""
+
+    from sqlalchemy import func
+
+    def total(statuses) -> tuple[int, float]:
+        count, value = (
+            db.query(func.count(PurchaseOrder.id), func.coalesce(func.sum(PurchaseOrder.grand_total), 0))
+            .filter(PurchaseOrder.status.in_(statuses))
+            .one()
+        )
+        return int(count), float(value)
+
+    committed = total(COMMITTED)
+    pending = total((POStatus.PENDING_APPROVAL,))
+    to_receive = total(TO_RECEIVE)
+    received = total(RECEIVED)
+    paid = float(
+        db.query(func.coalesce(func.sum(PurchaseOrderPayment.amount), 0))
+        .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderPayment.purchase_order_id)
+        .filter(PurchaseOrder.status.in_(COMMITTED), PurchaseOrderPayment.status == "PAID")
+        .scalar()
+    )
+    overdue = (
+        db.query(func.count(PurchaseOrderPayment.id), func.coalesce(func.sum(PurchaseOrderPayment.amount), 0))
+        .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderPayment.purchase_order_id)
+        .filter(PurchaseOrder.status.in_(COMMITTED), PurchaseOrderPayment.status != "PAID",
+                PurchaseOrderPayment.due_date < today())
+        .one()
+    )
+    return {
+        "committed": {"count": committed[0], "value": committed[1]},
+        "pending_approval": {"count": pending[0], "value": pending[1]},
+        "to_receive": {"count": to_receive[0], "value": to_receive[1]},
+        "received": {"count": received[0], "value": received[1]},
+        "paid": {"value": paid, "outstanding": max(0.0, committed[1] - paid)},
+        "overdue_payments": {"count": int(overdue[0]), "value": float(overdue[1])},
+    }
 
 
 # ----------------------------------------------------------------------
@@ -1086,161 +1757,253 @@ def filename(po: PurchaseOrder) -> str:
 
 
 def render_pdf(po: PurchaseOrder, db: Session) -> bytes:
-    """The order as it goes to the vendor, laid out like the sales order PDF."""
+    """The PO in the company's Tally format: Invoice To, Consignee and
+    Supplier down the left, voucher details on the right, the items with
+    their input GST and round-off, the amount in words and the signatory.
+    The same file wherever a PO is downloaded or attached.
+
+    Only an approved PO has one: before approval (or once cancelled) it is
+    not an order, so nobody, Accounts included, can download it."""
+    if po.status not in PAYABLE:
+        raise HTTPException(status_code=409,
+                            detail="The PO's PDF can be downloaded once the PO is approved.")
 
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import mm
     from reportlab.platypus import SimpleDocTemplate, Spacer, Table, TableStyle
 
+    from app.models.company import Company
+    from app.models.procurement import Vendor
     from app.services.quotation_pdf_service import _words
-    from app.services.sales_order_pdf_service import (
-        NAVY_DARK,
-        SLATE_200,
-        SLATE_50,
-        SLATE_500,
-        SLATE_700,
-        SLATE_900,
-        _date,
-        _p,
-        _rs,
-        _style,
-    )
+    from app.services.sales_order_pdf_service import _p, _style
 
-    company = _company(db)
+    from reportlab.lib.enums import TA_CENTER
+
+    BLACK = "#000000"
+    line_w = 0.6
+
+    def centred(style):
+        style.alignment = TA_CENTER
+        return style
+
+    def amount(value) -> str:
+        """1,22,577.00 - Indian grouping, two decimals, no symbol."""
+        value = round(float(value or 0), 2)
+        whole, frac = f"{abs(value):.2f}".split(".")
+        head, tail = whole[:-3], whole[-3:]
+        groups = []
+        while len(head) > 2:
+            groups.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            groups.insert(0, head)
+        text = ",".join(groups + [tail]) if groups else tail
+        return f"{'-' if value < 0 else ''}{text}.{frac}"
+
+    def qty(value) -> str:
+        return f"{float(value or 0):g}"
+
+    small = _style("t_small", 7.5, BLACK)
+    label = _style("t_label", 7.5, "#333333")
+    norm = _style("t_norm", 8.5, BLACK)
+    bold = _style("t_bold", 8.5, BLACK, bold=True)
+    big_bold = _style("t_bbold", 9.5, BLACK, bold=True)
+    right = _style("t_right", 8.5, BLACK, align="right")
+    right_bold = _style("t_rbold", 9, BLACK, bold=True, align="right")
+    center = centred(_style("t_center", 8, BLACK))
+    italic = _style("t_italic", 8, BLACK)
+    italic.fontName = "Helvetica-Oblique"
+    italic.leftIndent = 10
+    tax_label = _style("t_tax", 8.5, BLACK, bold=True, align="right")
+    tax_label.fontName = "Helvetica-BoldOblique"
+
+    # Who buys: the PO's company (its requisition's), else the profile.
     pr = db.query(PurchaseRequisition).filter(PurchaseRequisition.id == po.requisition_id).first()
+    buyer = db.query(Company).filter(Company.id == pr.company_id).first() if pr and pr.company_id else None
+    profile = _company(db)
+    buyer_name = (buyer.company_name if buyer else None) or profile.get("name") or ""
+    buyer_gstin = (buyer.gst_number if buyer else None) or profile.get("gstin")
+    buyer_state = (buyer.state if buyer else None) or ""
+    buyer_email = (buyer.email if buyer else None) or profile.get("email")
+    vendor = db.query(Vendor).filter(Vendor.id == po.vendor_id).first()
+    vendor_gstin = po.vendor_gstin or (vendor.gstin if vendor else None)
+    vendor_state = (vendor.state if vendor else None) or ""
 
-    label = _style("label", 8, SLATE_500)
-    value = _style("value", 8.5, SLATE_900)
-    bold = _style("bold", 8.5, SLATE_900, bold=True)
-    head = _style("head", 8, "#ffffff", bold=True)
-    cell = _style("cell", 8, SLATE_900)
-    cell_r = _style("cell_r", 8, SLATE_900, align="right")
-    section = _style("section", 10.5, SLATE_700, bold=True)
+    def state_line(state: str, gstin: str | None) -> str:
+        code = gstin[:2] if gstin and gstin[:2].isdigit() else None
+        return f"{state}{', Code : ' + code if code else ''}" if state or code else ""
+
+    def same_state() -> bool:
+        if buyer_gstin and vendor_gstin:
+            return buyer_gstin[:2] == vendor_gstin[:2]
+        return bool(buyer_state) and buyer_state.strip().lower() == vendor_state.strip().lower()
+
+    def keyed(rows):
+        """GSTIN/UIN : value rows, as Tally sets them."""
+        table = Table([[_p(k, small), _p(":", small), _p(v, small)] for k, v in rows if v],
+                      colWidths=[22 * mm, 3 * mm, 60 * mm])
+        table.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                                   ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
+        return table
+
+    bill_lines = [ln for ln in (po.bill_to or "").split("\n") if ln.strip() and not ln.strip().upper().startswith("GSTIN")]
+    invoice_to = [
+        _p("Invoice To", label),
+        _p(buyer_name.upper(), bold),
+        _p("\n".join(bill_lines[1:] if bill_lines and bill_lines[0].strip().lower() == buyer_name.strip().lower() else bill_lines), small),
+        keyed([("GSTIN/UIN", buyer_gstin), ("State Name", state_line(buyer_state, buyer_gstin)), ("E-Mail", buyer_email)]),
+    ]
+    ship_lines = [ln for ln in (po.ship_to or "").split("\n") if ln.strip()]
+    consignee = [
+        _p("Consignee (Ship to)", label),
+        _p(buyer_name.upper(), bold),
+        _p("\n".join(ship_lines), small),
+        keyed([("GSTIN/UIN", buyer_gstin), ("State Name", state_line(buyer_state, buyer_gstin))]),
+    ]
+    supplier = [
+        _p("Supplier (Bill from)", label),
+        _p((po.vendor_name or "").upper(), bold),
+        _p(po.vendor_address or "", small),
+        keyed([("GSTIN/UIN", vendor_gstin), ("PAN/IT No", vendor.pan if vendor else None),
+               ("State Name", state_line(vendor_state, vendor_gstin))]),
+    ]
+
+    quote = db.query(VendorQuotation).filter(VendorQuotation.id == po.quotation_id).first() if po.quotation_id else None
+    reference = po.vendor_reference or (quote.quotation_number if quote else None)
+    if reference and quote and quote.quotation_date:
+        reference += f" dt. {quote.quotation_date.strftime('%d-%b-%y')}"
+    other_refs = ", ".join(x for x in (pr.pr_number if pr else None, pr.sales_order_number if pr else None) if x)
+    destination = ship_lines[0] if ship_lines else ""
+    delivery = [
+        x for x in (
+            po.delivery_terms,
+            f"Expected delivery: {po.expected_delivery.strftime('%d-%b-%y')}" if po.expected_delivery else None,
+            f"Freight: {po.freight_terms}" if po.freight_terms else None,
+            f"Warranty: {po.warranty_terms}" if po.warranty_terms else None,
+        ) if x
+    ]
+
+    def cell(title, value):
+        return [_p(title, label), _p(value or "", bold)]
+
+    dated = (po.po_date or po.created_at)
+    width = A4[0] - 24 * mm
+    left_w, right_w = width * 0.5, width * 0.5
+    voucher = Table([
+        [cell("Voucher No.", po.po_number), cell("Dated", dated.strftime("%-d-%b-%y") if dated else "")],
+        [cell("", ""), cell("Mode/Terms of Payment", po.payment_terms)],
+        [cell("Reference No. & Date.", reference or "N/A"), cell("Other References", other_refs)],
+        [cell("Dispatched through", ""), cell("Destination", destination)],
+        [[_p("Terms of Delivery", label)] + [_p(x, small) for x in delivery], ""],
+    ], colWidths=[right_w / 2, right_w / 2])
+    voucher.setStyle(TableStyle([
+        ("SPAN", (0, 4), (1, 4)), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("INNERGRID", (0, 0), (-1, -1), line_w, colors.black),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+    ]))
+    parties = Table([[invoice_to], [consignee], [supplier]], colWidths=[left_w])
+    parties.setStyle(TableStyle([
+        ("LINEBELOW", (0, 0), (-1, -2), line_w, colors.black), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    top = Table([[parties, voucher]], colWidths=[left_w, right_w])
+    top.setStyle(TableStyle([
+        ("LINEAFTER", (0, 0), (0, 0), line_w, colors.black), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+    ]))
+
+    # --- Items, then input GST, other charges and round off --------------
+    col = [9 * mm, 70 * mm, 17 * mm, 19 * mm, 19 * mm, 11 * mm, 12 * mm]
+    col.append(width - sum(col))
+    head = [_p(h, center) for h in ("Sl\nNo.", "Description of\nGoods / Services", "HSN/SAC", "Quantity", "Rate", "per", "Disc. %", "Amount")]
+    rows = [head]
+    total_qty = 0.0
+    uoms = set()
+    for number, item in enumerate(po.items, start=1):
+        gross = float(item.quantity or 0) * float(item.unit_rate or 0)
+        disc = (float(item.discount_amount or 0) / gross * 100) if gross and item.discount_amount else 0
+        extra = [x for x in (item.description, item.sku and f"SKU: {item.sku}") if x]
+        total_qty += float(item.quantity or 0)
+        uoms.add((item.uom or "").strip())
+        rows.append([
+            _p(str(number), _style("sl", 8.5, BLACK, align="right")),
+            [_p(item.product_name or "-", bold)] + [_p(x, italic) for x in extra],
+            _p(item.hsn or "", norm),
+            _p(f"{qty(item.quantity)} {item.uom or ''}".strip(), _style("q", 8.5, BLACK, bold=True, align="right")),
+            _p(amount(item.unit_rate), right),
+            _p(item.uom or "", norm),
+            _p(f"{disc:g}" if disc else "", right),
+            _p(amount(item.taxable_amount), right_bold),
+        ])
+
+    gst = float(po.gst_total or 0)
+    tax_rows = []
+    if gst:
+        if same_state():
+            half = round(gst / 2, 2)
+            tax_rows += [("INPUT CGST", half), ("INPUT SGST", round(gst - half, 2))]
+        else:
+            tax_rows.append(("INPUT IGST", gst))
+    if po.charges_total:
+        tax_rows.append(("Freight & Other Charges", float(po.charges_total)))
+    exact = float(po.grand_total or 0)
+    rounded = float(round(exact))
+    if round(rounded - exact, 2):
+        tax_rows.append(("Round Off", round(rounded - exact, 2)))
+    for name, value in tax_rows:
+        rows.append(["", _p(name, tax_label), "", "", "", "", "", _p(amount(value), right)])
+    # Blank space down to the total, as the printed voucher leaves.
+    filler_at = len(rows)
+    rows.append(["", "", "", "", "", "", "", ""])
+    unit = next(iter(uoms)) if len(uoms) == 1 else ""
+    rows.append(["", _p("Total", right), "", _p(f"{qty(total_qty)} {unit}".strip(), _style("tq", 9, BLACK, bold=True, align="right")),
+                 "", "", "", _p(f"Rs. {amount(rounded)}", _style("tt", 9.5, BLACK, bold=True, align="right"))])
+    filler = max(20 * mm, 120 * mm - 9 * mm * (len(rows) - 2))
+    items = Table(rows, colWidths=col, rowHeights=[None] * filler_at + [filler, None], repeatRows=1)
+    items.setStyle(TableStyle([
+        ("LINEBELOW", (0, 0), (-1, 0), line_w, colors.black),
+        ("LINEABOVE", (0, -1), (-1, -1), line_w, colors.black),
+        *[("LINEAFTER", (i, 0), (i, -1), line_w, colors.black) for i in range(len(col) - 1)],
+        ("VALIGN", (0, 0), (-1, 0), "MIDDLE"), ("VALIGN", (0, 1), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+        ("TOPPADDING", (0, 1), (-1, -1), 3),
+    ]))
+
+    words = _words(rounded).replace("Rupees", "INR", 1)
+    in_words = Table([[_p("Amount Chargeable (in words)", label), _p("E. & O.E", _style("eoe", 8, BLACK, align="right"))],
+                      [_p(words, bold), ""]], colWidths=[width * 0.75, width * 0.25])
+    in_words.setStyle(TableStyle([("SPAN", (0, 1), (1, 1)), ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                                  ("TOPPADDING", (0, 0), (-1, -1), 1)]))
+
+    terms_rows = [[_p("Terms & Conditions", label)]] + [[_p(f"{n}. {t}", small)] for n, t in enumerate(po.terms or [], start=1)]
+    terms = Table(terms_rows, colWidths=[width * 0.55 - 6])
+    terms.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 0), (-1, -1), 1),
+                               ("BOTTOMPADDING", (0, 0), (-1, -1), 1)]))
+    sign = Table([[_p(f"for {buyer_name.upper()}", _style("for", 8.5, BLACK, bold=True, align="right"))],
+                  [Spacer(1, 16 * mm)],
+                  [_p("Authorised Signatory", _style("auth", 8.5, BLACK, align="right"))]],
+                 colWidths=[width * 0.45])
+    sign.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), line_w, colors.black), ("RIGHTPADDING", (0, 0), (-1, -1), 3)]))
+    foot = Table([[terms, sign]], colWidths=[width * 0.55, width * 0.45])
+    foot.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                              ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
+
+    # One outer box around the whole voucher.
+    voucher_box = Table([[top], [items], [in_words], [foot]], colWidths=[width])
+    voucher_box.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), line_w, colors.black),
+        ("LINEBELOW", (0, 0), (-1, 1), line_w, colors.black),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+    ]))
 
     buffer = BytesIO()
-    doc = SimpleDocTemplate(
-        buffer, pagesize=A4, leftMargin=12 * mm, rightMargin=12 * mm, topMargin=12 * mm,
-        bottomMargin=12 * mm, title=f"Purchase Order {po.po_number}",
-    )
-    width = A4[0] - 24 * mm
-    story: list = []
-
-    story.append(Table(
-        [[
-            [_p(company.get("name") or "", _style("co", 13, NAVY_DARK, bold=True)),
-             _p("\n".join(company.get("address") or []), label),
-             _p(f"GSTIN: {company.get('gstin')}" if company.get("gstin") else "", label)],
-            [_p("PURCHASE ORDER", _style("title", 16, SLATE_900, bold=True, align="right")),
-             _p(po.po_number, _style("no", 10, NAVY_DARK, bold=True, align="right")),
-             _p(f"Date: {_date(po.po_date)}", _style("dt", 8.5, SLATE_500, align="right"))],
-        ]],
-        colWidths=[width * 0.6, width * 0.4],
-        style=TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                          ("LINEBELOW", (0, 0), (-1, -1), 1, colors.HexColor(NAVY_DARK)),
-                          ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]),
-    ))
-    story.append(Spacer(1, 4 * mm))
-
-    def block(title, lines):
-        return [_p(title, label)] + [_p(line, value) for line in lines if line]
-
-    story.append(Table(
-        [[
-            block("VENDOR", [po.vendor_name, po.vendor_address, f"GSTIN: {po.vendor_gstin}" if po.vendor_gstin else None]),
-            block("BILL TO", (po.bill_to or "").split("\n")),
-            block("SHIP TO", (po.ship_to or "").split("\n")),
-        ]],
-        colWidths=[width / 3] * 3,
-        style=TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 4),
-                          ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor(SLATE_200)),
-                          ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor(SLATE_200)),
-                          ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]),
-    ))
-    story.append(Spacer(1, 3 * mm))
-
-    refs = [
-        ("PR Number", pr.pr_number if pr else "-"), ("Sales Order", (pr.sales_order_number if pr else None) or "-"),
-        ("Vendor Quotation", po.vendor_reference or "-"), ("Quotation Version", po.quotation_version or "-"),
-        ("Expected Delivery", po.expected_delivery.strftime("%d/%m/%Y") if po.expected_delivery else "-"),
-        ("Currency", po.currency or "INR"),
-    ]
-    story.append(Table(
-        [[_p(k, label), _p(v, bold)] for k, v in refs[:3]],
-        colWidths=[30 * mm, width / 2 - 30 * mm], hAlign="LEFT",
-        style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 1.5),
-                          ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5)]),
-    ))
-    story.append(Table(
-        [[_p(k, label), _p(v, bold)] for k, v in refs[3:]],
-        colWidths=[30 * mm, width / 2 - 30 * mm], hAlign="LEFT",
-        style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 1.5),
-                          ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5)]),
-    ))
-    story.append(Spacer(1, 4 * mm))
-
-    rows = [[_p(h, head) for h in ("#", "Item / SKU", "HSN", "Qty", "Rate", "Discount", "Taxable", "GST", "Charges", "Total")]]
-    for number, item in enumerate(po.items, start=1):
-        rows.append([
-            _p(str(number), cell),
-            _p(f"{item.product_name or '-'}" + (f"\n{item.sku}" if item.sku else ""), cell),
-            _p(item.hsn or "-", cell),
-            _p(f"{item.quantity:g} {item.uom or ''}".strip(), cell_r),
-            _p(_rs(item.unit_rate), cell_r),
-            _p(_rs(item.discount_amount), cell_r),
-            _p(_rs(item.taxable_amount), cell_r),
-            _p(f"{item.gst_rate:g}%\n{_rs(item.gst_amount)}", cell_r),
-            _p(_rs((item.freight or 0) + (item.other_charges or 0)), cell_r),
-            _p(_rs(item.total), cell_r),
-        ])
-    lines = Table(rows, colWidths=[7 * mm, 45 * mm, 15 * mm, 14 * mm, 18 * mm, 16 * mm, 19 * mm, 17 * mm, 16 * mm, width - 167 * mm],
-                  repeatRows=1)
-    lines.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(NAVY_DARK)),
-        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor(SLATE_200)),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor(SLATE_50)]),
-    ]))
-    story.append(lines)
-    story.append(Spacer(1, 3 * mm))
-
-    totals = [
-        ("Subtotal", po.subtotal), ("Discount", -(po.discount_total or 0)), ("Taxable Value", po.taxable_total),
-        ("GST", po.gst_total), ("Freight & Other Charges", po.charges_total),
-    ]
-    total_rows = [[_p(k, label), _p(_rs(v), cell_r)] for k, v in totals]
-    total_rows.append([_p("Total PO Value", bold), _p(_rs(po.grand_total), _style("gt", 9.5, NAVY_DARK, bold=True, align="right"))])
-    story.append(Table(total_rows, colWidths=[45 * mm, 35 * mm], hAlign="RIGHT",
-                       style=TableStyle([("LINEABOVE", (0, -1), (-1, -1), 0.8, colors.HexColor(NAVY_DARK)),
-                                         ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)])))
-    story.append(Spacer(1, 2 * mm))
-    story.append(_p(f"Amount in words: {_words(po.grand_total)}", _style("words", 8.5, SLATE_700, bold=True)))
-    story.append(Spacer(1, 4 * mm))
-
-    story.append(_p("Commercial Terms", section))
-    story.append(Spacer(1, 1.5 * mm))
-    for k, v in (("Payment", po.payment_terms), ("Delivery", po.delivery_terms), ("Freight", po.freight_terms), ("Warranty", po.warranty_terms)):
-        if v:
-            story.append(_p(f"{k}: {v}", value))
-    if po.terms:
-        story.append(Spacer(1, 3 * mm))
-        story.append(_p("Terms and Conditions", section))
-        story.append(Spacer(1, 1.5 * mm))
-        for number, term in enumerate(po.terms, start=1):
-            story.append(_p(f"{number}. {term}", value))
-
-    story.append(Spacer(1, 12 * mm))
-    story.append(Table(
-        [[_p(f"Prepared by: {po.created_by_name or '-'}", label),
-          _p(f"Authorised Signatory\n{company.get('name') or ''}", _style("sig", 8.5, SLATE_700, bold=True, align="right"))]],
-        colWidths=[width / 2, width / 2],
-        style=TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0)]),
-    ))
-    if po.status in (POStatus.DRAFT, POStatus.PENDING_APPROVAL):
-        story.append(Spacer(1, 4 * mm))
-        story.append(_p(f"{po.status.replace('_', ' ').title()} - not valid for supply until approved.",
-                        _style("draft", 8.5, "#e11d48", bold=True)))
-
+    doc = SimpleDocTemplate(buffer, pagesize=A4, leftMargin=12 * mm, rightMargin=12 * mm, topMargin=12 * mm,
+                            bottomMargin=12 * mm, title=f"Purchase Order {po.po_number}")
+    story: list = [_p("Purchase Order", centred(_style("doc_title", 13, BLACK, bold=True))), Spacer(1, 3 * mm), voucher_box,
+                   Spacer(1, 2 * mm), _p("This is a Computer Generated Document", centred(_style("cgd", 8, BLACK)))]
     doc.build(story)
     return buffer.getvalue()
 
@@ -1271,3 +2034,38 @@ def list_waiting(current_user: dict, db: Session) -> list[dict]:
         db.query(PurchaseOrder).filter(PurchaseOrder.id.in_(ids or [-1])).order_by(PurchaseOrder.submitted_at).all(),
         db, current_user,
     )
+
+
+def payment_detail(po_id: int, payment_id: int, current_user: dict, db: Session) -> dict:
+    """One instalment for its detail page: the payment, its PO in brief, the
+    PO's whole schedule, and this instalment's own history."""
+
+    from app.services.procurement.payment_calendar import STAGES, assert_can_see
+
+    assert_can_see(current_user, db)
+    po = get(po_id, db)
+    row = _payment(po, payment_id, db)
+    schedule = payments(po, db)
+    mine = next(p for p in schedule if p["id"] == row.id)
+    history = [
+        entry for entry in activity_rows(db, entity_type="purchase_order", entity_id=po.id)
+        if any((value or {}).get("instalment") == row.label
+               for value in (entry["new_value"], entry["previous_value"]) if isinstance(value, dict))
+    ]
+    pr = db.query(PurchaseRequisition.pr_number).filter(PurchaseRequisition.id == po.requisition_id).first()
+    return {
+        **mine,
+        "stage": STAGES.get(row.status, row.status),
+        "overdue": row.status != "PAID" and row.due_date is not None and row.due_date < today(),
+        "purchase_order": {
+            "id": po.id, "po_number": po.po_number, "status": po.status, "vendor_name": po.vendor_name,
+            "vendor_gstin": po.vendor_gstin, "vendor_address": po.vendor_address,
+            "grand_total": po.grand_total, "payment_terms": po.payment_terms,
+            "pr_number": pr[0] if pr else None, "created_by_name": po.created_by_name,
+            "paid": sum(p["amount"] for p in schedule if p["status"] == "PAID"),
+        },
+        "schedule": schedule,
+        "history": history,
+        "can_submit": has_permission(current_user, DETAILS_PERMISSION, db),
+        "can_approve": has_permission(current_user, ACCOUNTS_PERMISSION, db),
+    }

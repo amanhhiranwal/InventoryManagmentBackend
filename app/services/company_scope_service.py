@@ -10,6 +10,12 @@ before companies were tracked have none, so nothing disappears, and a super
 admin can keep listing genuinely shared items that way.
 
 A super admin sees every company.
+
+Stores (warehouses) follow companies: a person works in the stores of the
+companies on their profile. A store given to particular roles (Roles &
+Access) is kept for those roles; a store given to no role is open to
+everyone of its company. Users > Warehouse Access gives a person a kept
+store as well, and takes nothing from anyone else.
 """
 
 from uuid import UUID
@@ -45,8 +51,71 @@ class CompanyScopeService:
         return [str(r.company_id) for r in rows]
 
     @staticmethod
+    def active_company(current_user: dict, db: Session) -> str | None:
+        """The company picked in the top-right switcher for this request, if
+        any, once checked: it must exist, and be on the caller's profile
+        (a super admin may pick any). Refused (403) otherwise, never ignored."""
+
+        from app.core import active_company
+
+        picked = active_company.get()
+        if not picked:
+            return None
+        key = str(_as_uuid(picked))
+        if db.query(Company.id).filter(Company.id == UUID(key)).first() is None:
+            raise HTTPException(status_code=403, detail="The company picked at the top is not found. Pick another.")
+        if not current_user.get("is_super_admin") and key not in CompanyScopeService.assigned_company_ids(
+            current_user.get("user_id"), db
+        ):
+            raise HTTPException(status_code=403, detail="The company picked at the top is not on your profile. Pick another.")
+        return key
+
+    @staticmethod
+    def sales_company_filter(column, current_user: dict, db: Session):
+        """The switcher's narrowing for leads, opportunities, proposals and
+        sales orders: with a company picked, that company's records and
+        those with no company (raised before records had one, so nothing
+        disappears). None when nothing is picked: everything as before."""
+
+        picked = CompanyScopeService.active_company(current_user, db)
+        if not picked:
+            return None
+        return (column == UUID(picked)) | (column.is_(None))
+
+    @staticmethod
+    def narrow_sales(query, column, current_user: dict, db: Session):
+        """``query`` narrowed by :meth:`sales_company_filter`, unchanged
+        when nothing is picked."""
+
+        clause = CompanyScopeService.sales_company_filter(column, current_user, db)
+        return query if clause is None else query.filter(clause)
+
+    @staticmethod
+    def sales_company_for(current_user: dict, db: Session, chosen=None, inherited=None) -> UUID | None:
+        """The company a new lead, opportunity, proposal or sales order
+        belongs to: the one it comes from (inherited), else the one chosen
+        on the form (checked against the caller's companies), else the one
+        picked at the top, else the caller's only company. None when none
+        of those says (a super admin, or several companies and no choice)."""
+
+        if inherited:
+            return _as_uuid(inherited)
+        if chosen:
+            return _as_uuid(CompanyScopeService.assert_company_allowed(current_user, str(chosen), db))
+        picked = CompanyScopeService.active_company(current_user, db)
+        if picked:
+            return UUID(picked)
+        if current_user.get("is_super_admin"):
+            return None
+        mine = CompanyScopeService.assigned_company_ids(current_user.get("user_id"), db)
+        return _as_uuid(mine[0]) if len(mine) == 1 else None
+
+    @staticmethod
     def visible_company_ids(current_user: dict, db: Session) -> list[str] | None:
-        """Companies the caller works for. ``None`` means every company."""
+        """Companies the caller works for. ``None`` means every company.
+
+        Not narrowed by the switcher: only the sales records follow it
+        (sales_company_filter)."""
 
         if current_user.get("is_super_admin"):
             return None
@@ -147,3 +216,191 @@ class CompanyScopeService:
 
         # Shared products (no company) stay visible alongside their own.
         return {"company_id": {"$in": [*allowed, None]}}
+
+    # ------------------------------------------------------------------
+    # Products shown on the Inventory list (Roles & Access, per role)
+    # ------------------------------------------------------------------
+    OWN_COMPANIES = "OWN_COMPANIES"
+    ALL_COMPANIES = "ALL_COMPANIES"
+    STORE_STOCK = "STORE_STOCK"
+    PRODUCT_SCOPES = (OWN_COMPANIES, ALL_COMPANIES, STORE_STOCK)
+
+    @staticmethod
+    def product_scope(current_user: dict, db: Session) -> str:
+        """The widest "Products shown" among the caller's roles.
+
+        A role with no setting counts as OWN_COMPANIES, so STORE_STOCK
+        applies only when every role of the person is set to it.
+        """
+
+        if current_user.get("is_super_admin"):
+            return CompanyScopeService.ALL_COMPANIES
+
+        from app.models.user_role import UserRole
+        from app.models.warehouse import RoleProductScope
+
+        user_id = current_user.get("user_id")
+        if not user_id:
+            return CompanyScopeService.OWN_COMPANIES
+
+        roles = [r for (r,) in db.query(UserRole.role_id).filter(UserRole.user_id == _as_uuid(user_id))]
+        if not roles:
+            return CompanyScopeService.OWN_COMPANIES
+
+        set_to = {
+            str(role): scope
+            for role, scope in db.query(RoleProductScope.role_id, RoleProductScope.scope).filter(
+                RoleProductScope.role_id.in_(roles)
+            )
+        }
+        scopes = {set_to.get(str(role), CompanyScopeService.OWN_COMPANIES) for role in roles}
+
+        if CompanyScopeService.ALL_COMPANIES in scopes:
+            return CompanyScopeService.ALL_COMPANIES
+        if CompanyScopeService.OWN_COMPANIES in scopes:
+            return CompanyScopeService.OWN_COMPANIES
+        return CompanyScopeService.STORE_STOCK
+
+    @staticmethod
+    def product_list_filter(current_user: dict, db: Session, company_id: str | None = None) -> dict:
+        """The Mongo filter for the Inventory list, by the caller's "Products shown".
+
+        Only for reading the list: anything that changes a product still
+        goes through mongo_filter / assert_company_allowed.
+        """
+
+        scope = CompanyScopeService.product_scope(current_user, db)
+
+        if scope == CompanyScopeService.ALL_COMPANIES:
+            if company_id:
+                _as_uuid(company_id)
+                return {"company_id": str(company_id)}
+            return {}
+
+        base = CompanyScopeService.mongo_filter(current_user, db, company_id)
+
+        if scope == CompanyScopeService.OWN_COMPANIES:
+            return base
+
+        # STORE_STOCK: the products with stock in the stores the person
+        # works in - a serialised unit by its serial, the rest by model.
+        import re
+
+        from app.core.stock import SERIAL_IN_STOCK
+        from app.models.stock import StockBalance, StockSerial
+
+        stores = CompanyScopeService.visible_warehouse_ids(current_user, db) or []
+        store_ids = [_as_uuid(s) for s in stores]
+
+        serials: list[str] = []
+        skus: list[str] = []
+        tracked: list[str] = []
+
+        if store_ids:
+            serials = [
+                s for (s,) in db.query(StockSerial.serial_no)
+                .filter(StockSerial.warehouse_id.in_(store_ids), StockSerial.status == SERIAL_IN_STOCK)
+            ]
+            skus = [
+                s for (s,) in db.query(StockBalance.sku).filter(
+                    StockBalance.warehouse_id.in_(store_ids), StockBalance.qty_on_hand > 0
+                ).distinct()
+            ]
+            # Serials the ledger tracks for those models, wherever they are:
+            # a record carrying one of them is shown only by its own serial.
+            if skus:
+                tracked = [s for (s,) in db.query(StockSerial.serial_no).filter(StockSerial.sku.in_(skus))]
+
+        held = {
+            "$or": [
+                {"serial_number": {"$in": serials}},
+                {
+                    "serial_number": {"$nin": tracked},
+                    "attributes.model_number": {
+                        "$in": [re.compile(f"^{re.escape(s)}$", re.IGNORECASE) for s in skus]
+                    },
+                },
+            ]
+        }
+
+        return {"$and": [base, held]} if base else held
+
+    # ------------------------------------------------------------------
+    # Warehouses
+    # ------------------------------------------------------------------
+    @staticmethod
+    def visible_warehouse_ids(current_user: dict, db: Session) -> list[str] | None:
+        """Warehouses the caller may work in. ``None`` means every one.
+
+        A grant counts only while the warehouse's company is still on the
+        caller's profile, so taking a company away takes its warehouses
+        with it even before anybody tidies the grants up.
+        """
+
+        from app.core.warehouse import OFFICE
+        from app.models.location import Location
+        from app.models.warehouse import UserWarehouse
+
+        if current_user.get("is_super_admin"):
+            return None
+
+        user_id = current_user.get("user_id")
+        if not user_id:
+            return []
+
+        companies = CompanyScopeService.assigned_company_ids(user_id, db)
+        if not companies:
+            return []
+
+        company_ids = [_as_uuid(c) for c in companies]
+        is_warehouse = (Location.location_type.is_(None)) | (Location.location_type != OFFICE)
+        stores = [str(r.id) for r in db.query(Location.id).filter(Location.company_id.in_(company_ids), is_warehouse).all()]
+        if not stores:
+            return []
+
+        # A store given to some roles (Roles & Access) is kept for them; a
+        # store given to no role is open to its company. A store given to a
+        # person (Users > Warehouse Access) adds it for them and takes
+        # nothing from anyone else.
+        from app.models.user_role import UserRole
+        from app.models.warehouse import RoleWarehouse
+
+        store_ids = [_as_uuid(s) for s in stores]
+        kept = {
+            str(w) for (w,) in db.query(RoleWarehouse.warehouse_id).filter(RoleWarehouse.warehouse_id.in_(store_ids))
+        }
+        roles = [r for (r,) in db.query(UserRole.role_id).filter(UserRole.user_id == _as_uuid(user_id))]
+        given = {
+            str(w) for (w,) in db.query(UserWarehouse.warehouse_id).filter(UserWarehouse.user_id == _as_uuid(user_id))
+        } | ({
+            str(w) for (w,) in db.query(RoleWarehouse.warehouse_id).filter(RoleWarehouse.role_id.in_(roles))
+        } if roles else set())
+        return [s for s in stores if s not in kept or s in given]
+
+    @staticmethod
+    def assert_warehouse_allowed(current_user: dict, warehouse_id, db: Session):
+        """The warehouse, if the caller may work in it.
+
+        A warehouse the caller may not see is reported as not found, the
+        same as one that does not exist, so ids cannot be probed.
+        """
+
+        from app.core.warehouse import WAREHOUSE, location_type
+        from app.models.location import Location
+
+        try:
+            key = UUID(str(warehouse_id))
+        except (ValueError, AttributeError, TypeError):
+            raise HTTPException(status_code=404, detail="Warehouse not found.")
+
+        warehouse = db.query(Location).filter(Location.id == key).first()
+
+        if warehouse is None or location_type(warehouse) != WAREHOUSE:
+            raise HTTPException(status_code=404, detail="Warehouse not found.")
+
+        allowed = CompanyScopeService.visible_warehouse_ids(current_user, db)
+
+        if allowed is not None and str(warehouse.id) not in allowed:
+            raise HTTPException(status_code=404, detail="Warehouse not found.")
+
+        return warehouse

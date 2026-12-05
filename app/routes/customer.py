@@ -413,6 +413,7 @@ def _create_lead_for(
         ),
         UUID(current_user["user_id"]),
         db,
+        LeadService.company_for_new_lead(None, current_user, db),
     )
 
     _customers().update_one(
