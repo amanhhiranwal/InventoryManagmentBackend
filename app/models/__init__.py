@@ -10,7 +10,6 @@ from app.models.lead import Lead
 from app.models.lead_activity import LeadActivity
 from app.models.lead_source import LeadSource
 from app.models.gate_pass import GatePass
-from app.models.tax_invoice import TaxInvoice
 from app.models.goods_receipt import GoodsReceipt, GoodsReceiptLine
 from app.models.location import Location
 from app.models.stock_transfer import StockCount, StockCountLine, StockTransfer, StockTransferLine

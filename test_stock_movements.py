@@ -242,8 +242,6 @@ try:
     check("it is ready to dispatch", status_now() == "READY", status_now())
     check("four have come off the shelf", stock_now() == 8, str(stock_now()))
 
-    # Accounts' tax invoice step sits between ready and dispatched now.
-    api("put", f"/orders/{order['id']}/status", admin, json={"status": "INVOICED"})
     api("put", f"/orders/{order['id']}/status", admin, json={"status": "DISPATCHED"})
     check("dispatching it does not take them again", stock_now() == 8, str(stock_now()))
 

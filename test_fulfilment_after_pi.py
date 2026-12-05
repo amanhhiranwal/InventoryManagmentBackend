@@ -201,7 +201,6 @@ try:
     for stage, who in (
         ("PROCUREMENT", "production"),
         ("READY", "admin"),
-        ("INVOICED", "admin"),
         ("DISPATCHED", "admin"),
         ("OUT_FOR_DELIVERY", "logistics"),
         ("DELIVERED", "logistics"),

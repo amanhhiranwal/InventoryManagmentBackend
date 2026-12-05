@@ -663,17 +663,13 @@ try:
     for stage, label, desk in (
         ("PROCUREMENT", "taken into procurement", "production"),
         ("READY", "picked and ready", "admin"),
-        # Accounts raise the tax invoice before logistics get it.
-        ("INVOICED", "invoiced by accounts", "admin"),
         ("DISPATCHED", "sent out", "admin"),
         ("OUT_FOR_DELIVERY", "out for delivery", "logistics"),
         ("DELIVERED", "delivered", "logistics"),
     ):
-        # Whoever is not the desk holding it is refused first. (Invoicing
-        # is the accounts desk's own step, done on its screen.)
-        if stage != "INVOICED":
-            r = api("put", f"/orders/{order['id']}/status", token["accounts"], json={"status": stage})
-            check(f"accounts cannot mark it {stage}", r.status_code == 403, f"got {r.status_code}")
+        # Whoever is not the desk holding it is refused first.
+        r = api("put", f"/orders/{order['id']}/status", token["accounts"], json={"status": stage})
+        check(f"accounts cannot mark it {stage}", r.status_code == 403, f"got {r.status_code}")
 
         r = api("put", f"/fulfilment/orders/{order['id']}/decide", token["inventory"], json={
             "approve": True, "remarks": f"{label.capitalize()}.",
@@ -962,7 +958,7 @@ try:
         "approve": True, "remarks": "Part shipment agreed with the customer.",
     })
 
-    for stage in ("READY", "INVOICED", "DISPATCHED"):
+    for stage in ("READY", "DISPATCHED"):
         api("put", f"/orders/{short_order['id']}/status", admin, json={"status": stage})
 
     check(

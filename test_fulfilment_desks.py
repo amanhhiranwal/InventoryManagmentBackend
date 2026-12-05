@@ -548,7 +548,6 @@ try:
     for who, expected in (
         ("production", "PROCUREMENT"),
         ("production", "READY"),
-        ("accounts", "INVOICED"),
         ("logistics", "DISPATCHED"),
         ("logistics", "OUT_FOR_DELIVERY"),
         ("logistics", "DELIVERED"),
@@ -576,30 +575,13 @@ try:
             for kind in ("invoice_copy", "insurance_copy", "docket_slip"):
                 api("put", f"/fulfilment/orders/{order['id']}/documents", token["logistics"], json={"kind": kind, **uploaded})
 
-        if expected == "INVOICED":
-            # Accounts raise the tax invoice before logistics see the order.
-            check("a ready order is not on logistics yet",
-                  order["id"] not in {r["id"] for r in api("get", "/fulfilment/logistics", token["logistics"]).json()["data"]["orders"]})
-            form = api("get", f"/tax-invoices/orders/{order['id']}/form", token["accounts"]).json()["data"]
-            draft = form["draft"]
-            made = api("post", f"/tax-invoices/orders/{order['id']}", token["accounts"], json={
-                **{k: draft.get(k) for k in ("mode_of_payment", "reference", "dispatched_through")},
-                # This order's ship-to has no city, so accounts type the destination.
-                "destination": draft.get("destination") or "Noida",
-                "vehicle_number": "DL01AB1234",
-                "company_id": form.get("company_id") or (form.get("companies") or [{}])[0].get("id"),
+        if expected == "OUT_FOR_DELIVERY":
+            # Out for delivery names the vehicle and the driver.
+            refused = api("put", f"/fulfilment/orders/{order['id']}/decide", token[who], json={
+                "approve": True, "vehicle_number": "DL 01 AB 1234",
             })
-            check("accounts generate the tax invoice", made.status_code == 200, made.text[:160])
-            # Rs 1,85,000: it needs its e-way bill first, entered from the portal here.
-            r = api("put", f"/fulfilment/orders/{order['id']}/decide", token["accounts"], json={"approve": True})
-            check("over Rs 50,000 it waits for its e-way bill", r.status_code == 400 and "e-way bill" in r.text, r.text[:140])
-            import uuid as _uuid
-
-            ewb = api("put", f"/tax-invoices/{(made.json().get('data') or {}).get('id')}/eway-bill", token["accounts"], json={
-                "eway_bill_no": f"{_uuid.uuid4().int % 10**12:012d}", "eway_bill_date": "2026-12-01T10:00",
-                "eway_valid_upto": "2026-12-03T23:59", "transport_mode": "1", "distance_km": 30,
-                "vehicle_number": "DL01AB1234"})
-            check("accounts record the e-way bill", ewb.status_code == 200, ewb.text[:160])
+            check("out for delivery is refused without the driver",
+                  refused.status_code == 400 and "driver name" in refused.text, f"{refused.status_code} {refused.text[:120]}")
 
         step = api("put", f"/fulfilment/orders/{order['id']}/decide", token[who], json={
             "approve": True, "remarks": f"Moving to {expected.lower()}.",
@@ -758,10 +740,6 @@ finally:
             except Exception as exc:
                 session.rollback()
                 print("   could not clear:", str(exc).split("\n")[0][:90])
-
-        if created_orders:
-            run("delete from tax_invoice where sales_order_id = any(:ids)", ids=created_orders)
-            run("delete from gate_pass where sales_order_id = any(:ids)", ids=created_orders)
 
         if created_invoices:
             run("delete from notifications where module = 'proforma_invoice' and entity_id = any(:ids)", ids=created_invoices)

@@ -28,12 +28,9 @@ import sys
 import uuid
 from datetime import datetime, timezone
 
-import requests
-
 from seed_sales_team import (
     ADMIN_EMAIL,
     ADMIN_PASSWORD,
-    BASE,
     TEAM_PASSWORD,
     api,
     email_for,
@@ -107,7 +104,7 @@ try:
         if made.status_code >= 400:
             raise RuntimeError(f"could not stock {serial}: {made.text[:160]}")
 
-    def raise_order(label, qty, rate=1000, product=None, sku=None):
+    def raise_order(label, qty):
         created = api("post", "/orders", owner, json={
             "customer_name": f"{label} {TAG}",
             "company_name": "Journey Test School",
@@ -118,10 +115,10 @@ try:
                 "state": "Uttar Pradesh", "pin": "201301",
             },
             "items": [{
-                "product": product or f"Journey Panel {TAG}",
-                "sku": sku or MODEL,
+                "product": f"Journey Panel {TAG}",
+                "sku": MODEL,
                 "qty": qty,
-                "rate": rate,
+                "rate": 1000,
                 "tax_rate": 18,
             }],
         })
@@ -398,108 +395,6 @@ try:
     places = [row.get("place") for row in sync_mongo_db["inventory_movements"].find({"order_id": oid, "direction": "OUT"})]
     check("and where it is going", all(p and "Noida" in p for p in places), str(places))
 
-    # ===================================== 6a. accounts raise the tax invoice
-    banner("6a. Accounts raise the tax invoice before logistics see it")
-
-    mine, _ = on_desk("accounts", "accounts", oid)
-    check("a ready order lands on the accounts desk", mine is not None)
-    check("not on logistics yet", on_desk("logistics", "logistics", oid)[0] is None)
-
-    form = api("get", f"/tax-invoices/orders/{oid}/form", token["accounts"]).json()["data"]
-    draft = form.get("draft") or {}
-    pis = rows(api("get", "/proforma-invoices", admin, params={"sales_order_id": oid}))
-    latest_pi = max(pis, key=lambda p: p["id"]) if pis else {}
-    advance = latest_pi.get("advance_percent")
-    pi_mode = f"{30 if advance is None else float(advance):g}% Advance"
-    check("the form is filled from the latest PI", draft.get("reference", "").startswith("PI-"),
-          str({k: draft.get(k) for k in ("reference", "mode_of_payment")}))
-    check("Mode/Terms of Payment is as the PI prints it", draft.get("mode_of_payment") == pi_mode,
-          f"{draft.get('mode_of_payment')!r} vs PI {pi_mode!r}")
-    pi_terms_list = [str(t).strip() for t in (latest_pi.get("commercial_terms") or []) if str(t).strip()]
-    check("the PI's terms & conditions come with it", draft.get("terms") == pi_terms_list, str(draft.get("terms"))[:120])
-    check("the seller is the PI's: the company is known, nobody is asked", bool(form.get("company_id")),
-          str(form.get("company_id")))
-    check("the consignee comes filled (the PI's address, else the order's)",
-          (draft.get("ship_to") or {}).get("city") == "Noida", str(draft.get("ship_to")))
-    check("with the serials production issued", sorted((draft.get("items") or [{}])[0].get("serials") or []) == SERIALS[:2],
-          str((draft.get("items") or [{}])[0].get("serials")))
-    check("below Rs 50,000 no e-way bill is needed", draft.get("needs_eway_bill") is False)
-
-    r = decide("accounts", oid)
-    check("accounts cannot pass it on without a tax invoice", r.status_code == 400 and "tax invoice" in r.text, r.text[:140])
-    fields = {k: draft.get(k) for k in ("mode_of_payment", "reference", "buyer_order_no", "other_references",
-                                         "dispatched_through", "destination", "terms_of_delivery")}
-    # The test's units name no company: Accounts choose it, as on the form.
-    fields["company_id"] = form.get("company_id") or (form.get("companies") or [{}])[0].get("id")
-    r = api("post", f"/tax-invoices/orders/{oid}", token["accounts"], json={**fields, "vehicle_number": ""})
-    check("it is not generated with the vehicle number missing", r.status_code == 400 and "Motor Vehicle" in r.text, r.text[:140])
-    r = api("post", f"/tax-invoices/orders/{oid}", token["production"], json={**fields, "vehicle_number": "UP14JT1003"})
-    check("production cannot raise it (not ticked in Roles & Access)",
-          r.status_code == 403 and "Roles & Access" in r.text, f"{r.status_code} {r.text[:120]}")
-    r = api("post", f"/tax-invoices/orders/{oid}", token["accounts"],
-            json={**fields, "vehicle_number": "UP14JT1003", "ship_to": {"street": "Elsewhere", "city": "Delhi"}})
-    check("changing the ship-to needs its permission", r.status_code == 403, str(r.status_code))
-    # As the screen sends it: only the buyer's order and the vehicle.
-    screen = {"buyer_order_no": "PO-JOURNEY-1", "vehicle_number": "up 14 jt 1003"}
-    if not form.get("company_id"):
-        screen["company_id"] = fields["company_id"]
-    r = api("post", f"/tax-invoices/orders/{oid}", token["accounts"], json=screen)
-    tax = r.json().get("data") or {}
-    check("the rest of the voucher is the PI's", tax.get("mode_of_payment") == pi_mode
-          and tax.get("reference") == draft.get("reference") and tax.get("dispatched_through") == "By Road"
-          and tax.get("buyer_order_no") == "PO-JOURNEY-1", str({k: tax.get(k) for k in ("mode_of_payment", "reference", "dispatched_through", "buyer_order_no")}))
-    check("the invoice carries the PI's terms", tax.get("terms") == pi_terms_list, str(tax.get("terms"))[:120])
-    check("accounts generate the tax invoice", r.status_code == 200 and tax.get("invoice_number", "").startswith("TI/"),
-          r.text[:160])
-    check("numbered TI/<n>/<yy-yy>", bool(__import__("re").fullmatch(r"TI/\d+/\d{2}-\d{2}", tax.get("invoice_number", ""))),
-          tax.get("invoice_number"))
-    check("the vehicle is tidied", tax.get("vehicle_number") == "UP14JT1003", tax.get("vehicle_number"))
-    check("the serials are on the invoice", sorted(tax["items"][0]["serials"]) == SERIALS[:2] if tax.get("items") else False)
-    r = api("post", f"/tax-invoices/orders/{oid}", token["accounts"], json={**fields, "vehicle_number": "UP14JT1003"})
-    check("a second tax invoice for the same order is refused", r.status_code == 409, str(r.status_code))
-    pdf = requests.get(f"{BASE}/tax-invoices/{tax.get('id')}/pdf", headers={"Authorization": f"Bearer {token['logistics']}"}, timeout=60)
-    check("logistics can download the tax invoice PDF", pdf.status_code == 200 and pdf.content[:4] == b"%PDF", str(pdf.status_code))
-    r = decide("accounts", oid)
-    check("with the invoice raised, accounts send it to logistics", r.status_code == 200 and status_of(oid) == "INVOICED",
-          f"{r.status_code} {status_of(oid)} {r.text[:120]}")
-
-    # A product the shelf does not hold, so moving it on takes no stock.
-    big = raise_order("Big", qty=1, rate=60000, product=f"Journey Board {TAG}", sku=f"JRB-{TAG}")
-    bid = big["id"]
-    decide("coordinator", bid, advance_amount=round(float(big["grand_total"]) * 0.3, 2))
-    api("post", f"/orders/{bid}/process", token["coordinator"])
-    decide("accounts", bid, received_date=TODAY)
-    api("put", f"/orders/{bid}/status", admin, json={"status": "PROCUREMENT"})
-    api("put", f"/orders/{bid}/status", admin, json={"status": "READY"})
-    # Moved on by the super admin: no units name its company, Accounts choose it.
-    big_form = api("get", f"/tax-invoices/orders/{bid}/form", token["accounts"]).json()["data"]["draft"]
-    check("Rs 50,000 and above needs an e-way bill", big_form.get("needs_eway_bill") is True, str(big_form.get("grand_total")))
-    r = api("post", f"/tax-invoices/orders/{bid}", token["accounts"], json={
-        **{k: big_form.get(k) for k in fields if k != "company_id"}, "company_id": fields["company_id"],
-        "vehicle_number": "UP14JT1003"})
-    big_tax = r.json().get("data") or {}
-    r = decide("accounts", bid)
-    check("it cannot go to logistics without its e-way bill", r.status_code == 400 and "e-way bill" in r.text, r.text[:140])
-    settings = api("get", "/tax-invoices/eway-settings", token["accounts"]).json()["data"]
-    if not settings["can_generate"]:
-        r = api("post", f"/tax-invoices/{big_tax.get('id')}/eway-bill", token["accounts"], json={"vehicle_number": "UP14JT1003"})
-        check("without the API set up, generating says to use the portal", r.status_code == 409 and "ewaybillgst" in r.text, r.text[:140])
-    r = api("put", f"/tax-invoices/{big_tax.get('id')}/eway-bill", token["accounts"], json={
-        "eway_bill_no": "1234", "eway_bill_date": f"{TODAY}T10:00", "eway_valid_upto": f"{TODAY}T23:59",
-        "transport_mode": "1", "distance_km": 20, "vehicle_number": "UP14JT1003"})
-    check("an e-way bill number must be 12 digits", r.status_code == 400, r.text[:120])
-    r = api("put", f"/tax-invoices/{big_tax.get('id')}/eway-bill", token["accounts"], json={
-        "eway_bill_no": "4817 1946 1629", "eway_bill_date": f"{TODAY}T10:00", "eway_valid_upto": f"{TODAY}T23:59",
-        "transport_mode": "1", "distance_km": 20, "vehicle_number": "UP14JT1003",
-        "transporter_id": "88AAECS4363H1ZA", "transporter_name": "Safexpress"})
-    check("accounts record the e-way bill made on the portal",
-          r.status_code == 200 and r.json()["data"]["eway_bill_no"] == "481719461629", r.text[:160])
-    ewb = requests.get(f"{BASE}/tax-invoices/{big_tax.get('id')}/eway-bill/pdf",
-                       headers={"Authorization": f"Bearer {token['accounts']}"}, timeout=60)
-    check("the e-way bill downloads as a PDF", ewb.status_code == 200 and ewb.content[:4] == b"%PDF", str(ewb.status_code))
-    r = decide("accounts", bid)
-    check("with its e-way bill it goes to logistics", r.status_code == 200 and status_of(bid) == "INVOICED", r.text[:140])
-
     # ============================================ 7. logistics send it
     banner("7. Logistics upload the documents and send it out")
 
@@ -537,17 +432,15 @@ try:
 
     for stage in ("DISPATCHED", "OUT_FOR_DELIVERY", "DELIVERED"):
         extra = {}
+        if stage == "OUT_FOR_DELIVERY":
+            r = decide("logistics", oid)
+            check("out for delivery is refused without the vehicle and driver",
+                  r.status_code == 400 and "vehicle number and driver name" in r.text, f"{r.status_code} {r.text[:120]}")
+            r = api("put", f"/orders/{oid}/status", admin, json={"status": "OUT_FOR_DELIVERY"})
+            check("not even the super admin can skip them", r.status_code == 400, f"{r.status_code} {r.text[:120]}")
+            extra = {"vehicle_number": "UP 16 BT 7788", "driver_name": "Test Driver"}
         r = decide("logistics", oid, **extra)
         check(f"logistics mark it {stage.lower().replace('_', ' ')}", r.status_code == 200 and status_of(oid) == stage, f"{r.status_code} {status_of(oid)} {r.text[:100]}")
-        if stage == "OUT_FOR_DELIVERY":
-            # No vehicle or driver typed: the vehicle is the tax invoice's.
-            got = api("get", f"/orders/{oid}", admin).json()["data"]
-            check("out for delivery takes the vehicle from the tax invoice",
-                  got.get("delivery_vehicle_number") == "UP14JT1003", str(got.get("delivery_vehicle_number")))
-            passes = rows(api("get", "/gate-passes/", admin, params={"sales_order_id": oid}))
-            check("the gate pass carries the tax invoice number, not the PI",
-                  passes and passes[0].get("dc_invoice_no") == tax.get("invoice_number")
-                  and passes[0].get("vehicle_number") == "UP14JT1003", str(passes[:1])[:200])
 
     # ============================================= 8. the activity log
     banner("8. The sales order's activity log tells the whole story")
@@ -561,8 +454,7 @@ try:
 
     for expected in (
         "Advance Accepted", "Order Processed", "Payment Verified",
-        "Ready To Dispatch", "Tax Invoice Created", "Tax Invoice Generated",
-        "Invoice Copy Uploaded", "Docket Slip Uploaded",
+        "Ready To Dispatch", "Invoice Copy Uploaded", "Docket Slip Uploaded",
         "Order Dispatched", "Out For Delivery", "Order Delivered",
     ):
         check(f"it records {expected}", expected in actions, str(actions[:12]))
@@ -580,11 +472,10 @@ try:
     r = decide("production", hid, serials=[{"line": 0, "serial": SERIALS[2]}])
     check("the last unit is issued to it", r.status_code == 200 and status_of(hid) == "READY", f"{r.status_code} {r.text[:120]}")
 
-    # A ready order is with accounts for its tax invoice, so they hold it.
-    r = api("put", f"/fulfilment/orders/{hid}/decide", token["accounts"], json={
+    r = api("put", f"/fulfilment/orders/{hid}/decide", token["logistics"], json={
         "approve": False, "remarks": "Customer asked to wait.",
     })
-    check("accounts hold it", r.status_code == 200 and status_of(hid) == "ON_HOLD", status_of(hid))
+    check("logistics hold it", r.status_code == 200 and status_of(hid) == "ON_HOLD", status_of(hid))
 
     back = api("get", "/fulfilment/serials/check", token["production"], params={"serial": SERIALS[2]}).json()["data"]
     check("the unit is back on the shelf", back["found"] and back["in_stock"], str(back))
@@ -621,10 +512,6 @@ finally:
             except Exception as exc:  # noqa: BLE001
                 session.rollback()
                 print("   could not clear:", str(exc).split("\n")[0][:90])
-
-        if created_orders:
-            run("delete from tax_invoice where sales_order_id = any(:ids)", ids=created_orders)
-            run("delete from gate_pass where sales_order_id = any(:ids)", ids=created_orders)
 
         if created_invoices:
             run("delete from notifications where module = 'proforma_invoice' and entity_id = any(:ids)", ids=created_invoices)

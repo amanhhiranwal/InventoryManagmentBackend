@@ -201,15 +201,6 @@ class _Page:
         return (s * 0.62) / mm
 
 
-def mode_of_payment(data: dict) -> str:
-    """What the PI prints under Mode/Terms of Payment: its advance share.
-    30 only when no figure was set; a 0% advance is a real term (100%
-    against delivery) and prints as 0. The tax invoice carries the same."""
-
-    advance = data.get("advance_percent")
-    return f"{30 if advance is None else float(advance):g}% Advance"
-
-
 def _style(size: float, font: str = REGULAR, leading: float | None = None) -> ParagraphStyle:
     return ParagraphStyle(
         "pi",
@@ -257,9 +248,6 @@ class ProformaInvoicePDFService:
 
 
 class _Document:
-    #: Printed above the frame; the tax invoice reuses this layout.
-    TITLE = "Proforma Invoice"
-
     def __init__(self, page: _Page, data: dict, profile: dict):
         self.page = page
         self.data = data
@@ -384,7 +372,7 @@ class _Document:
     # ------------------------------------------------------------------
     def _frame(self) -> None:
         page = self.page
-        page.text(M + W / 2, BOX_TOP - 2.2, self.TITLE, 15, BOLD, "center")
+        page.text(M + W / 2, BOX_TOP - 2.2, "Proforma Invoice", 15, BOLD, "center")
         page.c.rect(M * mm, page.y(BOX_BOTTOM), W * mm, (BOX_BOTTOM - BOX_TOP) * mm)
         page.text(M + W / 2, BOX_BOTTOM + 4, "This is a Computer Generated Invoice", 10, REGULAR, "center")
 
@@ -465,74 +453,16 @@ class _Document:
         )
 
         # Right: the voucher grid.
-        cells = self._cells(ship)
-        rx = M + LEFT_W
-        half = RIGHT_W / 2
-
-        # A value too long for one line (payment terms in the PI's own
-        # words) wraps, smaller, and its row grows to hold it. Every value
-        # that fits draws exactly as before.
-        def wrapped(value):
-            text = str(value or "")
-            if not text or page.width(text, 11, BOLD) <= half - 2:
-                return None
-            return _p(text, 8.5, BOLD, 10.5)
-
-        def row_height(row):
-            height = CELL_H
-            for index in (2 * row, 2 * row + 1):
-                para = wrapped(cells[index][1]) if index and index < len(cells) else None
-                if para is not None:
-                    _, h = para.wrap((half - 2) * mm, PAGE_H)
-                    height = max(height, 4.6 + h / mm + 1.4)
-            return height
-
-        rows = [row_height(r) for r in range(len(cells) // 2)]
-        row_tops = [top + sum(rows[:r]) for r in range(len(rows))]
-        grid_h = sum(rows)
-        #: Where the grid ends, for Terms of Delivery drawn by a subclass.
-        self.grid_h = grid_h
-        bottom = max(cursor, top + grid_h + 14)
-
-        for index, (label, value) in enumerate(cells):
-            row, col = divmod(index, 2)
-            x = rx + col * half
-            cell_top = row_tops[row]
-
-            if index == 0:
-                page.text(x + 1, cell_top + 3.2, "Invoice No.", 10)
-                page.text(x + half / 2 + 0.5, cell_top + 3.2, "e-Way Bill No.", 10)
-                page.text(x + 1, cell_top + 7.2, self.reference, 11, BOLD)
-                if self.eway_bill_no():
-                    page.text(x + half / 2 + 0.5, cell_top + 7.2, self.eway_bill_no(), 9, BOLD)
-            else:
-                page.text(x + 1, cell_top + 3.2, label, 10)
-                para = wrapped(value)
-                if para is not None:
-                    page.para(para, x + 1, cell_top + 4.6, half - 2)
-                elif value:
-                    page.text(x + 1, cell_top + 7.2, str(value), 11, BOLD)
-
-            page.hline(x, x + half, cell_top + rows[row])
-
-        page.vline(rx + half, top, top + grid_h)
-        page.text(rx + 1, top + grid_h + 3.2, "Terms of Delivery", 10)
-
-        page.vline(rx, top, bottom)
-        page.hline(M, M + W, bottom)
-
-        return bottom
-
-    def _cells(self, ship: dict) -> list[tuple[str | None, str | None]]:
-        """The voucher grid, two cells a row; the first is the invoice number."""
-
-        data = self.data
         order = data.get("sales_order") or {}
-        return [
+        # 30 only when no figure was set; a 0% advance is a real term
+        # (100% against delivery) and must print as 0, as the screen does.
+        advance = data.get("advance_percent")
+        advance = 30 if advance is None else float(advance)
+        cells = [
             (None, None),
             ("Dated", _short_date(data.get("issue_date"))),
             ("Delivery Note", ""),
-            ("Mode/Terms of Payment", mode_of_payment(data)),
+            ("Mode/Terms of Payment", f"{advance:g}% Advance"),
             ("Reference No. & Date.", order.get("order_number") or ""),
             ("Other References", ""),
             ("Buyer's Order No.", order.get("po_number") or ""),
@@ -547,15 +477,34 @@ class _Document:
             ("City/Port of Discharge", ""),
         ]
 
-    def eway_bill_no(self) -> str:
-        """The e-way bill number for the top cell; a proforma has none."""
+        grid_h = (len(cells) // 2) * CELL_H
+        bottom = max(cursor, top + grid_h + 14)
+        rx = M + LEFT_W
+        half = RIGHT_W / 2
 
-        return ""
+        for index, (label, value) in enumerate(cells):
+            row, col = divmod(index, 2)
+            x = rx + col * half
+            cell_top = top + row * CELL_H
 
-    def _item_extra(self, item: dict) -> list[str]:
-        """Lines under an item after its details; the tax invoice adds serials."""
+            if index == 0:
+                page.text(x + 1, cell_top + 3.2, "Invoice No.", 10)
+                page.text(x + half / 2 + 0.5, cell_top + 3.2, "e-Way Bill No.", 10)
+                page.text(x + 1, cell_top + 7.2, self.reference, 11, BOLD)
+            else:
+                page.text(x + 1, cell_top + 3.2, label, 10)
+                if value:
+                    page.text(x + 1, cell_top + 7.2, str(value), 11, BOLD)
 
-        return []
+            page.hline(x, x + half, cell_top + CELL_H)
+
+        page.vline(rx + half, top, top + grid_h)
+        page.text(rx + 1, top + grid_h + 3.2, "Terms of Delivery", 10)
+
+        page.vline(rx, top, bottom)
+        page.hline(M, M + W, bottom)
+
+        return bottom
 
     # ------------------------------------------------------------------
     def _columns(self) -> list[float]:
@@ -605,7 +554,6 @@ class _Document:
                 details.append(item.get("description"))
             if item.get("warranty_term"):
                 details.append(f"Warranty : {item['warranty_term']}")
-            details.extend(self._item_extra(item))
 
             name_p = _p(name, 11, BOLD)
             detail_ps = [_p(d, 10.5, ITALIC, leading=15) for d in details if d]

@@ -142,9 +142,6 @@ class SalesOrderStatus:
     PROCUREMENT = "PROCUREMENT"
     #: Stock is in hand and the order can go out.
     READY = "READY"
-    #: Accounts have raised the tax invoice (and the e-way bill, above
-    #: Rs 50,000). Logistics now dispatch it.
-    INVOICED = "INVOICED"
     DISPATCHED = "DISPATCHED"
     #: With the courier on the last leg to the client.
     OUT_FOR_DELIVERY = "OUT_FOR_DELIVERY"
@@ -153,7 +150,7 @@ class SalesOrderStatus:
 
     ALL = [
         DRAFT, PENDING_APPROVAL, CONFIRMED, ADVANCE_ACCEPTED, ORDER_PROCESSED,
-        PAYMENT_VERIFIED, PROCUREMENT, READY, INVOICED, DISPATCHED, OUT_FOR_DELIVERY,
+        PAYMENT_VERIFIED, PROCUREMENT, READY, DISPATCHED, OUT_FOR_DELIVERY,
         RELEASED, DELIVERED, INSTALLED, COMPLETED, ON_HOLD, CANCELLED,
     ]
 
@@ -162,7 +159,7 @@ class SalesOrderStatus:
     #: sales_approval.
     PIPELINE = [
         DRAFT, PENDING_APPROVAL, CONFIRMED, ADVANCE_ACCEPTED, ORDER_PROCESSED,
-        PAYMENT_VERIFIED, PROCUREMENT, READY, INVOICED, DISPATCHED, OUT_FOR_DELIVERY,
+        PAYMENT_VERIFIED, PROCUREMENT, READY, DISPATCHED, OUT_FOR_DELIVERY,
         DELIVERED, INSTALLED, COMPLETED,
     ]
 

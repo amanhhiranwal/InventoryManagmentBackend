@@ -64,11 +64,7 @@ STAGE_NOTE: dict[str, str] = {
     ),
     SalesOrderStatus.READY: (
         "Production have issued the units by serial number. The order is "
-        "with accounts for the tax invoice."
-    ),
-    SalesOrderStatus.INVOICED: (
-        "Accounts have raised the tax invoice. The order is ready for "
-        "logistics to dispatch."
+        "ready for logistics to dispatch."
     ),
     SalesOrderStatus.DISPATCHED: "The order has left the warehouse.",
     SalesOrderStatus.OUT_FOR_DELIVERY: "The order is out for delivery to the client.",

@@ -414,26 +414,20 @@ class LeadService:
 
     @staticmethod
     def product_categories(current_user: dict, db: Session, company_id: str | None = None) -> list[str]:
-        """The lead form's product categories: the Product Types master
-        (Masters > Product Type). A super admin sees them all; anyone else
-        the types their own companies' products are (and the shared
-        catalogue's). With a company chosen on the form, that company's."""
+        """The lead form's product categories: every type in the Product
+        Types master (Masters > Product Type), for everyone, as the super
+        admin sees them. A company chosen on the form must still be one of
+        the caller's own."""
 
         from app.models.product_type import ProductType
         from app.services.company_scope_service import CompanyScopeService
-        from app.services.inventory_service import InventoryService
 
         if company_id:
-            companies = [CompanyScopeService.assert_company_allowed(current_user, company_id, db)]
-        else:
-            companies = CompanyScopeService.visible_company_ids(current_user, db)
-        query = db.query(ProductType.name)
-        if companies is not None:
-            codes = InventoryService.items_col.distinct(
-                "product_type_code", {"company_id": {"$in": [*[str(c) for c in companies], None]}}
-            )
-            query = query.filter(ProductType.code.in_([str(c) for c in codes if c] or [""]))
-        return sorted({name.strip() for (name,) in query.all() if name and name.strip()}, key=str.lower)
+            CompanyScopeService.assert_company_allowed(current_user, company_id, db)
+        return sorted(
+            {name.strip() for (name,) in db.query(ProductType.name).all() if name and name.strip()},
+            key=str.lower,
+        )
 
     @staticmethod
     def company_for_new_lead(chosen: str | None, current_user: dict, db: Session):
@@ -449,14 +443,13 @@ class LeadService:
 
     @staticmethod
     def check_product_category(value: str | None, current_user: dict, db: Session, company_id=None) -> None:
-        """A category given must be one of the caller's companies' own (the
-        lead's company's, when it has one)."""
+        """A category given must be one in the Product Types master."""
 
         name = (value or "").strip()
         if name and name not in LeadService.product_categories(
             current_user, db, str(company_id) if company_id else None
         ):
-            raise HTTPException(status_code=400, detail=f"'{name}' is not a product category of your company.")
+            raise HTTPException(status_code=400, detail=f"'{name}' is not a product category in Masters > Product Type.")
 
     @staticmethod
     def create_lead(request, creator_id: UUID, db: Session, company_id=None) -> Lead:

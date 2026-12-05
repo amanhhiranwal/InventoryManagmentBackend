@@ -38,7 +38,6 @@ SALES_ORDER_STATUS_ACTIONS: dict[str, str] = {
     SalesOrderStatus.PAYMENT_VERIFIED: "Payment Verified",
     SalesOrderStatus.PROCUREMENT: "In Production",
     SalesOrderStatus.READY: "Ready To Dispatch",
-    SalesOrderStatus.INVOICED: "Tax Invoice Generated",
     SalesOrderStatus.DISPATCHED: "Order Dispatched",
     SalesOrderStatus.OUT_FOR_DELIVERY: "Out For Delivery",
     SalesOrderStatus.DELIVERED: "Order Delivered",
@@ -212,10 +211,8 @@ DESK_ONLY_STAGES = {
     SalesOrderStatus.CONFIRMED,
     SalesOrderStatus.ADVANCE_ACCEPTED,
     SalesOrderStatus.PROCUREMENT,
-    # Accounts raise the tax invoice (and e-way bill) before it moves on.
     SalesOrderStatus.READY,
-    SalesOrderStatus.INVOICED,
-    # Out for delivery makes the gate pass, on the desk.
+    # Out for delivery needs the vehicle and driver, asked on the desk.
     SalesOrderStatus.DISPATCHED,
 }
 
@@ -1919,20 +1916,18 @@ class SalesOrderService:
         assert_desk_allows(order, target, current_user, db)
 
         # Nobody - not even a super admin standing in for the desk - sends
-        # an order out for delivery without a vehicle on record: the one on
-        # its tax invoice (or e-way bill), or one logistics gave.
-        if target == SalesOrderStatus.OUT_FOR_DELIVERY:
-            from app.services.tax_invoice_service import live_invoice
-
-            tax = live_invoice(order, db)
-            if not (order.delivery_vehicle_number or (tax and (tax.vehicle_number or (tax.eway_details or {}).get("vehicle_number")))):
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Order {order.order_number or order.id} has no vehicle on record: put the motor vehicle "
-                        "number on its tax invoice, or mark it out for delivery from the Logistics desk."
-                    ),
-                )
+        # an order out for delivery without naming the vehicle and driver.
+        # The logistics desk asks for both when it marks it.
+        if target == SalesOrderStatus.OUT_FOR_DELIVERY and not (
+            order.delivery_vehicle_number and order.delivery_driver_name
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Mark order {order.order_number or order.id} out for delivery from the "
+                    "Logistics desk, with the vehicle number and driver name."
+                ),
+            )
 
         SalesOrderService._assert_discount_signed_off(order, target, db)
 

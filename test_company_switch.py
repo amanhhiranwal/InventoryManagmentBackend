@@ -124,11 +124,16 @@ try:
     check("stock is the same with or without a pick", stock_all.get("total") == stock_north.get("total"),
           f"{stock_all.get('total')} / {stock_north.get('total')}")
 
-    print("\nThe categories follow the company on the form")
+    print("\nProduct categories: every Product Type, for everyone")
+    everyone = get(admin, "/leads/product-categories").json()["data"]
+    r = get(am, "/leads/product-categories")
+    check("an area manager sees the same list as the super admin", r.status_code == 200 and r.json()["data"] == everyone,
+          f"{len(r.json().get('data', []))} vs {len(everyone)}")
     r = get(am, "/leads/product-categories", company_id=north)
-    check("their own company's categories", r.status_code == 200, f"{r.status_code} {r.text[:120]}")
+    check("with their own company chosen too", r.status_code == 200 and r.json()["data"] == everyone,
+          f"{r.status_code} {r.text[:120]}")
     r = get(am, "/leads/product-categories", company_id=noida)
-    check("another company's are refused", r.status_code == 403, f"{r.status_code} {r.text[:120]}")
+    check("another company chosen is refused", r.status_code == 403, f"{r.status_code} {r.text[:120]}")
 
     print("\nA pick that is not yours")
     r = get(am, "/leads/", company=noida)

@@ -598,7 +598,6 @@ try:
             ("PAYMENT_VERIFIED", "payment verified by accounts", "accounts"),
             ("PROCUREMENT", "with production", "production"),
             ("READY", "ready to dispatch", "admin"),
-            ("INVOICED", "invoiced by accounts", "admin"),
             ("DISPATCHED", "dispatched", "admin"),
             ("OUT_FOR_DELIVERY", "out for delivery", "logistics"),
             ("DELIVERED", "delivered", "logistics"),

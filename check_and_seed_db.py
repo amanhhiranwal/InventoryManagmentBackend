@@ -189,21 +189,6 @@ def sync_db_and_seed():
             if not p_obj:
                 db.add(Permission(permission_name=p_key, module="Stock", description=description))
 
-        # Fulfilment permissions (changing a tax invoice's ship-to), granted
-        # to no role: Roles & Access hands them out.
-        from app.core.fulfilment import FIRST_GRANTS
-        from app.core.fulfilment import PERMISSIONS as FULFILMENT_PERMISSIONS
-
-        for p_key, description in FULFILMENT_PERMISSIONS.items():
-            p_obj = db.query(Permission).filter(Permission.permission_name == p_key).first()
-            if not p_obj:
-                p_obj = Permission(permission_name=p_key, module="Fulfilment", description=description)
-                db.add(p_obj)
-                db.flush()
-                # Only when first created: a later untick in Roles & Access sticks.
-                for role in db.query(Role).filter(Role.role_name.in_(FIRST_GRANTS.get(p_key, ()))).all():
-                    db.add(RolePermission(role_id=role.id, permission_id=p_obj.id))
-
         # The roles the requisition approval matrix names above the
         # reporting manager and department head. Created empty; whoever is
         # given one decides that step.
