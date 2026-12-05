@@ -202,7 +202,8 @@ def sales_order_options(search: str | None = None, db: Session = Depends(get_db)
     from app.services.sales_order_service import SalesOrderService
 
     # Only the orders this person could open on the Sales Order list.
-    query = SalesOrderService.visible_query(current_user, db, search=search)
+    # Procurement does not follow the company switcher.
+    query = SalesOrderService.visible_query(current_user, db, search=search, by_company=False)
     rows = query.order_by(SalesOrder.id.desc()).limit(20).all()
     return _ok([
         {"id": r.id, "order_number": r.order_number, "customer_name": r.company_name or r.customer_name}

@@ -135,6 +135,11 @@ class OpportunityService:
             current_user.get("user_id"),
         )
 
+        from app.services.company_scope_service import CompanyScopeService
+
+        # The company picked at the top narrows them to its own.
+        query = CompanyScopeService.narrow_sales(query, Opportunity.company_id, current_user, db)
+
         clause = search_clause(
             search,
             [getattr(Opportunity, name) for name in OpportunityService.SEARCHABLE],
@@ -320,8 +325,13 @@ class OpportunityService:
             or "New Opportunity"
         )
 
+        from app.services.company_scope_service import CompanyScopeService
+
         opportunity = Opportunity(
             lead_id=request.lead_id,
+            company_id=(
+                CompanyScopeService.sales_company_for(current_user, db) if current_user else None
+            ),
             title=title,
             description=request.description,
             status=status,
@@ -728,8 +738,13 @@ class OpportunityService:
                 clean_title = m.group(1).strip()
         final_title = clean_title or lead.organization_name or "New Opportunity"
 
+        from app.services.company_scope_service import CompanyScopeService
+
         opportunity = Opportunity(
             lead_id=lead.id,
+            # The lead's company; a lead from before leads had one takes
+            # the company in use now.
+            company_id=CompanyScopeService.sales_company_for(current_user, db, inherited=lead.company_id),
             title=final_title,
             description=field("description", lead.description),
             status=OpportunityStatus.QUALIFICATION,

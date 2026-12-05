@@ -100,7 +100,19 @@ DESKS: dict[str, Desk] = {
         approval_action="Ready To Dispatch",
         queue_label="In Production",
     ),
+    # Ready goods go to accounts first: the tax invoice (and the e-way bill
+    # above Rs 50,000) is raised before anything leaves.
     SalesOrderStatus.READY: Desk(
+        role=ACCOUNTS,
+        asks=(
+            "Create the tax invoice. Above Rs 50,000, generate the e-way bill, "
+            "then send the order to logistics."
+        ),
+        approves_to=SalesOrderStatus.INVOICED,
+        approval_action="Tax Invoice Generated",
+        queue_label="To Invoice",
+    ),
+    SalesOrderStatus.INVOICED: Desk(
         role=LOGISTICS,
         asks=(
             "Upload the invoice copy, the insurance copy and the docket slip, "
@@ -147,6 +159,17 @@ DISPATCH_DOCUMENTS: dict[str, str] = {
     "invoice_copy": "Invoice Copy",
     "insurance_copy": "Insurance Copy",
     "docket_slip": "Docket Slip",
+}
+
+#: Tax invoices: an order this value or above needs an e-way bill.
+EWAY_BILL_THRESHOLD = 50000
+
+#: Granted to no role by default: a super admin hands it out in Roles &
+#: Access. Lets Accounts change where the goods are shipped on the tax
+#: invoice; without it the ship-to is the proforma invoice's.
+EDIT_SHIP_TO = "tax_invoice.edit_ship_to"
+PERMISSIONS = {
+    EDIT_SHIP_TO: "Change the ship-to address on a tax invoice",
 }
 
 #: Which desk each screen shows.

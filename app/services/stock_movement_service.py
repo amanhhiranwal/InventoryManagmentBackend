@@ -38,7 +38,7 @@ movements_col = sync_mongo_db["inventory_movements"]
 ISSUE_AT = SalesOrderStatus.READY
 #: Where an order with nothing issued yet is still counted down by quantity:
 #: one already past ready when serials started being asked for.
-ISSUE_FALLBACK = (SalesOrderStatus.READY, SalesOrderStatus.DISPATCHED)
+ISSUE_FALLBACK = (SalesOrderStatus.READY, SalesOrderStatus.INVOICED, SalesOrderStatus.DISPATCHED)
 RETURN_AT = (SalesOrderStatus.CANCELLED, SalesOrderStatus.ON_HOLD)
 
 OUT = "OUT"

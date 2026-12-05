@@ -39,6 +39,10 @@ class Lead(Base):
     customer_type_id = Column(Integer, ForeignKey("sales_customer_type.id"), nullable=True)
     state_id = Column(Integer, ForeignKey("sales_state.id"), nullable=True)
     lead_source_id = Column(Integer, ForeignKey("sales_lead_source.id"), nullable=True)
+    #: The company this sales record belongs to: the top-right switcher
+    #: shows it under that company. Null on records raised before records
+    #: had one; those show under every company.
+    company_id = Column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="SET NULL"), nullable=True, index=True)
     #: The product category the enquiry is about: a Product Type of the
     #: user's own companies' products. Null on leads raised before it was
     #: asked.

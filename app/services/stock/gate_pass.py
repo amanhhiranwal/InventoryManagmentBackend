@@ -182,6 +182,30 @@ def for_dispatch(do: DispatchOrder, order: SalesOrder, current_user: dict, db: S
     return gp
 
 
+def _from_tax_invoice(order: SalesOrder, db: Session) -> dict:
+    """What the order's tax invoice and e-way bill put on its gate pass:
+    the invoice number and date (not the PI), the e-way bill, the vehicle,
+    and the transport mode and transporter ID sent with the e-way bill."""
+
+    from app.services.eway_bill_service import TRANSPORT_MODES
+    from app.services.tax_invoice_service import live_invoice
+
+    invoice = live_invoice(order, db)
+    if invoice is None:
+        return {}
+    details = invoice.eway_details or {}
+    mode = TRANSPORT_MODES.get(str(details.get("transport_mode") or ""), "") or invoice.dispatched_through or ""
+    name = details.get("transporter_name") or ""
+    return {
+        "dc_invoice_no": invoice.invoice_number,
+        "dc_invoice_date": invoice.invoice_date,
+        "eway_bill_no": invoice.eway_bill_no,
+        "vehicle_number": details.get("vehicle_number") or invoice.vehicle_number,
+        "docket_no": details.get("transporter_id") or None,
+        "transporter": (f"{mode} - {name}" if mode and name else mode or name)[:200] or None,
+    }
+
+
 def for_out_for_delivery(order: SalesOrder, current_user: dict, db: Session, eway_bill_no: str | None = None,
                          transporter_id: str | None = None) -> GatePass:
     """The pass for an order Logistics sends out. Does not commit.
@@ -200,10 +224,14 @@ def for_out_for_delivery(order: SalesOrder, current_user: dict, db: Session, ewa
         .order_by(GatePass.id.asc())
         .first()
     )
+    tax = _from_tax_invoice(order, db)
     if existing is not None:
         # Made at Dispatched and now going out: the vehicle, driver and
         # addresses are the ones on the order now, if changed in between.
         if existing.source == SOURCE_OUT_FOR_DELIVERY and existing.dispatch_order_id is None:
+            for field, value in tax.items():
+                if value:
+                    setattr(existing, field, value)
             existing.vehicle_number = order.delivery_vehicle_number or existing.vehicle_number
             existing.driver_name = order.delivery_driver_name or existing.driver_name
             bill_to, ship_to = _parties(order, db)
@@ -228,6 +256,12 @@ def for_out_for_delivery(order: SalesOrder, current_user: dict, db: Session, ewa
     else:
         rows, from_units = _rows_from_order(order)
         company_id = order.selling_company_id or from_units
+        if not company_id:
+            # Counted goods name no company; the tax invoice was raised under one.
+            from app.services.tax_invoice_service import live_invoice
+
+            invoiced = live_invoice(order, db)
+            company_id = invoiced.company_id if invoiced else None
 
     if not company_id:
         raise HTTPException(
@@ -250,12 +284,12 @@ def for_out_for_delivery(order: SalesOrder, current_user: dict, db: Session, ewa
         company_id=company_id, warehouse_id=(first.warehouse_id if first else order.dispatch_warehouse_id),
         financial_year=year, seq=seq, gate_pass_no=number, gate_pass_date=today, source=SOURCE_OUT_FOR_DELIVERY,
         sales_order_id=order.id, order_number=order.order_number,
-        dc_invoice_no=(first.invoice_no or first.challan_no) if first else (invoice.pi_number if invoice else None),
-        dc_invoice_date=(first.challan_date if first else None),
-        transporter=first.transporter if first else None,
-        docket_no=_clean(transporter_id, upper=True) or (first.docket_no if first else None),
-        eway_bill_no=_clean(eway_bill_no, upper=True) or (first.eway_bill_no if first else None),
-        vehicle_number=order.delivery_vehicle_number or (first.vehicle_number if first else None),
+        dc_invoice_no=tax.get("dc_invoice_no") or ((first.invoice_no or first.challan_no) if first else (invoice.pi_number if invoice else None)),
+        dc_invoice_date=tax.get("dc_invoice_date") or (first.challan_date if first else None),
+        transporter=tax.get("transporter") or (first.transporter if first else None),
+        docket_no=_clean(transporter_id, upper=True) or tax.get("docket_no") or (first.docket_no if first else None),
+        eway_bill_no=_clean(eway_bill_no, upper=True) or tax.get("eway_bill_no") or (first.eway_bill_no if first else None),
+        vehicle_number=order.delivery_vehicle_number or tax.get("vehicle_number") or (first.vehicle_number if first else None),
         driver_name=order.delivery_driver_name or (first.driver_name if first else None),
         bill_to=bill_to, ship_to=ship_to,
         lines=rows, created_by=user_id, created_by_name=name,
@@ -386,11 +420,22 @@ def generate_for_order(order_id: int, current_user: dict, db: Session, vehicle_n
     if order.status == SalesOrderStatus.DISPATCHED:
         vehicle = " ".join((vehicle_number or "").split()).upper()
         driver = " ".join((driver_name or "").split())
-        missing = [label for label, value in (("vehicle number", vehicle), ("driver name", driver)) if not value]
-        if missing:
-            raise HTTPException(status_code=400, detail=f"Enter the {' and '.join(missing)} for the gate pass.")
+        from app.services.tax_invoice_service import live_invoice
+
+        tax = live_invoice(order, db)
+        if tax is not None:
+            # Invoiced orders carry their vehicle on the tax invoice (or its
+            # e-way bill); logistics type nothing, and no driver is asked.
+            vehicle = vehicle or ((tax.eway_details or {}).get("vehicle_number") or tax.vehicle_number or "").upper()
+            if not vehicle:
+                raise HTTPException(status_code=400, detail="Put the motor vehicle number on the tax invoice first.")
+        else:
+            missing = [label for label, value in (("vehicle number", vehicle), ("driver name", driver)) if not value]
+            if missing:
+                raise HTTPException(status_code=400, detail=f"Enter the {' and '.join(missing)} for the gate pass.")
         order.delivery_vehicle_number = vehicle
-        order.delivery_driver_name = driver
+        if driver:
+            order.delivery_driver_name = driver
     elif order.status not in (SalesOrderStatus.OUT_FOR_DELIVERY, SalesOrderStatus.DELIVERED, SalesOrderStatus.INSTALLED):
         raise HTTPException(
             status_code=409,

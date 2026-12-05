@@ -116,6 +116,8 @@ try:
     check("and no stock moved", scalar("select qty_on_hand from stock_balance where company_id = :c and sku = :s", c=company_id, s=SKU) == 5)
 
     print("\nLogistics: dispatched only when committed")
+    # Accounts invoice it first (the super admin stands in here).
+    api("put", f"/orders/{order_id}/status", admin, json={"status": "INVOICED"})
     r = decide()
     check("marking dispatched before the dispatch order is committed is refused", r.status_code == 400 and "Commit the dispatch" in r.text,
           r.text[:160])

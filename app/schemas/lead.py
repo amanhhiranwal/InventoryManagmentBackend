@@ -31,6 +31,9 @@ class CreateLeadRequest(BaseModel):
     assigned_to_id: Optional[str] = None
     #: One of /leads/product-categories; "" clears it on an update.
     product_category: Optional[str] = None
+    #: The company the lead is for, one of /profile/companies. Asked on
+    #: the form when the person has more than one; their only one otherwise.
+    company_id: Optional[str] = None
 
 class UpdateLeadRequest(BaseModel):
     title: Optional[str] = None

@@ -51,8 +51,71 @@ class CompanyScopeService:
         return [str(r.company_id) for r in rows]
 
     @staticmethod
+    def active_company(current_user: dict, db: Session) -> str | None:
+        """The company picked in the top-right switcher for this request, if
+        any, once checked: it must exist, and be on the caller's profile
+        (a super admin may pick any). Refused (403) otherwise, never ignored."""
+
+        from app.core import active_company
+
+        picked = active_company.get()
+        if not picked:
+            return None
+        key = str(_as_uuid(picked))
+        if db.query(Company.id).filter(Company.id == UUID(key)).first() is None:
+            raise HTTPException(status_code=403, detail="The company picked at the top is not found. Pick another.")
+        if not current_user.get("is_super_admin") and key not in CompanyScopeService.assigned_company_ids(
+            current_user.get("user_id"), db
+        ):
+            raise HTTPException(status_code=403, detail="The company picked at the top is not on your profile. Pick another.")
+        return key
+
+    @staticmethod
+    def sales_company_filter(column, current_user: dict, db: Session):
+        """The switcher's narrowing for leads, opportunities, proposals and
+        sales orders: with a company picked, that company's records and
+        those with no company (raised before records had one, so nothing
+        disappears). None when nothing is picked: everything as before."""
+
+        picked = CompanyScopeService.active_company(current_user, db)
+        if not picked:
+            return None
+        return (column == UUID(picked)) | (column.is_(None))
+
+    @staticmethod
+    def narrow_sales(query, column, current_user: dict, db: Session):
+        """``query`` narrowed by :meth:`sales_company_filter`, unchanged
+        when nothing is picked."""
+
+        clause = CompanyScopeService.sales_company_filter(column, current_user, db)
+        return query if clause is None else query.filter(clause)
+
+    @staticmethod
+    def sales_company_for(current_user: dict, db: Session, chosen=None, inherited=None) -> UUID | None:
+        """The company a new lead, opportunity, proposal or sales order
+        belongs to: the one it comes from (inherited), else the one chosen
+        on the form (checked against the caller's companies), else the one
+        picked at the top, else the caller's only company. None when none
+        of those says (a super admin, or several companies and no choice)."""
+
+        if inherited:
+            return _as_uuid(inherited)
+        if chosen:
+            return _as_uuid(CompanyScopeService.assert_company_allowed(current_user, str(chosen), db))
+        picked = CompanyScopeService.active_company(current_user, db)
+        if picked:
+            return UUID(picked)
+        if current_user.get("is_super_admin"):
+            return None
+        mine = CompanyScopeService.assigned_company_ids(current_user.get("user_id"), db)
+        return _as_uuid(mine[0]) if len(mine) == 1 else None
+
+    @staticmethod
     def visible_company_ids(current_user: dict, db: Session) -> list[str] | None:
-        """Companies the caller works for. ``None`` means every company."""
+        """Companies the caller works for. ``None`` means every company.
+
+        Not narrowed by the switcher: only the sales records follow it
+        (sales_company_filter)."""
 
         if current_user.get("is_super_admin"):
             return None
@@ -274,12 +337,12 @@ class CompanyScopeService:
         with it even before anybody tidies the grants up.
         """
 
-        if current_user.get("is_super_admin"):
-            return None
-
         from app.core.warehouse import OFFICE
         from app.models.location import Location
         from app.models.warehouse import UserWarehouse
+
+        if current_user.get("is_super_admin"):
+            return None
 
         user_id = current_user.get("user_id")
         if not user_id:

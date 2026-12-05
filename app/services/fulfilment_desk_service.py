@@ -298,6 +298,23 @@ class FulfilmentDeskService:
         return {"rows": rows, "total": total, "page": page, "size": size}
 
     @staticmethod
+    def _tax_invoice_brief(order: SalesOrder, db: Session) -> dict | None:
+        from app.services.tax_invoice_service import live_invoice, needs_eway_bill
+
+        tax = live_invoice(order, db)
+        if tax is None:
+            return None
+        return {
+            "id": tax.id,
+            "invoice_number": tax.invoice_number,
+            "invoice_date": tax.invoice_date.isoformat() if tax.invoice_date else None,
+            "grand_total": tax.grand_total,
+            "needs_eway_bill": needs_eway_bill(tax),
+            "eway_bill_no": tax.eway_bill_no,
+            "vehicle_number": tax.vehicle_number,
+        }
+
+    @staticmethod
     def _row(order: SalesOrder, db: Session, with_stock: bool = False) -> dict:
         desk = desk_for(order.status)
 
@@ -351,6 +368,8 @@ class FulfilmentDeskService:
                 if invoice
                 else None
             ),
+            # Once accounts raise it, logistics work from the tax invoice.
+            "tax_invoice": FulfilmentDeskService._tax_invoice_brief(order, db),
             # Accounts should not have to open the invoice to see whether
             # the advance has actually landed.
             "advance_settled": paid + 0.5 >= expected and expected > 0,
@@ -577,10 +596,19 @@ class FulfilmentDeskService:
     def _accounts_kpis(rows: list[dict]) -> list[dict]:
         verifying = [r for r in rows if r["status"] == SalesOrderStatus.ORDER_PROCESSED]
         closing = [r for r in rows if r["status"] == SalesOrderStatus.INSTALLED]
+        invoicing = [r for r in rows if r["status"] == SalesOrderStatus.READY]
 
         oldest = max((r["waiting_days"] for r in rows), default=0)
 
         return [
+            {
+                "key": "to_invoice",
+                "label": "To Invoice",
+                "value": len(invoicing),
+                "format": "count",
+                "tone": "warn" if invoicing else None,
+                "hint": "Ready orders waiting on their tax invoice",
+            },
             {
                 "key": "awaiting_verification",
                 "label": "Awaiting Verification",
@@ -698,7 +726,8 @@ class FulfilmentDeskService:
             return [r for r in rows if r["status"] in stages]
 
         oldest = max((r["waiting_days"] for r in rows), default=0)
-        ready = at(SalesOrderStatus.READY)
+        # Logistics get an order once accounts have invoiced it.
+        ready = at(SalesOrderStatus.INVOICED)
 
         delivered = (
             db.query(SalesOrder)
@@ -1058,7 +1087,8 @@ class FulfilmentDeskService:
         # advance they verify or the balance that closes the order. An
         # advance of nothing (no advance asked, or none paid) came in on
         # no day, so the date is optional then.
-        if approve and desk.role == ACCOUNTS:
+        # The tax invoice step (READY) records no payment, so asks no date.
+        if approve and desk.role == ACCOUNTS and order.status != SalesOrderStatus.READY:
             balance = order.status == SalesOrderStatus.INSTALLED
             # The same figure the desk shows as "Advance received".
             invoice = _latest_invoice(order, db)
@@ -1122,29 +1152,36 @@ class FulfilmentDeskService:
             else:
                 picks = FulfilmentDeskService.take_serials(order, serials, db)
 
-        # Out for delivery: logistics name the vehicle and the driver
-        # taking it, so the client and the desk know who is on the road.
-        if approve and order.status == SalesOrderStatus.DISPATCHED:
-            vehicle = " ".join((vehicle_number or "").split()).upper()
-            driver = " ".join((driver_name or "").split())
+        # Accounts pass the order on only with its tax invoice raised, and
+        # the e-way bill too when the invoice needs one.
+        if approve and order.status == SalesOrderStatus.READY:
+            from app.services.tax_invoice_service import assert_ready_for_logistics
 
-            missing = [
-                label for label, value in (("vehicle number", vehicle), ("driver name", driver)) if not value
-            ]
-            if missing:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Enter the {' and '.join(missing)} before marking it out for delivery.",
-                )
+            invoice_note = assert_ready_for_logistics(order, db)
+            notes.append(invoice_note)
+
+        # Out for delivery: the vehicle is the one on the tax invoice (or its
+        # e-way bill), so logistics no longer type it. One sent anyway is
+        # still taken, for an order invoiced before tax invoices existed.
+        if approve and order.status == SalesOrderStatus.DISPATCHED:
+            from app.services.tax_invoice_service import live_invoice
+
+            invoice = live_invoice(order, db)
+            vehicle = " ".join((vehicle_number or "").split()).upper() or (
+                (invoice.vehicle_number or ((invoice.eway_details or {}).get("vehicle_number")) or "") if invoice else ""
+            ).upper()
+            driver = " ".join((driver_name or "").split())
             if len(vehicle) > 30 or len(driver) > 120:
                 raise HTTPException(
                     status_code=400,
                     detail="The vehicle number is at most 30 characters and the driver name 120.",
                 )
-
-            order.delivery_vehicle_number = vehicle
-            order.delivery_driver_name = driver
-            notes.append(f"Vehicle {vehicle}, driver {driver}.")
+            if vehicle:
+                order.delivery_vehicle_number = vehicle
+            if driver:
+                order.delivery_driver_name = driver
+            if vehicle or driver:
+                notes.append(" ".join(p for p in (f"Vehicle {vehicle}." if vehicle else "", f"Driver {driver}." if driver else "") if p))
 
             # The goods leave the gate on a gate pass. One that cannot be
             # made (no selling company on an old order) does not hold the
@@ -1161,10 +1198,10 @@ class FulfilmentDeskService:
                 savepoint.rollback()
                 notes.append(f"No gate pass yet: {refused.detail}")
 
-        if approve and order.status == SalesOrderStatus.READY and live:
+        if approve and order.status == SalesOrderStatus.INVOICED and live:
             assert_dispatched(order, db)
 
-        if approve and order.status == SalesOrderStatus.READY:
+        if approve and order.status == SalesOrderStatus.INVOICED:
             missing = [
                 label
                 for kind, label in DISPATCH_DOCUMENTS.items()

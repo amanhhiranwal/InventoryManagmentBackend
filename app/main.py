@@ -25,6 +25,19 @@ app.add_middleware(
 )
 
 # -----------------------------
+# The company picked in the top-right switcher, for this request
+# -----------------------------
+@app.middleware("http")
+async def active_company(request, call_next):
+    from app.core import active_company as company
+
+    token = company.set_for_request(request.headers.get(company.HEADER))
+    try:
+        return await call_next(request)
+    finally:
+        company.reset(token)
+
+# -----------------------------
 # Exception Handlers
 # -----------------------------
 register_exception_handlers(app)

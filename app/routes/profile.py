@@ -24,6 +24,24 @@ class ProfileUpdateRequest(BaseModel):
     last_name: str
     phone_number: Optional[str] = None
 
+@router.get("/companies")
+def my_companies(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """The companies the top-right switcher offers: the ones on the caller's
+    profile (Users), or every company for a super admin. Not narrowed by
+    the company currently picked."""
+    from app.models.company import Company
+    from app.services.company_scope_service import CompanyScopeService
+
+    query = db.query(Company.id, Company.company_name)
+    if not current_user.get("is_super_admin"):
+        mine = CompanyScopeService.assigned_company_ids(current_user.get("user_id"), db)
+        query = query.filter(Company.id.in_(mine or [None]))
+    return {
+        "success": True,
+        "data": [{"id": str(cid), "name": name} for cid, name in query.order_by(Company.company_name).all()],
+    }
+
+
 @router.get("/")
 def get_profile(
     db: Session = Depends(get_db),
