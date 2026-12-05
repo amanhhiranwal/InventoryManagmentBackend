@@ -148,22 +148,44 @@ def _with_serials(order: SalesOrder, items: list[dict]) -> list[dict]:
     return out
 
 
-def known_company(order: SalesOrder):
+def known_company(order: SalesOrder, db: Session | None = None):
     """The company an order is sold from, when the system knows it: the
-    order's selling company, else the one its issued units belong to."""
+    order's selling company, else the one its issued units belong to, else
+    the company the sale was raised under (the order's, then its
+    proposal's). None only when nothing records it."""
 
     if order.selling_company_id:
         return order.selling_company_id
     from app.services.stock.gate_pass import _rows_from_order
 
-    return _rows_from_order(order)[1]
+    from_units = _rows_from_order(order)[1]
+    if from_units:
+        return from_units
+    if order.company_id:
+        return order.company_id
+    if db is not None and order.quotation_id:
+        from app.models.quotation import Quotation
+
+        row = db.query(Quotation.company_id).filter(Quotation.quote_number == order.quotation_id).first()
+        if row and row[0]:
+            return row[0]
+    return None
+
+
+def _addresses(order: SalesOrder, data: dict) -> tuple[dict, dict]:
+    """Bill-to and ship-to for the invoice: the PI's, else the order's; a
+    ship-to missing on both is the bill-to (goods go where they are billed)."""
+
+    bill = data.get("billing_address") or order.billing_address or {}
+    ship = data.get("shipping_address") or order.shipping_address or bill
+    return bill, ship
 
 
 def _selling_company(order: SalesOrder, chosen, current_user: dict, db: Session):
     """The company the invoice is numbered under: the one known for the
     order, else the one Accounts choose from the companies they work in."""
 
-    known = known_company(order)
+    known = known_company(order, db)
     if known:
         return known
     if not chosen:
@@ -198,10 +220,10 @@ def prefill(order_id: int, current_user: dict, db: Session) -> dict:
     pi = _latest_pi(order, db)
     data = serialize_proforma_invoice(pi)
     advance = data.get("advance_percent")
-    ship = data.get("shipping_address") or {}
+    bill, ship = _addresses(order, data)
     from app.services.company_scope_service import CompanyScopeService
 
-    known = known_company(order)
+    known = known_company(order, db)
     visible = CompanyScopeService.visible_company_ids(current_user, db)
     companies = db.query(Company.id, Company.company_name)
     if visible is not None:
@@ -230,7 +252,7 @@ def prefill(order_id: int, current_user: dict, db: Session) -> dict:
             "destination": ship.get("city") or "",
             "terms_of_delivery": "",
             "vehicle_number": "",
-            "bill_to": data.get("billing_address") or {},
+            "bill_to": bill,
             "ship_to": ship,
             "party": data.get("company_name") or data.get("customer_name"),
             "items": _with_serials(order, data.get("items") or []),
@@ -279,7 +301,8 @@ def generate(order_id: int, payload: dict, current_user: dict, db: Session) -> T
 
     pi = _latest_pi(order, db)
     data = serialize_proforma_invoice(pi)
-    ship_to = data.get("shipping_address") or {}
+    bill_to, ship_to = _addresses(order, data)
+    data["billing_address"], data["shipping_address"] = bill_to, ship_to
     if payload.get("ship_to") is not None and payload.get("ship_to") != ship_to:
         if not _has(current_user, EDIT_SHIP_TO, db):
             raise HTTPException(status_code=403, detail="You may not change the ship-to address. Ask for it in Roles & Access.")

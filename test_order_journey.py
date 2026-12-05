@@ -413,6 +413,8 @@ try:
           and draft.get("mode_of_payment") == (pi_terms or "30% Advance"),
           str({k: draft.get(k) for k in ("reference", "mode_of_payment")}) + f" PI terms: {pi_terms!r}")
     check("its payment terms are the PI's own words", bool(pi_terms) and draft.get("mode_of_payment") == pi_terms)
+    check("the consignee comes filled (the PI's address, else the order's)",
+          (draft.get("ship_to") or {}).get("city") == "Noida", str(draft.get("ship_to")))
     check("with the serials production issued", sorted((draft.get("items") or [{}])[0].get("serials") or []) == SERIALS[:2],
           str((draft.get("items") or [{}])[0].get("serials")))
     check("below Rs 50,000 no e-way bill is needed", draft.get("needs_eway_bill") is False)
