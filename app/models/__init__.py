@@ -36,7 +36,7 @@ from app.models.procurement import (
     VendorQuotation,
     VendorQuotationItem,
 )
-from app.models.product_type import ProductType
+from app.models.product_type import ProductType, ProductTypeCompany
 from app.models.proforma_invoice import ProformaInvoice
 from app.models.proforma_invoice_activity import ProformaInvoiceActivity
 from app.models.quotation import Quotation

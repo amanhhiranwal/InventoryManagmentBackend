@@ -414,14 +414,18 @@ class LeadService:
 
     @staticmethod
     def product_categories(current_user: dict, db: Session, company_id: str | None = None) -> list[str]:
-        """The lead form's product categories: the Product Types master
-        (Masters > Product Type), narrowed to the types the company's
-        products are, plus the shared catalogue's. With a company chosen on
-        the form, that company's (it must be one of the caller's own);
-        otherwise the caller's companies', and every type for a super admin.
-        A type no product of the company uses yet does not show."""
+        """The lead form's product categories, from the Product Types master
+        (Masters > Product Type): the types given to the company there, plus
+        the types its products (and the shared catalogue's) already are.
+        With a company chosen on the form, that company's (it must be one of
+        the caller's own); otherwise the caller's companies', and every type
+        for a super admin."""
 
-        from app.models.product_type import ProductType
+        from uuid import UUID
+
+        from sqlalchemy import or_
+
+        from app.models.product_type import ProductType, ProductTypeCompany
         from app.services.company_scope_service import CompanyScopeService
         from app.services.inventory_service import InventoryService
 
@@ -434,7 +438,15 @@ class LeadService:
             codes = InventoryService.items_col.distinct(
                 "product_type_code", {"company_id": {"$in": [*[str(c) for c in companies], None]}}
             )
-            query = query.filter(ProductType.code.in_([str(c) for c in codes if c] or [""]))
+            given = db.query(ProductTypeCompany.product_type_id).filter(
+                ProductTypeCompany.company_id.in_([UUID(str(c)) for c in companies] or [None])
+            )
+            query = query.filter(
+                or_(
+                    ProductType.code.in_([str(c) for c in codes if c] or [""]),
+                    ProductType.id.in_(given),
+                )
+            )
         return sorted({name.strip() for (name,) in query.all() if name and name.strip()}, key=str.lower)
 
     @staticmethod

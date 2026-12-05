@@ -138,6 +138,39 @@ try:
     r = get(am, "/leads/product-categories")
     check("and the same with no company chosen (their only one)", r.status_code == 200 and r.json()["data"] == at_north,
           f"{r.text[:120]}")
+
+    print("\nA product type given to a company in Masters shows for its leads")
+    types = get(admin, "/product-types/").json()["data"]
+    spare = next(t for t in types if t["name"] not in at_north)
+    body = {k: spare[k] for k in ("name", "code", "category")}
+    body["description"] = spare.get("description")
+    before = spare.get("company_ids") or []
+    try:
+        r = requests.put(f"{BASE}/product-types/{spare['id']}", headers=headers(admin), timeout=60,
+                         json={**body, "company_ids": [*before, north]})
+        check("the super admin gives it to North Agro", r.status_code == 200 and north in r.json()["data"]["company_ids"],
+              f"{r.status_code} {r.text[:160]}")
+        listed = next(t for t in get(admin, "/product-types/").json()["data"] if t["id"] == spare["id"])
+        check("the list shows the company", "Synergy North Agro" in (listed.get("company_names") or []),
+              str(listed.get("company_names")))
+        r = get(am, "/leads/product-categories", company_id=north)
+        check("North Agro's leads now list it", spare["name"] in r.json()["data"], str(r.json()["data"]))
+        check("Noida's do not, unless its products are that type",
+              (spare["name"] in get(admin, "/leads/product-categories", company_id=noida).json()["data"]) == (spare["name"] in at_noida))
+        r = requests.put(f"{BASE}/product-types/{spare['id']}", headers=headers(am), timeout=60,
+                         json={**body, "company_ids": [north]})
+        check("an area manager cannot change it", r.status_code == 403, str(r.status_code))
+        r = requests.put(f"{BASE}/product-types/{spare['id']}", headers=headers(admin), timeout=60,
+                         json={**body, "company_ids": ["not-a-company"]})
+        check("a garbled company is refused", r.status_code == 400, str(r.status_code))
+        r = requests.put(f"{BASE}/product-types/{spare['id']}", headers=headers(admin), timeout=60, json=body)
+        check("an edit without companies keeps them", north in r.json()["data"]["company_ids"], r.text[:160])
+    finally:
+        requests.put(f"{BASE}/product-types/{spare['id']}", headers=headers(admin), timeout=60,
+                     json={**body, "company_ids": before})
+    r = get(am, "/leads/product-categories", company_id=north)
+    check("taken away again, it is gone", spare["name"] not in r.json()["data"], str(r.json()["data"]))
+
     r = get(am, "/leads/product-categories", company_id=noida)
     check("another company chosen is refused", r.status_code == 403, f"{r.status_code} {r.text[:120]}")
 

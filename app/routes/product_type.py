@@ -13,6 +13,13 @@ router = APIRouter(
     tags=["Product Types"],
 )
 
+def _companies(pt, db) -> dict:
+    """The companies a product type is for, as the screen shows them."""
+
+    links = ProductTypeService.companies_of([pt.id], db).get(pt.id, [])
+    return {"company_ids": [cid for cid, _ in links], "company_names": [name for _, name in links]}
+
+
 @router.post("/")
 def create_product_type(
     request: CreateProductTypeRequest,
@@ -28,7 +35,8 @@ def create_product_type(
             "name": pt.name,
             "code": pt.code,
             "category": pt.category,
-            "description": pt.description
+            "description": pt.description,
+            **_companies(pt, db),
         }
     }
 
@@ -38,6 +46,7 @@ def get_product_types(
     current_user=Depends(require_permission("product_type.read"))
 ):
     pts = ProductTypeService.get_all(db)
+    companies = ProductTypeService.companies_of([pt.id for pt in pts], db)
     return {
         "success": True,
         "data": [
@@ -46,7 +55,9 @@ def get_product_types(
                 "name": pt.name,
                 "code": pt.code,
                 "category": pt.category,
-                "description": pt.description
+                "description": pt.description,
+                "company_ids": [cid for cid, _ in companies.get(pt.id, [])],
+                "company_names": [name for _, name in companies.get(pt.id, [])],
             }
             for pt in pts
         ]
@@ -68,7 +79,8 @@ def update_product_type(
             "name": pt.name,
             "code": pt.code,
             "category": pt.category,
-            "description": pt.description
+            "description": pt.description,
+            **_companies(pt, db),
         }
     }
 
