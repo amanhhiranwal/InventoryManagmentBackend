@@ -124,14 +124,20 @@ try:
     check("stock is the same with or without a pick", stock_all.get("total") == stock_north.get("total"),
           f"{stock_all.get('total')} / {stock_north.get('total')}")
 
-    print("\nProduct categories: every Product Type, for everyone")
+    print("\nProduct categories follow the lead's company")
     everyone = get(admin, "/leads/product-categories").json()["data"]
-    r = get(am, "/leads/product-categories")
-    check("an area manager sees the same list as the super admin", r.status_code == 200 and r.json()["data"] == everyone,
-          f"{len(r.json().get('data', []))} vs {len(everyone)}")
+    at_noida = get(admin, "/leads/product-categories", company_id=noida).json()["data"]
+    at_north = get(admin, "/leads/product-categories", company_id=north).json()["data"]
+    check("a super admin with no company chosen sees more than one company's",
+          len(everyone) > len(at_north) and set(at_north) <= set(everyone), f"{len(everyone)} vs North {len(at_north)}")
+    check("each company shows its own categories", at_noida != at_north and set(at_noida) <= set(everyone),
+          f"Noida {at_noida} / North {at_north}")
     r = get(am, "/leads/product-categories", company_id=north)
-    check("with their own company chosen too", r.status_code == 200 and r.json()["data"] == everyone,
+    check("an area manager gets their company's", r.status_code == 200 and r.json()["data"] == at_north,
           f"{r.status_code} {r.text[:120]}")
+    r = get(am, "/leads/product-categories")
+    check("and the same with no company chosen (their only one)", r.status_code == 200 and r.json()["data"] == at_north,
+          f"{r.text[:120]}")
     r = get(am, "/leads/product-categories", company_id=noida)
     check("another company chosen is refused", r.status_code == 403, f"{r.status_code} {r.text[:120]}")
 
