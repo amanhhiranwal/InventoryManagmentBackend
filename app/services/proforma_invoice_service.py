@@ -5,12 +5,13 @@ from uuid import UUID
 
 from fastapi import HTTPException
 from sqlalchemy import or_
-from sqlalchemy.orm import Session, object_session
+from sqlalchemy.orm import Session, object_session, selectinload
 
 from app.core.timezone import iso
 from app.core.config import settings
 from app.services.attachment_access import files_for_email
 from app.services.company_profile_service import CompanyProfileService
+from app.services.company_scope_service import CompanyScopeService
 from app.core.payment_terms import wording_for
 from app.core.references import highest_issued, next_number, peek_next
 from app.core.approvals import price_type_for
@@ -230,8 +231,6 @@ class ProformaInvoiceService:
         if coordinates_orders(current_user, db):
             # The invoices behind every approved order, which is what the
             # coordinator checks the advance against.
-            from app.models.sales_order import SalesOrder
-
             query = query.join(
                 SalesOrder, SalesOrder.id == ProformaInvoice.sales_order_id
             ).filter(SalesOrder.status.notin_(NOT_FOR_COORDINATOR))
@@ -245,11 +244,29 @@ class ProformaInvoiceService:
                     ProformaInvoice.creator_id.is_(None),
                 )
             )
+            # Someone else's invoice also needs its order's company to be
+            # one the caller works for, as for the order itself.
+            other_companies = db.query(SalesOrder.id).filter(
+                SalesOrder.company_id.isnot(None),
+                SalesOrder.company_id.notin_(CompanyScopeService.sales_companies_of(current_user["user_id"])),
+            )
+            query = query.filter(
+                or_(
+                    ProformaInvoice.creator_id == UUID(current_user["user_id"]),
+                    ProformaInvoice.sales_order_id.is_(None),
+                    ProformaInvoice.sales_order_id.notin_(other_companies),
+                )
+            )
 
         if sales_order_id is not None:
             query = query.filter(ProformaInvoice.sales_order_id == sales_order_id)
 
-        return query.order_by(ProformaInvoice.id.desc()).all()
+        # Each row shows its order: read together, not one by one.
+        return (
+            query.options(selectinload(ProformaInvoice.sales_order))
+            .order_by(ProformaInvoice.id.desc())
+            .all()
+        )
 
     @staticmethod
     def get_by_id(invoice_id: int, db: Session) -> ProformaInvoice:
@@ -330,7 +347,11 @@ class ProformaInvoiceService:
         visible_ids = get_visible_creator_user_ids(current_user, db)
 
         if visible_ids and str(invoice.creator_id) in visible_ids:
-            return
+            company_id = (
+                db.query(SalesOrder.company_id).filter(SalesOrder.id == invoice.sales_order_id).scalar()
+            )
+            if CompanyScopeService.works_for_sales_company(company_id, current_user, db):
+                return
 
         raise HTTPException(
             status_code=403,
@@ -1169,7 +1190,7 @@ class ProformaInvoiceService:
         return invoice, activity
 
 
-def serialize_proforma_invoice(invoice: ProformaInvoice) -> dict:
+def serialize_proforma_invoice(invoice: ProformaInvoice, profile: dict | None = None) -> dict:
     order: SalesOrder | None = invoice.sales_order
 
     advance_percent = (
@@ -1193,7 +1214,7 @@ def serialize_proforma_invoice(invoice: ProformaInvoice) -> dict:
 
     try:
         seller_state = (
-            CompanyProfileService.raw(object_session(invoice)) or {}
+            profile or CompanyProfileService.raw(object_session(invoice)) or {}
         ).get("company_state_code") or ""
     except Exception:  # noqa: BLE001 - a missing profile must not break a read
         seller_state = ""

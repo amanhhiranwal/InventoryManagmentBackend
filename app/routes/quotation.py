@@ -262,7 +262,7 @@ def download_quotation_pdf(
     from app.services.quotation_service import QuotationService
 
     quotation = QuotationService.get_by_id(quotation_id, db)
-    QuotationService.assert_can_modify(quotation, current_user, db)
+    QuotationService.assert_can_view(quotation, current_user, db)
 
     return Response(
         content=QuotationService.pdf(quotation, db),

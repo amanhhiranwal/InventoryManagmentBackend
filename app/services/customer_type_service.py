@@ -40,6 +40,14 @@ class CustomerTypeService:
             {"id": 6, "name": "Other", "code": "OTHER", "description": "Any customer that does not fit the types above"},
             {"id": 7, "name": "Dealer", "code": "DEALER", "description": "Reseller buying at dealer price"},
         ]
+        # Every read of the list comes through here, and nearly always all
+        # is in place: one query says so.
+        names = dict(db.query(CustomerType.code, CustomerType.name).all())
+        if all(names.get(d["code"]) == d["name"] for d in defaults) and not (
+            set(CustomerTypeService.RETIRED_CODES) & set(names)
+        ):
+            return
+
         for d in defaults:
             exists = db.query(CustomerType).filter(CustomerType.code == d["code"]).first()
             if not exists:

@@ -1,6 +1,7 @@
 from sqlalchemy.orm import Session
 
 from app.core.timezone import iso
+from app.services.company_profile_service import CompanyProfileService
 from app.services.proforma_invoice_service import (
     ProformaInvoiceService,
     serialize_proforma_invoice,
@@ -33,9 +34,12 @@ class ProformaInvoiceController:
     def get_all(current_user: dict, db: Session, sales_order_id: int | None = None):
         invoices = ProformaInvoiceService.get_visible(current_user, db, sales_order_id)
 
+        # The seller's profile is the same for every row: read once.
+        profile = CompanyProfileService.raw(db)
+
         return {
             "success": True,
-            "data": [serialize_proforma_invoice(i) for i in invoices],
+            "data": [serialize_proforma_invoice(i, profile) for i in invoices],
         }
 
     @staticmethod

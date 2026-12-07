@@ -67,7 +67,9 @@ class UserRepository:
         # the page - two more queries altogether, rather than two per
         # person each time the list is drawn.
         data = (
-            query.options(selectinload(User.roles), selectinload(User.companies))
+            query.options(
+                selectinload(User.roles), selectinload(User.companies), selectinload(User.warehouse_grants)
+            )
             .order_by(User.email.asc())
             .offset(skip)
             .limit(limit)

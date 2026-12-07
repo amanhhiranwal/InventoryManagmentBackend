@@ -12,6 +12,7 @@ class CreateCompanyRequest(BaseModel):
     website: Optional[str] = None
     gst_number: Optional[str] = None
     cin_number: Optional[str] = Field(default=None, max_length=30)
+    sales_group: Optional[str] = Field(default=None, max_length=50)
     address_line_1: str
     address_line_2: Optional[str] = None
     city: str
@@ -31,6 +32,7 @@ class UpdateCompanyRequest(BaseModel):
     website: Optional[str] = None
     gst_number: Optional[str] = None
     cin_number: Optional[str] = Field(default=None, max_length=30)
+    sales_group: Optional[str] = Field(default=None, max_length=50)
     address_line_1: Optional[str] = None
     address_line_2: Optional[str] = None
     city: Optional[str] = None
@@ -52,6 +54,7 @@ class CompanyResponse(BaseModel):
     website: Optional[str]
     gst_number: Optional[str]
     cin_number: Optional[str] = None
+    sales_group: Optional[str] = None
     address_line_1: str
     address_line_2: Optional[str]
     city: str

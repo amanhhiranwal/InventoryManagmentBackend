@@ -2,7 +2,7 @@ from datetime import datetime
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.timezone import iso
 from app.core.listing import page_of, search_clause
@@ -137,8 +137,8 @@ class OpportunityService:
 
         from app.services.company_scope_service import CompanyScopeService
 
-        # The company picked at the top narrows them to its own.
-        query = CompanyScopeService.narrow_sales(query, Opportunity.company_id, current_user, db)
+        # Kept to the company picked at the top, else the caller's own.
+        query = CompanyScopeService.narrow_sales(query, Opportunity, current_user, db)
 
         clause = search_clause(
             search,
@@ -232,9 +232,12 @@ class OpportunityService:
         than the page on screen.
         """
 
-        return page_of(
-            OpportunityService.visible_query(current_user, db, search), page, size
+        # Each row shows these names: read with the page, not one by one.
+        query = OpportunityService.visible_query(current_user, db, search).options(
+            joinedload(Opportunity.customer_type), joinedload(Opportunity.state)
         )
+
+        return page_of(query, page, size)
 
     @staticmethod
     def get_by_id(opportunity_id: int, db: Session) -> Opportunity:
@@ -271,12 +274,14 @@ class OpportunityService:
         if opportunity.assigned_to_id and str(opportunity.assigned_to_id) == user_id:
             return
 
+        from app.services.company_scope_service import CompanyScopeService
+
         visible_ids = get_visible_creator_user_ids(current_user, db)
 
         if visible_ids and (
             str(opportunity.creator_id) in visible_ids
             or str(opportunity.assigned_to_id) in visible_ids
-        ):
+        ) and CompanyScopeService.works_for_sales_company(opportunity.company_id, current_user, db):
             return
 
         raise HTTPException(

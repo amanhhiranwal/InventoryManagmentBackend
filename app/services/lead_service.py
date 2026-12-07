@@ -4,7 +4,7 @@ from fastapi import HTTPException
 from datetime import datetime
 
 from sqlalchemy import and_, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.listing import page_of, search_clause
 from app.core.workflow_status import (
@@ -76,12 +76,14 @@ class LeadService:
         if lead.assigned_to_id and str(lead.assigned_to_id) == user_id:
             return
 
+        from app.services.company_scope_service import CompanyScopeService
+
         visible_ids = get_visible_creator_user_ids(current_user, db)
 
         if visible_ids and (
             str(lead.creator_id) in visible_ids
             or str(lead.assigned_to_id) in visible_ids
-        ):
+        ) and CompanyScopeService.works_for_sales_company(lead.company_id, current_user, db):
             return
 
         raise HTTPException(
@@ -250,9 +252,9 @@ class LeadService:
 
         from app.services.company_scope_service import CompanyScopeService
 
-        # The company picked at the top narrows the leads to its own.
+        # Kept to the company picked at the top, else the caller's own.
         query = CompanyScopeService.narrow_sales(
-            db.query(Lead), Lead.company_id, {"user_id": user_id, "is_super_admin": is_super_admin}, db
+            db.query(Lead), Lead, {"user_id": user_id, "is_super_admin": is_super_admin}, db
         )
 
         if is_super_admin:
@@ -410,6 +412,11 @@ class LeadService:
         if clause is not None:
             query = query.filter(clause)
 
+        # Each row shows these names: read with the page, not one by one.
+        query = query.options(
+            joinedload(Lead.customer_type), joinedload(Lead.state), joinedload(Lead.lead_source)
+        )
+
         return page_of(query.order_by(Lead.created_at.desc()), page, size)
 
     @staticmethod
@@ -537,11 +544,12 @@ class LeadService:
         elif str(lead.creator_id) == assigner_id or (lead.assigned_to_id and str(lead.assigned_to_id) == assigner_id):
             is_authorized = True
         else:
+            from app.services.company_scope_service import CompanyScopeService
+
+            caller = {"user_id": assigner_id, "is_super_admin": False}
             if HierarchyService.can_see_user(
-                {"user_id": assigner_id, "is_super_admin": False},
-                lead.creator_id,
-                db,
-            ):
+                caller, lead.creator_id, db
+            ) and CompanyScopeService.works_for_sales_company(lead.company_id, caller, db):
                 is_authorized = True
 
         if not is_authorized:
@@ -565,11 +573,12 @@ class LeadService:
         elif str(lead.creator_id) == user_id or (lead.assigned_to_id and str(lead.assigned_to_id) == user_id):
             is_authorized = True
         else:
+            from app.services.company_scope_service import CompanyScopeService
+
+            caller = {"user_id": user_id, "is_super_admin": False}
             if HierarchyService.can_see_user(
-                {"user_id": user_id, "is_super_admin": False},
-                lead.creator_id,
-                db,
-            ):
+                caller, lead.creator_id, db
+            ) and CompanyScopeService.works_for_sales_company(lead.company_id, caller, db):
                 is_authorized = True
                         
         if not is_authorized:
@@ -647,11 +656,12 @@ class LeadService:
         elif str(lead.creator_id) == user_id or (lead.assigned_to_id and str(lead.assigned_to_id) == user_id):
             is_authorized = True
         else:
+            from app.services.company_scope_service import CompanyScopeService
+
+            caller = {"user_id": user_id, "is_super_admin": False}
             if HierarchyService.can_see_user(
-                {"user_id": user_id, "is_super_admin": False},
-                lead.creator_id,
-                db,
-            ):
+                caller, lead.creator_id, db
+            ) and CompanyScopeService.works_for_sales_company(lead.company_id, caller, db):
                 is_authorized = True
 
         if not is_authorized:

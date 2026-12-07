@@ -143,6 +143,20 @@ class ApprovalService:
         )
 
     @staticmethod
+    def approved_ids(document_type: str, document_ids: list[int], db: Session) -> set[int]:
+        """Which of these documents have a signature: is_approved, for a page."""
+
+        if not document_ids:
+            return set()
+
+        rows = db.query(SalesApproval.document_id).filter(
+            SalesApproval.document_type == document_type,
+            SalesApproval.document_id.in_(document_ids),
+            SalesApproval.status == ApprovalStatus.APPROVED,
+        )
+        return {row.document_id for row in rows}
+
+    @staticmethod
     def latest_for(document_type: str, document_id: int, db: Session) -> SalesApproval | None:
         """Where this document stands now, or None if it stands nowhere.
 

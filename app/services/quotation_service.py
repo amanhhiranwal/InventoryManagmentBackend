@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.timezone import iso, today_ist
 from app.core.approvals import price_type_for
@@ -284,7 +284,25 @@ def compute_totals(
     }
 
 
-def serialize_quotation(quotation: Quotation) -> dict:
+def serialize_quotations(quotations: list[Quotation], db: Session) -> list[dict]:
+    """A page of proposals, with what each row would look up one by one -
+    whether it is signed and whose it is - read once for the page."""
+
+    from app.utils.user_names import get_user_names_helper
+
+    signed = ApprovalService.approved_ids(ApprovalDocument.QUOTATION, [q.id for q in quotations], db)
+    names = get_user_names_helper(list({str(q.assigned_to_id) for q in quotations if q.assigned_to_id}), db)
+
+    return [
+        serialize_quotation(q, {"approved": q.id in signed, "assigned_to_name": names.get(str(q.assigned_to_id))})
+        for q in quotations
+    ]
+
+
+def serialize_quotation(quotation: Quotation, known: dict | None = None) -> dict:
+    """``known`` carries approved and assigned_to_name when the caller has
+    already read them for the whole page (serialize_quotations)."""
+
     if quotation is None:
         return {}
 
@@ -293,12 +311,12 @@ def serialize_quotation(quotation: Quotation) -> dict:
     # both "never sent up" and "signed and ready", and the Email Draft
     # button needs to tell those apart. Read from the session the row was
     # loaded in rather than opening another.
-    approved = False
+    approved = known["approved"] if known else False
 
     try:
         from sqlalchemy.orm import object_session
 
-        session = object_session(quotation)
+        session = None if known else object_session(quotation)
 
         if session is not None:
             approved = ApprovalService.is_approved(
@@ -307,9 +325,9 @@ def serialize_quotation(quotation: Quotation) -> dict:
     except Exception:  # noqa: BLE001 - a read must not fail on this
         approved = False
 
-    assigned_to_name = None
+    assigned_to_name = known["assigned_to_name"] if known else None
 
-    if quotation.assigned_to_id:
+    if quotation.assigned_to_id and not known:
         try:
             from sqlalchemy.orm import object_session
 
@@ -500,8 +518,8 @@ class QuotationService:
 
         from app.services.company_scope_service import CompanyScopeService
 
-        # The company picked at the top narrows them to its own.
-        query = CompanyScopeService.narrow_sales(query, Quotation.company_id, current_user, db)
+        # Kept to the company picked at the top, else the caller's own.
+        query = CompanyScopeService.narrow_sales(query, Quotation, current_user, db)
 
         clause = search_clause(
             search,
@@ -633,9 +651,12 @@ class QuotationService:
 
         QuotationService.expire_overdue(db)
 
-        return page_of(
-            QuotationService.visible_query(current_user, db, search, status), page, size
+        # Each row shows its state's name: read with the page.
+        query = QuotationService.visible_query(current_user, db, search, status).options(
+            joinedload(Quotation.state)
         )
+
+        return page_of(query, page, size)
 
     @staticmethod
     def get_by_id(quotation_id: int, db: Session) -> Quotation:
@@ -698,7 +719,7 @@ class QuotationService:
 
         quotation = QuotationService.get_by_id(quotation_id, db)
 
-        QuotationService.assert_can_modify(quotation, current_user, db)
+        QuotationService.assert_can_view(quotation, current_user, db)
 
         rows: list[dict] = [
             {
@@ -805,6 +826,18 @@ class QuotationService:
         return quotation, activity
 
     @staticmethod
+    def assert_can_view(quotation: Quotation, current_user: dict, db: Session):
+        """Whether this person may open the proposal: whoever may change it,
+        and whoever has been asked to decide on it, whichever companies are
+        on their profile. Reading only, as for sales orders."""
+
+        try:
+            QuotationService.assert_can_modify(quotation, current_user, db)
+        except HTTPException:
+            if not ApprovalService.is_approver_of(ApprovalDocument.QUOTATION, quotation.id, current_user, db):
+                raise
+
+    @staticmethod
     def assert_can_modify(quotation: Quotation, current_user: dict, db: Session):
         if current_user.get("is_super_admin", False):
             return
@@ -817,12 +850,16 @@ class QuotationService:
         if quotation.assigned_to_id and str(quotation.assigned_to_id) == user_id:
             return
 
+        from app.services.company_scope_service import CompanyScopeService
+
         visible_ids = get_visible_creator_user_ids(current_user, db)
+        # Its own company, else its opportunity's (sales_company_column).
+        company_id = quotation.company_id or (quotation.opportunity.company_id if quotation.opportunity else None)
 
         if visible_ids and (
             str(quotation.creator_id) in visible_ids
             or str(quotation.assigned_to_id) in visible_ids
-        ):
+        ) and CompanyScopeService.works_for_sales_company(company_id, current_user, db):
             return
 
         raise HTTPException(

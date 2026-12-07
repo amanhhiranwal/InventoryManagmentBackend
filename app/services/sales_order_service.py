@@ -1022,9 +1022,11 @@ class SalesOrderService:
         by_company: bool = True,
     ):
         """The orders this person may see, narrowed by a search, and by
-        the company picked at the top unless ``by_company`` is False."""
+        company (narrow_sales) unless ``by_company`` is False."""
 
-        if coordinates_orders(current_user, db):
+        coordinator = coordinates_orders(current_user, db)
+
+        if coordinator:
             # Every approved order in the business, whoever raised it -
             # and those waiting for approval, if their role is ticked for it.
             query = SalesOrderRepository.visible_query(db, []).filter(
@@ -1038,7 +1040,9 @@ class SalesOrderService:
         if by_company:
             from app.services.company_scope_service import CompanyScopeService
 
-            query = CompanyScopeService.narrow_sales(query, SalesOrder.company_id, current_user, db)
+            query = CompanyScopeService.narrow_sales(
+                query, SalesOrder, current_user, db, every_company=coordinator
+            )
 
         clause = search_clause(
             search,
@@ -1192,9 +1196,15 @@ class SalesOrderService:
         if str(order.creator_id) == user_id:
             return
 
+        from app.services.company_scope_service import CompanyScopeService
+
         visible_ids = get_visible_creator_user_ids(current_user, db)
 
-        if visible_ids and str(order.creator_id) in visible_ids:
+        if (
+            visible_ids
+            and str(order.creator_id) in visible_ids
+            and CompanyScopeService.works_for_sales_company(order.company_id, current_user, db)
+        ):
             return
 
         # A desk holding the order stands outside the sales reporting line:

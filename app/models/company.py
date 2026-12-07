@@ -90,6 +90,14 @@ class Company(Base):
         nullable=True,
     )
 
+    #: Companies with the same sales group share their sales records: leads,
+    #: opportunities, proposals and sales orders of one show under the
+    #: others. Empty: the company's sales records are its own.
+    sales_group = Column(
+        String(50),
+        nullable=True,
+    )
+
     is_active = Column(
         Boolean,
         default=True,

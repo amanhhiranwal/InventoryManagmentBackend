@@ -103,12 +103,12 @@ class User(BaseModel):
     )
 
     # Read-only here: grants are written by WarehouseService, which checks
-    # them against the person's companies. selectin keeps a user list to one
-    # extra query rather than one per person.
+    # them against the person's companies. Loaded when read: every request
+    # looks its user up and almost none needs these. A user list asks for
+    # them together (UserRepository.get_all).
     warehouse_grants = relationship(
         "UserWarehouse",
         viewonly=True,
-        lazy="selectin",
     )
 
     # The manager this user reports to. Together with the role hierarchy it

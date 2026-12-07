@@ -60,7 +60,7 @@ def _guard_for(table: str):
     if table == "sales_quotation":
         from app.services.quotation_service import QuotationService
 
-        return QuotationService.get_by_id, QuotationService.assert_can_modify
+        return QuotationService.get_by_id, QuotationService.assert_can_view
 
     if table == "sales_proforma_invoice":
         from app.services.proforma_invoice_service import ProformaInvoiceService

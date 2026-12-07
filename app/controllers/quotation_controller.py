@@ -6,6 +6,7 @@ from app.core.timezone import iso
 from app.services.quotation_service import (
     QuotationService,
     serialize_quotation,
+    serialize_quotations,
 )
 from app.utils.user_names import get_user_names_helper
 
@@ -98,7 +99,7 @@ class QuotationController:
 
         return {
             "success": True,
-            "data": [serialize_quotation(q) for q in quotations],
+            "data": serialize_quotations(quotations, db),
             "total": total,
             "summary": QuotationService.summarise(current_user, db, search),
         }
@@ -109,7 +110,7 @@ class QuotationController:
 
         # Opening a record by id follows the same hierarchy as the list.
         if current_user is not None:
-            QuotationService.assert_can_modify(quotation, current_user, db)
+            QuotationService.assert_can_view(quotation, current_user, db)
 
         return {
             "success": True,

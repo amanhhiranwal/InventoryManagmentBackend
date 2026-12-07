@@ -21,9 +21,12 @@ store as well, and takes nothing from anyone else.
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, aliased
 
 from app.models.company import Company
+from app.models.opportunity import Opportunity
+from app.models.quotation import Quotation
 from app.models.user_company import UserCompany
 
 
@@ -62,33 +65,108 @@ class CompanyScopeService:
         if not picked:
             return None
         key = str(_as_uuid(picked))
-        if db.query(Company.id).filter(Company.id == UUID(key)).first() is None:
+
+        # Checked once per request: a list and its totals both ask. The
+        # session lives as long as the request.
+        checked = ("active_company", str(current_user.get("user_id")), key)
+        if checked in db.info:
+            return key
+
+        found = (
+            db.query(UserCompany.company_id)
+            .filter(UserCompany.company_id == Company.id, UserCompany.user_id == _as_uuid(current_user["user_id"]))
+            .exists()
+        )
+        row = db.query(Company.id, found.label("mine")).filter(Company.id == UUID(key)).first()
+        if row is None:
             raise HTTPException(status_code=403, detail="The company picked at the top is not found. Pick another.")
-        if not current_user.get("is_super_admin") and key not in CompanyScopeService.assigned_company_ids(
-            current_user.get("user_id"), db
-        ):
+        if not current_user.get("is_super_admin") and not row.mine:
             raise HTTPException(status_code=403, detail="The company picked at the top is not on your profile. Pick another.")
+        db.info[checked] = True
         return key
 
     @staticmethod
-    def sales_company_filter(column, current_user: dict, db: Session):
-        """The switcher's narrowing for leads, opportunities, proposals and
-        sales orders: with a company picked, that company's records and
-        those with no company (raised before records had one, so nothing
-        disappears). None when nothing is picked: everything as before."""
+    def sharing_sales_with(companies):
+        """A subquery of these companies (ids, or a select of them) and the
+        ones in their sales group (Masters > Companies), which share sales
+        records with them. Used inside the query it narrows, so asking
+        costs no query of its own."""
 
-        picked = CompanyScopeService.active_company(current_user, db)
-        if not picked:
-            return None
-        return (column == UUID(picked)) | (column.is_(None))
+        own = aliased(Company)
+        group = select(func.lower(own.sales_group)).where(own.id.in_(companies), own.sales_group.isnot(None))
+        return select(Company.id).where(or_(Company.id.in_(companies), func.lower(Company.sales_group).in_(group)))
 
     @staticmethod
-    def narrow_sales(query, column, current_user: dict, db: Session):
-        """``query`` narrowed by :meth:`sales_company_filter`, unchanged
-        when nothing is picked."""
+    def _companies_of(user_id):
+        """A subquery of the companies on a user's profile."""
 
-        clause = CompanyScopeService.sales_company_filter(column, current_user, db)
-        return query if clause is None else query.filter(clause)
+        return select(UserCompany.company_id).where(UserCompany.user_id == (_as_uuid(user_id) if user_id else None))
+
+    @staticmethod
+    def sales_companies_of(user_id):
+        """A subquery of the companies whose sales records a user works on."""
+
+        return CompanyScopeService.sharing_sales_with(CompanyScopeService._companies_of(user_id))
+
+    @staticmethod
+    def sales_company_column(model):
+        """Which company a record counts under. A proposal with none of its
+        own counts under its opportunity's: its own is also its letterhead,
+        so it is never filled in just to say who may see it."""
+
+        if model is not Quotation:
+            return model.company_id
+        of_opportunity = (
+            select(Opportunity.company_id)
+            .where(Opportunity.id == Quotation.opportunity_id)
+            .correlate(Quotation)
+            .scalar_subquery()
+        )
+        return func.coalesce(Quotation.company_id, of_opportunity)
+
+    @staticmethod
+    def narrow_sales(query, model, current_user: dict, db: Session, every_company: bool = False):
+        """Leads, opportunities, proposals or sales orders (``model``) kept
+        to the companies the caller may see.
+
+        With a company picked at the top: its records and its sales group's.
+        With none picked: those of the companies on the caller's profile,
+        and the caller's own records (raised by or assigned to them). A
+        super admin sees every company, and so does a desk that follows the
+        whole business (``every_company``). Records with no company, from
+        before records had one, always show."""
+
+        picked = CompanyScopeService.active_company(current_user, db)
+        company = CompanyScopeService.sales_company_column(model)
+        if picked:
+            companies = CompanyScopeService.sharing_sales_with([UUID(picked)])
+            return query.filter(company.in_(companies) | company.is_(None))
+        if current_user.get("is_super_admin") or every_company:
+            return query
+
+        user_id = current_user.get("user_id")
+        allowed = [
+            company.is_(None),
+            company.in_(CompanyScopeService.sales_companies_of(user_id)),
+        ]
+        if user_id:
+            allowed += [
+                column == _as_uuid(user_id)
+                for column in (getattr(model, "creator_id", None), getattr(model, "assigned_to_id", None))
+                if column is not None
+            ]
+        return query.filter(or_(*allowed))
+
+    @staticmethod
+    def works_for_sales_company(company_id, current_user: dict, db: Session) -> bool:
+        """Whether someone else's sales record of this company is open to
+        the caller: the company, or one in its sales group, is on their
+        profile. The same rule as :meth:`narrow_sales`, for one record."""
+
+        if current_user.get("is_super_admin") or company_id is None:
+            return True
+        shared = CompanyScopeService.sales_companies_of(current_user.get("user_id"))
+        return db.query(Company.id).filter(Company.id == _as_uuid(company_id), Company.id.in_(shared)).first() is not None
 
     @staticmethod
     def sales_company_for(current_user: dict, db: Session, chosen=None, inherited=None) -> UUID | None:
@@ -115,7 +193,7 @@ class CompanyScopeService:
         """Companies the caller works for. ``None`` means every company.
 
         Not narrowed by the switcher: only the sales records follow it
-        (sales_company_filter)."""
+        (narrow_sales)."""
 
         if current_user.get("is_super_admin"):
             return None

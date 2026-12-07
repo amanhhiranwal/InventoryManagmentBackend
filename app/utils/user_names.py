@@ -27,7 +27,7 @@ def get_user_names_helper(
             from app.models.user import User
 
             user_uuids = [UUID(uid) for uid in user_ids if uid]
-            users = db.query(User).filter(User.id.in_(user_uuids)).all()
+            users = db.query(User.id, User.first_name, User.last_name).filter(User.id.in_(user_uuids)).all()
 
             if users:
                 return {

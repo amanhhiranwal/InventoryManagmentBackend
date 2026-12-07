@@ -44,6 +44,7 @@ class CompanyService:
             website=request.website,
             gst_number=request.gst_number,
             cin_number=request.cin_number,
+            sales_group=(request.sales_group or "").strip() or None,
             address_line_1=request.address_line_1,
             address_line_2=request.address_line_2,
             city=request.city,
@@ -124,6 +125,9 @@ class CompanyService:
             )
 
         update_data = request.model_dump(exclude_unset=True)
+
+        if "sales_group" in update_data:
+            update_data["sales_group"] = (update_data["sales_group"] or "").strip() or None
 
         for key, value in update_data.items():
             setattr(company, key, value)
