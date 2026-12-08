@@ -9,6 +9,7 @@ from app.routes.company_profile import router as company_profile_router
 from app.routes.customer import router as customer_router
 from app.routes.customer_type import router as customer_type_router
 from app.routes.dispatch import router as dispatch_router
+from app.routes.export import router as export_router
 from app.routes.fulfilment import router as fulfilment_router
 from app.routes.gate_pass import router as gate_pass_router
 from app.routes.grn import router as grn_router
@@ -51,6 +52,7 @@ async def health():
 
 api_router.include_router(approval_router)
 api_router.include_router(attachment_router)
+api_router.include_router(export_router)
 api_router.include_router(fulfilment_router)
 api_router.include_router(company_profile_router)
 api_router.include_router(role_router)
