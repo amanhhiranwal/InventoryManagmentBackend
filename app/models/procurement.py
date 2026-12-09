@@ -77,6 +77,23 @@ class ProductCategory(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
 
 
+class Project(Base):
+    """Work a requisition can be charged to, with the budget set aside for
+    it (Masters > Projects)."""
+
+    __tablename__ = "project"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    project_code = Column(String(30), nullable=False, unique=True, index=True)
+    name = Column(String(200), nullable=False)
+    #: The company it belongs to; none means any company may charge it.
+    company_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    budget = Column(Float, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
+
+
 class CostCenter(Base):
     """What a purchase is charged to, optionally under a department."""
 
@@ -185,21 +202,43 @@ class PurchaseRequisition(Base):
     designation = Column(String(150), nullable=True)
     department_id = Column(Integer, ForeignKey("department.id", ondelete="SET NULL"), nullable=True, index=True)
     department_name = Column(String(150), nullable=True)
-    # Kept for requisitions raised before the company became the cost
-    # centre; nothing writes them now.
+    # The cost centre follows the department (its code), copied so the PR
+    # still reads if the code changes. cost_center_id is from an older
+    # cost-centre list and is no longer written.
     cost_center_id = Column(Integer, ForeignKey("cost_center.id", ondelete="SET NULL"), nullable=True)
     cost_center_code = Column(String(60), nullable=True)
-    # The cost centre: which of the group's companies the purchase is for.
-    # Its name is copied so the PR still reads if the company is renamed.
+    # Which of the group's companies the purchase is for. Its name is
+    # copied so the PR still reads if the company is renamed.
     company_id = Column(UUID(as_uuid=True), nullable=True, index=True)
     company_name = Column(String(255), nullable=True)
     reporting_manager_id = Column(UUID(as_uuid=True), nullable=True, index=True)
     reporting_manager_name = Column(String(200), nullable=True)
 
     purchase_type = Column(String(40), nullable=False)
+    #: What "Others" stands for, when that is the purchase type.
+    purchase_type_other = Column(String(150), nullable=True)
     priority = Column(String(20), nullable=False, default="NORMAL")
     required_by = Column(Date, nullable=True)
     currency = Column(String(10), nullable=False, default="INR")
+
+    #: The project, when the requisition type is Project.
+    project_id = Column(Integer, ForeignKey("project.id", ondelete="SET NULL"), nullable=True, index=True)
+
+    # The purchase requisition procurement raises against this request once
+    # stock has been allocated: its own number and its own approval.
+    allocated_at = Column(DateTime, nullable=True)
+    purchase_number = Column(String(30), nullable=True, unique=True, index=True)
+    purchase_status = Column(String(30), nullable=True, index=True)
+    purchase_raised_by = Column(UUID(as_uuid=True), nullable=True)
+    purchase_raised_name = Column(String(200), nullable=True)
+    purchase_raised_at = Column(DateTime, nullable=True)
+    purchase_submitted_at = Column(DateTime, nullable=True)
+    purchase_approved_at = Column(DateTime, nullable=True)
+
+    # The requester saying the goods are in their hands closes a request that
+    # went through stock allocation.
+    goods_received_at = Column(DateTime, nullable=True)
+    goods_received_name = Column(String(200), nullable=True)
 
     # What it is for.
     sales_order_id = Column(Integer, ForeignKey("sales_order.id", ondelete="SET NULL"), nullable=True, index=True)
@@ -207,7 +246,11 @@ class PurchaseRequisition(Base):
     customer_name = Column(String(200), nullable=True)
     project_code = Column(String(100), nullable=True)
     linked_record = Column(String(200), nullable=True)
+    # Where it is to be delivered: a warehouse (its id) or a place typed
+    # in, by name, with the complete address either way.
     delivery_location = Column(String(300), nullable=True)
+    delivery_location_id = Column(UUID(as_uuid=True), nullable=True)
+    delivery_address = Column(String(600), nullable=True)
     purpose = Column(Text, nullable=True)
     remarks = Column(Text, nullable=True)
 
@@ -291,6 +334,11 @@ class PurchaseRequisitionItem(Base):
     remarks = Column(String(1000), nullable=True)
     attachments = Column(JSON, nullable=True)
 
+    # Where this line's goods are to go, set on the purchase requisition.
+    delivery_location_id = Column(UUID(as_uuid=True), nullable=True)
+    delivery_location = Column(String(300), nullable=True)
+    delivery_address = Column(String(600), nullable=True)
+
     requisition = relationship("PurchaseRequisition", back_populates="items")
 
 
@@ -314,6 +362,9 @@ class PurchaseRequisitionApproval(Base):
 
     #: REPORTING_MANAGER / DEPARTMENT_HEAD / FINANCE / DIRECTOR
     step = Column(String(40), nullable=False)
+    #: "PURCHASE" for a step of the purchase requisition's approval; empty
+    #: for the request itself.
+    stage = Column(String(20), nullable=True)
     #: Who may decide this step. Empty means the super admins, who stand
     #: in where nobody holds the step.
     approver_ids = Column(JSON, nullable=False, default=list)

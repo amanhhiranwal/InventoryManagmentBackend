@@ -56,14 +56,39 @@ class ProcurementStatus:
 
 PURCHASE_TYPES = {
     "SALES_ORDER": "Customer Sales Order Requirement",
-    "STOCK": "General Inventory / Stock Replenishment",
+    "STOCK": "Stock",
     "OFFICE": "Office / Administrative Requirement",
-    "PROJECT": "Project Requirement",
-    "PRODUCTION": "Production Requirement",
-    "OTHER": "Other",
+    "PROJECT": "Project",
+    "PRODUCTION": "Production",
+    "OTHER": "Others",
 }
 
-PRIORITIES = ("LOW", "NORMAL", "HIGH", "URGENT")
+#: What an employee's pre-requisition may be for. The other types are for
+#: procurement's own purchases (New Procurement, a direct PO).
+PRE_REQUISITION_TYPES = ("STOCK", "PROJECT", "PRODUCTION")
+
+
+class PurchaseStatus:
+    """The purchase requisition raised against an approved request."""
+
+    DRAFT = "DRAFT"
+    PENDING_APPROVAL = "PENDING_APPROVAL"
+    RETURNED = "RETURNED"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+
+    EDITABLE = (DRAFT, RETURNED)
+
+
+#: ``PurchaseRequisitionApproval.stage`` of the purchase requisition's steps.
+PURCHASE_STAGE = "PURCHASE"
+
+#: What the form offers, with its word for each. Medium is stored as
+#: "NORMAL", as it always was, so requisitions already raised keep theirs.
+PRIORITIES = {"LOW": "Low", "NORMAL": "Medium", "HIGH": "High"}
+
+#: "URGENT" was offered before; those requisitions read and filter as High.
+PRIORITY_LABELS = {**PRIORITIES, "URGENT": "High"}
 
 #: What someone may log by hand on a requisition or PO's activity history.
 ACTIVITY_TYPES = ("Note", "Call", "Email", "Meeting", "Follow-up", "Site Visit")

@@ -1022,7 +1022,8 @@ class SalesOrderService:
         by_company: bool = True,
     ):
         """The orders this person may see, narrowed by a search, and by
-        company (narrow_sales) unless ``by_company`` is False."""
+        company (narrow_sales). ``by_company=False`` leaves the pick at the
+        top out of it; whose companies they may see still applies."""
 
         coordinator = coordinates_orders(current_user, db)
 
@@ -1037,12 +1038,11 @@ class SalesOrderService:
                 db, get_visible_creator_user_ids(current_user, db)
             )
 
-        if by_company:
-            from app.services.company_scope_service import CompanyScopeService
+        from app.services.company_scope_service import CompanyScopeService
 
-            query = CompanyScopeService.narrow_sales(
-                query, SalesOrder, current_user, db, every_company=coordinator
-            )
+        query = CompanyScopeService.narrow_sales(
+            query, SalesOrder, current_user, db, every_company=coordinator, follow_switcher=by_company
+        )
 
         clause = search_clause(
             search,

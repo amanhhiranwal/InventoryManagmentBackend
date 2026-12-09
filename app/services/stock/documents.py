@@ -545,6 +545,10 @@ class StockDocumentService:
             raise HTTPException(status_code=409, detail="Only a submitted document can be rejected.")
         if not (reason or "").strip():
             raise HTTPException(status_code=400, detail="Say why it is rejected.")
+        # Stock held for a requisition goes back on the shelf.
+        from app.services.procurement.purchase_request import release_document
+
+        release_document(doc, db)
         doc.status = REJECTED_DOC
         doc.rejection_reason = reason.strip()
         doc.rejected_by_name = actor(current_user, db)[1]
@@ -613,6 +617,8 @@ class StockDocumentService:
                                 else "ISSUED" if doc.doc_type == DEPARTMENT_ISSUE_DOC
                                 else "WRITTEN_OFF"
                             ),
+                            # Allocated stock is already held: issuing it uses the hold.
+                            consume_reserved=Decimal(line.quantity) if doc.holds_reservation else Decimal(0),
                         )
                         for line in doc.lines
                     ],
@@ -623,6 +629,7 @@ class StockDocumentService:
             raise
 
         doc.status = POSTED
+        doc.holds_reservation = False
         doc.approved_by = user_id
         doc.approved_by_name = name
         doc.posted_at = datetime.utcnow()
@@ -686,12 +693,15 @@ def company_catalogue(company_id: str, search: str | None = None, limit: int = 5
             "_id": {"$toUpper": "$attributes.model_number"},
             "name": {"$first": "$name"},
             "unit": {"$first": "$attributes.unit"},
+            "specification": {"$first": "$attributes.specification"},
+            "type_code": {"$first": "$product_type_code"},
             "serialised": {"$max": {"$cond": [{"$gt": [{"$strLenCP": {"$ifNull": ["$serial_number", ""]}}, 0]}, 1, 0]}},
         }},
         {"$sort": {"name": 1, "_id": 1}},
         {"$limit": max(1, min(limit, 200))},
     ])
     return [
-        {"sku": r["_id"], "name": r.get("name"), "unit": r.get("unit"), "has_serials": bool(r.get("serialised"))}
+        {"sku": r["_id"], "name": r.get("name"), "unit": r.get("unit"), "has_serials": bool(r.get("serialised")),
+         "specification": r.get("specification"), "type_code": r.get("type_code")}
         for r in rows
     ]

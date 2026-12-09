@@ -188,8 +188,9 @@ def build():
 
     def raise_pr(what, lines, submit):
         return must(api("post", "/purchase-requisitions", ravi, json={
-            "purchase_type": "OFFICE", "priority": "NORMAL", "required_by": IN_TEN_DAYS,
-            "delivery_location": "Noida office, B-66 Sector 65", "purpose": f"{TAG} {what}",
+            "purchase_type": "STOCK", "priority": "NORMAL", "required_by": IN_TEN_DAYS,
+            "delivery_location": "Noida office", "delivery_address": "B-66 Sector 65, Noida 201301",
+            "purpose": f"{TAG} {what}",
             "items": lines, "submit": submit,
         }), f"requisition {what}")
 
@@ -320,7 +321,8 @@ def full_flow():
 
     pr = must(api("post", "/purchase-requisitions", ravi, json={
         "purchase_type": "STOCK", "priority": "NORMAL", "required_by": IN_TEN_DAYS,
-        "delivery_location": store["location_name"], "purpose": FLOW_PURPOSE, "submit": True,
+        "delivery_location": store["location_name"], "delivery_address": store["location_name"],
+        "purpose": FLOW_PURPOSE, "submit": True,
         "items": [{"product_name": FLOW_PRODUCT, "sku": FLOW_SKU, "category": "IT", "uom": "Nos", "quantity": 10}],
     }), "requisition")
     pr = must(api("post", f"/purchase-requisitions/{pr['id']}/decision", tokens["manager"], json={

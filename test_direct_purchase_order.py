@@ -180,7 +180,7 @@ try:
     check("behind it, an approved requisition with its PO raised", pr_status.startswith("APPROVED/"), pr_status)
     check("and the vendor's quotation, selected",
           scalar("select status from vendor_quotation where id = :i", i=po["quotation_id"]) == "SELECTED")
-    check("the company is the requisition's cost centre",
+    check("the requisition is for that company",
           scalar("select cast(company_id as text) from purchase_requisition where id = :i", i=po["requisition_id"]) == company["id"])
 
     print("\nThe normal chain from here")
@@ -249,7 +249,7 @@ try:
     print("\nAgainst a desk requisition")
     r = api("post", "/procurement/requisitions", buyer, json={
         "purchase_type": "STOCK", "priority": "NORMAL", "required_by": in_week, "company_id": company["id"],
-        "department_id": department, "delivery_location": "Noida Store", "purpose": f"Desk PR {TAG}",
+        "department_id": department, "delivery_location": "Noida Store", "delivery_address": "Noida 201301", "purpose": f"Desk PR {TAG}",
         "items": [{"product_name": f"Direct PO Test {TAG}", "sku": SKU, "uom": "Nos", "quantity": 6},
                   {"product_name": "Cable tray", "uom": "Nos", "quantity": 3},
                   {"product_name": "Wall bracket", "uom": "Nos", "quantity": 2}],

@@ -6,7 +6,7 @@
    Bad bands are refused on the server, and nobody without
    procurement_masters.manage may save.
 
-2. My Requisitions is a tick on Roles & Access (requisition.create):
+2. Pre-Requisitions is a tick on Roles & Access (requisition.create):
    * a new role starts with it - any role may raise a requisition;
    * without it, raising, editing or submitting one is refused on the
      server, the form is told so, and the page leaves the sidebar;
@@ -161,7 +161,7 @@ try:
     worker = login(worker_email, PASSWORD)
     meta = api("get", "/purchase-requisitions/meta", worker).json()["data"]
     check("the form says they may raise one", meta["me"]["can_raise"] is True, str(meta["me"]))
-    check("My Requisitions is in their sidebar", "My Requisitions" in titles(worker))
+    check("Pre-Requisitions is in their sidebar", "Pre-Requisitions" in titles(worker))
     attempt = api("post", "/purchase-requisitions", worker, json={})
     if attempt.status_code == 200:
         created_prs.append(attempt.json()["data"]["id"])
@@ -169,7 +169,7 @@ try:
 
     pid = (perm or {}).get("id")
     r = api("delete", f"/rbac/roles/{created_role}/permissions/{pid}", admin)
-    check("a super admin unticks My Requisitions for the role", r.status_code == 200, f"{r.status_code} {r.text[:160]}")
+    check("a super admin unticks Pre-Requisitions for the role", r.status_code == 200, f"{r.status_code} {r.text[:160]}")
 
     worker = login(worker_email, PASSWORD)
     attempt = api("post", "/purchase-requisitions", worker, json={})
@@ -177,14 +177,14 @@ try:
     check("saying who can change that", "super admin" in attempt.text, attempt.text[:200])
     meta = api("get", "/purchase-requisitions/meta", worker).json()["data"]
     check("the form is told they may not", meta["me"]["can_raise"] is False, str(meta["me"]))
-    check("and My Requisitions leaves their sidebar", "My Requisitions" not in titles(worker))
+    check("and Pre-Requisitions leaves their sidebar", "Pre-Requisitions" not in titles(worker))
     check("the page's data still loads for them, empty",
           api("get", "/purchase-requisitions/mine", worker).status_code == 200)
 
     print("\n   ...but an approver keeps the page")
     make_user("Report", manager_id=worker_id)
-    check("with someone reporting to them, My Requisitions is back for Waiting on me",
-          "My Requisitions" in titles(worker))
+    check("with someone reporting to them, Pre-Requisitions is back for Waiting on me",
+          "Pre-Requisitions" in titles(worker))
     check("and their approvals load", api("get", "/purchase-requisitions/approvals", worker).status_code == 200)
     attempt = api("post", "/purchase-requisitions", worker, json={})
     check("yet raising one is still refused", attempt.status_code == 403, f"{attempt.status_code}")
@@ -212,7 +212,7 @@ try:
     loner = login(f"pra.loner.{TAG}@mailinator.com", PASSWORD)
     check("they are told they may raise one",
           api("get", "/purchase-requisitions/meta", loner).json()["data"]["me"]["can_raise"] is True)
-    check("My Requisitions is in their sidebar", "My Requisitions" in titles(loner))
+    check("Pre-Requisitions is in their sidebar", "Pre-Requisitions" in titles(loner))
     attempt = api("post", "/purchase-requisitions", loner, json={})
     if attempt.status_code == 200:
         created_prs.append(attempt.json()["data"]["id"])

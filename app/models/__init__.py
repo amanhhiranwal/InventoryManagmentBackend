@@ -31,6 +31,7 @@ from app.models.procurement import (
     PurchaseRequisitionApproval,
     PurchaseRequisitionItem,
     ProductCategory,
+    Project,
     QuotationCollection,
     Vendor,
     VendorQuotation,

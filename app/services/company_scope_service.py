@@ -125,7 +125,8 @@ class CompanyScopeService:
         return func.coalesce(Quotation.company_id, of_opportunity)
 
     @staticmethod
-    def narrow_sales(query, model, current_user: dict, db: Session, every_company: bool = False):
+    def narrow_sales(query, model, current_user: dict, db: Session, every_company: bool = False,
+                     follow_switcher: bool = True):
         """Leads, opportunities, proposals or sales orders (``model``) kept
         to the companies the caller may see.
 
@@ -134,9 +135,11 @@ class CompanyScopeService:
         and the caller's own records (raised by or assigned to them). A
         super admin sees every company, and so does a desk that follows the
         whole business (``every_company``). Records with no company, from
-        before records had one, always show."""
+        before records had one, always show. A screen outside Sales passes
+        ``follow_switcher=False``: the pick at the top is not applied, the
+        profile rule still is."""
 
-        picked = CompanyScopeService.active_company(current_user, db)
+        picked = CompanyScopeService.active_company(current_user, db) if follow_switcher else None
         company = CompanyScopeService.sales_company_column(model)
         if picked:
             companies = CompanyScopeService.sharing_sales_with([UUID(picked)])

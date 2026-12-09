@@ -77,9 +77,9 @@ def banner(title):
 
 
 #: Every employee may raise a purchase requisition, so every sidebar ends
-#: with Procurement > My Requisitions; the rest of Procurement is the
+#: with Procurement > Pre-Requisitions; the rest of Procurement is the
 #: purchase team's.
-EVERYONE_PROCUREMENT = ("Procurement", ["My Requisitions"])
+EVERYONE_PROCUREMENT = ("Procurement", ["Pre-Requisitions"])
 
 #: Who signs in, and the sidebar their role should get. Top-level titles in
 #: order, with the children that hang off them - which is the same list the
@@ -93,7 +93,7 @@ SIDEBARS = {
         ("Technology", ["Production"]),
         # Procurement then SCM, in the order goods move: requisition,
         # purchase order, received, held, sent out, delivered.
-        ("Procurement", ["My Requisitions", "Procurement Desk", "Purchase Orders", "Vendors"]),
+        ("Procurement", ["Pre-Requisitions", "Purchase Requisition", "Purchase Orders", "Vendors"]),
         # Stock Out is the super admin's until Roles & Access hands it out.
         ("SCM", ["Stock In", "Inventory", "Stock", "Stock Out", "Logistics"]),
         ("Customers", []),
@@ -106,7 +106,7 @@ SIDEBARS = {
             "Category Group", "Units", "Lead Source", "States",
             "Bank Details", "Roles & Access", "Company Profile",
             "Sales Order Approval", "Warranty Terms", "Reporting Chart",
-            "Departments", "Product Categories", "PR Approval Matrix",
+            "Departments", "Product Categories", "PR Approval Matrix", "Projects",
         ]),
         ("Workflows", []),
     ],

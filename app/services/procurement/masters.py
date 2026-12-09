@@ -1,19 +1,22 @@
-"""Departments, the companies purchases are charged to, and the requisition
-approval matrix."""
+"""Departments, the companies and warehouses purchases are for, and the
+requisition approval matrix."""
 
 import json
+from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.procurement import APPROVAL_SETTING, DEFAULT_APPROVAL_MATRIX, ApprovalStep
+from app.core.warehouse import WAREHOUSE
 from app.models.app_setting import AppSetting
 from app.models.company import Company
-from app.models.procurement import Department, PurchaseRequisition
+from app.models.location import Location
+from app.models.procurement import Department, Project, PurchaseRequisition
 from app.models.user import User
 from app.services.company_scope_service import CompanyScopeService
-from app.services.procurement.common import full_name, text, user_row
+from app.services.procurement.common import full_name, next_reference, text, user_row
 
 
 # ----------------------------------------------------------------------
@@ -123,7 +126,103 @@ def delete_department(department_id: int, db: Session) -> None:
 
 
 # ----------------------------------------------------------------------
-# Cost centre: the company a purchase is for
+# Projects
+# ----------------------------------------------------------------------
+def serialize_project(row: Project, names: dict) -> dict:
+    return {
+        "id": row.id,
+        "project_code": row.project_code,
+        "name": row.name,
+        "company_id": str(row.company_id) if row.company_id else None,
+        "company_name": names.get(str(row.company_id)) if row.company_id else None,
+        "budget": row.budget,
+        "is_active": row.is_active,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+def list_projects(current_user: dict, db: Session, include_inactive: bool = True) -> list[dict]:
+    """The projects of the companies this person may buy for, and those of
+    no particular company."""
+
+    names = {c["id"]: c["name"] for c in company_options(current_user, db)}
+    query = db.query(Project).filter(or_(Project.company_id.is_(None), Project.company_id.in_([UUID(i) for i in names] or [None])))
+    if not include_inactive:
+        query = query.filter(Project.is_active.is_(True))
+    return [serialize_project(r, names) for r in query.order_by(Project.id.desc()).all()]
+
+
+def project_for(project_id, company_id, db: Session) -> Project:
+    """An active project a purchase for ``company_id`` may be charged to."""
+
+    try:
+        row = db.query(Project).filter(Project.id == int(project_id)).first()
+    except (TypeError, ValueError):
+        row = None
+    if row is None or not row.is_active:
+        raise HTTPException(status_code=400, detail="Choose a project from the list.")
+    if row.company_id and str(row.company_id) != str(company_id or ""):
+        raise HTTPException(status_code=400, detail=f"{row.name} belongs to another company.")
+    return row
+
+
+def save_project(payload: dict, current_user: dict, db: Session, project_id: int | None = None) -> dict:
+    names = {c["id"]: c["name"] for c in company_options(current_user, db)}
+    row = None
+    if project_id:
+        row = db.query(Project).filter(Project.id == project_id).first()
+        if row is None or (row.company_id and str(row.company_id) not in names):
+            raise HTTPException(status_code=404, detail="Project not found.")
+
+    name = text(payload.get("name"), 200)
+    if not name:
+        raise HTTPException(status_code=400, detail="A project needs a name.")
+    company_id = text(payload.get("company_id"), 60)
+    if company_id and company_id not in names:
+        raise HTTPException(status_code=400, detail="Choose one of your companies.")
+    budget = payload.get("budget")
+    if budget in (None, ""):
+        budget = None
+    else:
+        try:
+            budget = float(budget)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="The budget is an amount.")
+        if not 0 <= budget < 1e13:
+            raise HTTPException(status_code=400, detail="The budget cannot be below nothing.")
+
+    clash = db.query(Project.id).filter(func.lower(Project.name) == name.lower())
+    if project_id:
+        clash = clash.filter(Project.id != project_id)
+    if clash.first():
+        raise HTTPException(status_code=409, detail=f"A project called {name} already exists.")
+
+    if row is None:
+        row = Project(project_code=next_reference(db, Project, "project_code", "PRO", yearly=False, width=4))
+        db.add(row)
+    row.name = name
+    row.company_id = UUID(company_id) if company_id else None
+    row.budget = budget
+    row.is_active = bool(payload.get("is_active", True))
+    db.commit()
+    db.refresh(row)
+    return serialize_project(row, names)
+
+
+def delete_project(project_id: int, current_user: dict, db: Session) -> None:
+    names = {c["id"] for c in company_options(current_user, db)}
+    row = db.query(Project).filter(Project.id == project_id).first()
+    if row is None or (row.company_id and str(row.company_id) not in names):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    used = db.query(PurchaseRequisition.id).filter(PurchaseRequisition.project_id == project_id).count()
+    if used:
+        raise HTTPException(status_code=409, detail=f"{row.name} is on {used} requisition(s). Mark it inactive instead.")
+    db.delete(row)
+    db.commit()
+
+
+# ----------------------------------------------------------------------
+# The company a purchase is for, and its warehouses
 # ----------------------------------------------------------------------
 def company_options(current_user: dict, db: Session) -> list[dict]:
     """The active companies this person may charge a purchase to: those on
@@ -136,6 +235,47 @@ def company_options(current_user: dict, db: Session) -> list[dict]:
             return []
         query = query.filter(Company.id.in_(allowed))
     return [{"id": str(c.id), "name": c.company_name} for c in query.order_by(Company.company_name).all()]
+
+
+def warehouses_of(company_ids: list, db: Session) -> list[Location]:
+    """The active warehouses of these companies, by name."""
+
+    if not company_ids:
+        return []
+    return (
+        db.query(Location)
+        .filter(
+            Location.company_id.in_([UUID(str(c)) for c in company_ids]),
+            Location.is_active.is_(True),
+            or_(Location.location_type == WAREHOUSE, Location.location_type.is_(None)),
+        )
+        .order_by(Location.location_name)
+        .all()
+    )
+
+
+def warehouse_address(location: Location) -> str:
+    """A warehouse's address, line by line, without its name."""
+
+    place = " ".join(p for p in (location.city, location.state, location.postal_code) if p)
+    return "\n".join(p for p in (location.address_line_1, location.address_line_2, place) if p)
+
+
+def delivery_warehouses(current_user: dict, db: Session) -> list[dict]:
+    """Where a requisition can be delivered: the warehouses of the companies
+    this person may buy for."""
+
+    names = {c["id"]: c["name"] for c in company_options(current_user, db)}
+    return [
+        {
+            "id": str(w.id),
+            "name": w.location_name,
+            "company_id": str(w.company_id),
+            "company_name": names[str(w.company_id)],
+            "address": warehouse_address(w),
+        }
+        for w in warehouses_of(list(names), db)
+    ]
 
 
 # ----------------------------------------------------------------------

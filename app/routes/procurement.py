@@ -14,6 +14,7 @@ from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.core.procurement import (
+    PRE_REQUISITION_TYPES,
     COMPLIANCE,
     PRIORITIES,
     PURCHASE_TYPES,
@@ -26,11 +27,14 @@ from app.core.procurement import (
     QuotationStatus,
     VendorStatus,
 )
+from app.core.timezone import iso
 from app.database.dependencies import get_db
 from app.middleware.auth_middleware import get_current_user
 from app.middleware.permission_middleware import require_permission
 from app.models.procurement import PurchaseRequisition, Vendor
 from app.services.procurement import (
+    purchase_pdf,
+    purchase_request,
     desk,
     masters,
     payment_calendar,
@@ -63,6 +67,30 @@ def _ok(data, message: str | None = None, **extra) -> dict:
 # ======================================================================
 # Masters
 # ======================================================================
+@router.get("/projects")
+def list_projects(active: bool = False, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    return _ok(masters.list_projects(current_user, db, include_inactive=not active))
+
+
+@router.post("/projects")
+def create_project(payload: Body, db: Session = Depends(get_db),
+                   current_user=Depends(require_permission("procurement_masters.manage"))):
+    return _ok(masters.save_project(payload, current_user, db), "Project added.")
+
+
+@router.put("/projects/{project_id}")
+def update_project(project_id: int, payload: Body, db: Session = Depends(get_db),
+                   current_user=Depends(require_permission("procurement_masters.manage"))):
+    return _ok(masters.save_project(payload, current_user, db, project_id), "Project updated.")
+
+
+@router.delete("/projects/{project_id}")
+def delete_project(project_id: int, db: Session = Depends(get_db),
+                   current_user=Depends(require_permission("procurement_masters.manage"))):
+    masters.delete_project(project_id, current_user, db)
+    return _ok(None, "Project removed.")
+
+
 @router.get("/departments")
 def list_departments(active: bool = False, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     return _ok(masters.list_departments(db, include_inactive=not active))
@@ -158,17 +186,26 @@ def requisition_meta(db: Session = Depends(get_db), current_user=Depends(get_cur
     me = user_row(current_user.get("user_id"), db)
     manager = user_row(me.reports_to_id, db) if me and me.reports_to_id else None
     department = masters.department_of(me, db)
+    projects = masters.list_projects(current_user, db, include_inactive=False)
+    # What is already committed is for procurement's own form.
+    used = (purchase_request.committed([p["id"] for p in projects], db)
+            if has_permission(current_user, "procurement.manage", db) else {})
 
     return _ok({
+        # An employee's pre-requisition has three types; procurement's own
+        # forms offer the rest of purchase_types.
+        "pre_requisition_types": [{"value": k, "label": PURCHASE_TYPES[k]} for k in PRE_REQUISITION_TYPES],
+        "projects": [{**p, "used": used.get(p["id"], 0.0)} for p in projects],
         # The sales-order type is offered only to those who may use it.
         "purchase_types": [
             {"value": k, "label": v} for k, v in PURCHASE_TYPES.items()
             if k != "SALES_ORDER" or can_link_sales_order(current_user, db)
         ],
-        "priorities": list(PRIORITIES),
+        "priorities": [{"value": k, "label": v} for k, v in PRIORITIES.items()],
         "departments": masters.list_departments(db, include_inactive=False),
-        # The cost centre is the company the purchase is for.
+        # The company the purchase is for, and where it can be delivered.
         "companies": masters.company_options(current_user, db),
+        "warehouses": masters.delivery_warehouses(current_user, db),
         "matrix": masters.describe_matrix(db),
         "me": {
             "id": str(me.id) if me else None,
@@ -177,6 +214,7 @@ def requisition_meta(db: Session = Depends(get_db), current_user=Depends(get_cur
             "designation": me.roles[0].role_name if me and me.roles else None,
             "department_id": department.id if department else None,
             "department_name": department.name if department else None,
+            "location": me.location if me else None,
             "reporting_manager_id": str(manager.id) if manager else None,
             "reporting_manager_name": full_name(manager) or None,
             # The My Requisitions tick: without it the page still shows
@@ -186,14 +224,11 @@ def requisition_meta(db: Session = Depends(get_db), current_user=Depends(get_cur
     })
 
 
-@router.get("/purchase-requisitions/sales-orders")
-def sales_order_options(search: str | None = None, db: Session = Depends(get_db),
-                        current_user=Depends(get_current_user)):
-    """Orders a requisition can be raised against: the number and customer only.
-
-    Only for the sales chart, and only the orders the Sales Order list would
-    show this person.
-    """
+def _linkable_orders(current_user: dict, db: Session, search: str | None = None):
+    """The sales orders a requisition can be raised against: only for the
+    sales chart, only those this person could open, and only orders placed
+    (not drafts or cancelled ones). Procurement does not follow the company
+    switcher."""
 
     if not can_link_sales_order(current_user, db):
         raise HTTPException(status_code=403, detail="Only the sales team raises requisitions against sales orders.")
@@ -201,12 +236,78 @@ def sales_order_options(search: str | None = None, db: Session = Depends(get_db)
     from app.models.sales_order import SalesOrder
     from app.services.sales_order_service import SalesOrderService
 
-    # Only the orders this person could open on the Sales Order list.
-    # Procurement does not follow the company switcher.
     query = SalesOrderService.visible_query(current_user, db, search=search, by_company=False)
-    rows = query.order_by(SalesOrder.id.desc()).limit(20).all()
+    return query.filter(SalesOrder.status.notin_(("DRAFT", "CANCELLED")))
+
+
+def _order_customer():
+    """Who an order is for: its organisation, else the contact's name."""
+
+    from sqlalchemy import func
+
+    from app.models.sales_order import SalesOrder
+
+    return func.coalesce(func.nullif(SalesOrder.company_name, ""), SalesOrder.customer_name)
+
+
+@router.get("/purchase-requisitions/sales-customers")
+def sales_customer_options(search: str | None = None, db: Session = Depends(get_db),
+                           current_user=Depends(get_current_user)):
+    """The customers who have placed those orders, by name."""
+
+    from sqlalchemy import func
+
+    name = _order_customer()
+    query = _linkable_orders(current_user, db).order_by(None)
+    if search and search.strip():
+        query = query.filter(name.ilike(f"%{search.strip()}%"))
+    rows = query.with_entities(name.label("name"), func.count()).group_by(name).order_by(name).limit(50).all()
+    return _ok([{"name": customer, "orders": count} for customer, count in rows if customer])
+
+
+@router.get("/purchase-requisitions/sales-orders")
+def sales_order_options(search: str | None = None, customer: str | None = None, db: Session = Depends(get_db),
+                        current_user=Depends(get_current_user)):
+    """The newest of those orders, with their products as requisition lines.
+    The number, customer, date and products only - no prices."""
+
+    from app.models.sales_order import SalesOrder
+
+    query = _linkable_orders(current_user, db, search=search)
+    if customer:
+        query = query.filter(_order_customer() == customer)
+    rows = query.order_by(None).order_by(SalesOrder.id.desc()).limit(20).all()
     return _ok([
-        {"id": r.id, "order_number": r.order_number, "customer_name": r.company_name or r.customer_name}
+        {
+            "id": r.id,
+            "order_number": r.order_number,
+            "customer_name": r.company_name or r.customer_name,
+            "order_date": iso(r.order_date),
+            "lines": requisitions.lines_from_order(r),
+        }
+        for r in rows
+    ])
+
+
+@router.get("/purchase-requisitions/products")
+def product_options(company_id: str, search: str | None = None, db: Session = Depends(get_db),
+                    current_user=Depends(get_current_user)):
+    """The catalogue for the form's product box: names, specification and
+    category only - no prices or stock."""
+
+    if not (may_raise_requisition(current_user, db) or has_permission(current_user, "procurement.manage", db)):
+        raise HTTPException(status_code=403, detail="Your role does not raise purchase requisitions.")
+    if company_id not in {c["id"] for c in masters.company_options(current_user, db)}:
+        raise HTTPException(status_code=404, detail="Company not found.")
+
+    from app.models.product_type import ProductType
+    from app.services.stock.documents import company_catalogue
+
+    rows = company_catalogue(company_id, search, limit=20)
+    names = dict(db.query(ProductType.code, ProductType.name).all())
+    return _ok([
+        {"sku": r["sku"], "name": r["name"], "specification": r["specification"],
+         "category": names.get(r["type_code"], r["type_code"]), "unit": r["unit"]}
         for r in rows
     ])
 
@@ -222,8 +323,10 @@ def vendor_options(db: Session = Depends(get_db), current_user=Depends(get_curre
 
 @router.get("/purchase-requisitions/mine")
 def my_requisitions(status: str | None = None, search: str | None = None, page: int = 1, size: int = 20,
+                    stage: str | None = None, priority: str | None = None, purchase_type: str | None = None,
                     db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    result = requisitions.list_mine(current_user, db, status=status, search=search, page=page, size=size)
+    result = requisitions.list_mine(current_user, db, status=status, search=search, page=page, size=size, stage=stage,
+                                    priority=priority, purchase_type=purchase_type)
     return {"success": True, **result}
 
 
@@ -274,6 +377,57 @@ def decide_requisition(pr_id: int, payload: Body, db: Session = Depends(get_db),
     return _ok(requisitions.serialize(pr, db, current_user), messages.get(str(payload.get("decision")).upper()))
 
 
+@router.post("/purchase-requisitions/{pr_id}/purchase/decision")
+def decide_purchase_requisition(pr_id: int, payload: Body, db: Session = Depends(get_db),
+                                current_user=Depends(get_current_user)):
+    """Approvers need no procurement permission: being on the step is it."""
+    pr = purchase_request.decide_purchase(pr_id, payload.get("decision"), payload.get("remarks"), current_user, db)
+    return _ok(requisitions.serialize(pr, db, current_user), "Decision recorded.")
+
+
+@router.get("/purchase-requisitions/{pr_id}/purchase/pdf")
+def purchase_requisition_pdf(pr_id: int, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """Downloadable by whoever may open the record."""
+    pr = requisitions.get(pr_id, db)
+    requisitions.assert_can_view(pr, current_user, db)
+    if not pr.purchase_number:
+        raise HTTPException(status_code=404, detail="No purchase requisition has been raised for this request.")
+    return Response(
+        content=purchase_pdf.render(pr, db),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{purchase_pdf.filename(pr)}"'},
+    )
+
+
+@router.get("/procurement/purchase-requisitions")
+def purchase_requisition_list(stage: str | None = None, search: str | None = None, priority: str | None = None,
+                              purchase_type: str | None = None, page: int = 1, size: int = 20,
+                              db: Session = Depends(get_db),
+                              current_user=Depends(require_permission("procurement.read"))):
+    result = purchase_request.list_purchases(current_user, db, stage=stage, search=search, priority=priority,
+                                             purchase_type=purchase_type, page=page, size=size)
+    return {"success": True, **result}
+
+
+def _direct_saved(pr: PurchaseRequisition, payload: dict, current_user: dict, db: Session) -> dict:
+    sent = "sent for approval" if payload.get("submit") else "saved as a draft"
+    return _ok(requisitions.serialize(pr, db, current_user), f"{pr.purchase_number} {sent}.")
+
+
+@router.post("/procurement/purchase-requisitions")
+def add_purchase_requisition(payload: Body, db: Session = Depends(get_db),
+                             current_user=Depends(require_permission("procurement.manage"))):
+    pr = purchase_request.save_direct(payload, current_user, db)
+    return _direct_saved(pr, payload, current_user, db)
+
+
+@router.put("/procurement/purchase-requisitions/{pr_id}")
+def change_purchase_requisition(pr_id: int, payload: Body, db: Session = Depends(get_db),
+                                current_user=Depends(require_permission("procurement.manage"))):
+    pr = purchase_request.save_direct(payload, current_user, db, pr_id=pr_id)
+    return _direct_saved(pr, payload, current_user, db)
+
+
 @router.post("/purchase-requisitions/{pr_id}/activity")
 def log_requisition_activity(pr_id: int, payload: Body, db: Session = Depends(get_db),
                              current_user=Depends(get_current_user)):
@@ -294,6 +448,14 @@ def cancel_requisition(pr_id: int, payload: Body | None = None, db: Session = De
     return _ok(requisitions.serialize(pr, db, current_user), "Requisition cancelled.")
 
 
+@router.post("/purchase-requisitions/{pr_id}/received")
+def goods_received(pr_id: int, payload: Body | None = None, db: Session = Depends(get_db),
+                   current_user=Depends(get_current_user)):
+    """The requester confirming the goods: only they may, once everything is issued."""
+    pr = requisitions.receive_goods(pr_id, (payload or {}).get("remarks"), current_user, db)
+    return _ok(requisitions.serialize(pr, db, current_user), f"Goods received. {pr.pr_number} is closed.")
+
+
 # ======================================================================
 # The procurement desk
 # ======================================================================
@@ -303,7 +465,7 @@ def procurement_meta(db: Session = Depends(get_db), current_user=Depends(require
         "procurement_statuses": list(ProcurementStatus.ALL),
         "manual_statuses": list(ProcurementStatus.MANUAL),
         "purchase_types": [{"value": k, "label": v} for k, v in PURCHASE_TYPES.items()],
-        "priorities": list(PRIORITIES),
+        "priorities": [{"value": k, "label": v} for k, v in PRIORITIES.items()],
         "quotation_statuses": list(QuotationStatus.ALL),
         "manual_quotation_statuses": list(QuotationStatus.MANUAL),
         "compliance": list(COMPLIANCE),
@@ -334,6 +496,34 @@ def procurement_queue(
         "sales_order_number": sales_order_number, "required_from": required_from, "required_to": required_to,
     }
     return {"success": True, **desk.queue(db, filters, page=page, size=size)}
+
+
+@router.post("/procurement/requisitions/{pr_id}/allocation")
+def allocate_stock(pr_id: int, payload: Body, db: Session = Depends(get_db),
+                   current_user=Depends(require_permission("procurement.manage"))):
+    pr = purchase_request.allocate(pr_id, payload, current_user, db)
+    return _ok(requisitions.serialize(pr, db, current_user), "Allocation saved.")
+
+
+@router.post("/procurement/requisitions/{pr_id}/purchase")
+def raise_purchase_requisition(pr_id: int, db: Session = Depends(get_db),
+                               current_user=Depends(require_permission("procurement.manage"))):
+    pr = purchase_request.raise_purchase(pr_id, current_user, db)
+    return _ok(requisitions.serialize(pr, db, current_user), f"{pr.purchase_number} raised.")
+
+
+@router.put("/procurement/requisitions/{pr_id}/purchase")
+def save_purchase_requisition(pr_id: int, payload: Body, db: Session = Depends(get_db),
+                              current_user=Depends(require_permission("procurement.manage"))):
+    pr = purchase_request.save_purchase(pr_id, payload, current_user, db)
+    return _ok(requisitions.serialize(pr, db, current_user), "Saved.")
+
+
+@router.post("/procurement/requisitions/{pr_id}/purchase/submit")
+def submit_purchase_requisition(pr_id: int, payload: dict | None = None, db: Session = Depends(get_db),
+                                current_user=Depends(require_permission("procurement.manage"))):
+    pr = purchase_request.submit_purchase(pr_id, current_user, db, remarks=(payload or {}).get("remarks"))
+    return _ok(requisitions.serialize(pr, db, current_user), "Purchase requisition sent for approval.")
 
 
 @router.get("/procurement/analytics")

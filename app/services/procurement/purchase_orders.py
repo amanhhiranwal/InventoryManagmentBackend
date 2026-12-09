@@ -438,6 +438,7 @@ def create(payload: dict, current_user: dict, db: Session, *, commit: bool = Tru
         raise HTTPException(status_code=409, detail="A PO is raised only for an approved requisition.")
     if pr.procurement_status in (ProcurementStatus.CANCELLED, ProcurementStatus.ON_HOLD):
         raise HTTPException(status_code=409, detail="This requisition is on hold or cancelled.")
+    requisitions.assert_purchase_approved(pr)
 
     if not quotation.is_latest:
         raise HTTPException(status_code=409, detail="Raise the PO from the latest version of the quotation.")
@@ -488,7 +489,9 @@ def create(payload: dict, current_user: dict, db: Session, *, commit: bool = Tru
         vendor_reference=quotation.vendor_reference,
         quotation_version=quotation.version_label,
         bill_to=text(payload.get("bill_to"), 600) or _bill_to(db),
-        ship_to=text(payload.get("ship_to"), 600) or pr.delivery_location or _bill_to(db),
+        ship_to=(text(payload.get("ship_to"), 600)
+                 or "\n".join(p for p in (pr.delivery_location, pr.delivery_address) if p)[:600]
+                 or _bill_to(db)),
         payment_terms=(terms or {}).get("payment_terms") or quotation.payment_terms or vendor.payment_terms,
         delivery_terms=text(payload.get("delivery_terms"), 300) or quotation.delivery_terms,
         freight_terms=(
@@ -1310,18 +1313,11 @@ def form_meta(current_user: dict, db: Session) -> dict:
     with its Bill To and active warehouses to ship to, and the standard terms."""
 
     from app.models.company import Company
-    from app.models.location import Location
 
     require(current_user, "purchase_order.manage", db)
     allowed = [c["id"] for c in masters.company_options(current_user, db)]
     companies = db.query(Company).filter(Company.id.in_(allowed or ["00000000-0000-0000-0000-000000000000"])).all()
-    stores = (
-        db.query(Location)
-        .filter(Location.company_id.in_([c.id for c in companies] or [None]), Location.is_active.is_(True),
-                Location.location_type == "WAREHOUSE")
-        .order_by(Location.location_name)
-        .all()
-    )
+    stores = masters.warehouses_of([c.id for c in companies], db)
     return {
         "companies": [
             {
@@ -1330,8 +1326,7 @@ def form_meta(current_user: dict, db: Session) -> dict:
                 "bill_to": _company_bill_to(c),
                 "warehouses": [
                     {"id": str(w.id), "name": w.location_name,
-                     "address": "\n".join(p for p in (w.location_name, w.address_line_1, w.address_line_2,
-                                                      " ".join(x for x in (w.city, w.state, w.postal_code) if x)) if p)}
+                     "address": "\n".join(p for p in (w.location_name, masters.warehouse_address(w)) if p)}
                     for w in stores if w.company_id == c.id
                 ],
             }
@@ -1450,7 +1445,9 @@ def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrd
         "required_by": expected.isoformat(),
         "company_id": company_id,
         "department_id": payload.get("department_id"),
+        "purchase_type_other": payload.get("purchase_type_other"),
         "delivery_location": ship_to.splitlines()[0][:300],
+        "delivery_address": ship_to,
         "purpose": text(payload.get("purpose")) or f"Purchase order to {vendor.name}",
         "remarks": text(payload.get("remarks")),
         "items": pr_lines,
@@ -1529,6 +1526,7 @@ def _my_requisition(pr_id, current_user: dict, db: Session, *, lock: bool = Fals
         raise HTTPException(status_code=409, detail=f"{pr.pr_number} is not approved yet.")
     if pr.procurement_status in _OPEN_FOR_PO_BLOCKED:
         raise HTTPException(status_code=409, detail=f"{pr.pr_number} is {pr.procurement_status.replace('_', ' ').lower()}.")
+    requisitions.assert_purchase_approved(pr)
     return pr
 
 
@@ -1539,6 +1537,15 @@ def _latest_quotation(pr_id: int, vendor_id: int, db: Session) -> VendorQuotatio
                 VendorQuotation.is_latest.is_(True), VendorQuotation.status != QuotationStatus.REJECTED)
         .first()
     )
+
+
+def _still_to_order(pr: PurchaseRequisition, db: Session) -> list[tuple]:
+    """(line, quantity) for what neither a live PO nor the stores cover."""
+
+    ordered = ordered_quantities(pr.id, db)
+    issued = issued_quantities(pr.id, db)
+    open_items = ((i, round(needed(i) - ordered.get(i.id, 0.0) - issued.get(i.id, 0.0), 3)) for i in pr.items)
+    return [(item, quantity) for item, quantity in open_items if quantity > 0]
 
 
 def requisition_options(current_user: dict, db: Session) -> list[dict]:
@@ -1580,7 +1587,12 @@ def requisition_prefill(pr_id, current_user: dict, db: Session) -> dict:
     require(current_user, "purchase_order.manage", db)
     require(current_user, "procurement.manage", db)
     pr = _my_requisition(pr_id, current_user, db)
-    taken = ordered_items(pr.id, db)
+    open_items = _still_to_order(pr, db)
+    # A purchase requisition gives each line its delivery address.
+    places = {(i.delivery_location, i.delivery_address) for i, _ in open_items if i.delivery_address}
+    location, address = pr.delivery_location, pr.delivery_address
+    if not address and len(places) == 1:
+        location, address = next(iter(places))
     quotations = (
         db.query(VendorQuotation)
         .filter(VendorQuotation.requisition_id == pr.id, VendorQuotation.is_latest.is_(True),
@@ -1594,17 +1606,19 @@ def requisition_prefill(pr_id, current_user: dict, db: Session) -> dict:
         "department_id": pr.department_id,
         "purchase_type": pr.purchase_type,
         "required_by": iso(pr.required_by),
-        "delivery_location": pr.delivery_location,
+        "delivery_location": location,
+        "delivery_address": address,
+        "purchase_type_other": pr.purchase_type_other,
         "purpose": pr.purpose,
         "preferred_vendor_id": pr.preferred_vendor_id,
         "items": [
             {
                 "id": i.id, "product_name": i.product_name, "sku": i.sku,
                 "hsn": _hsn_for_sku(i.sku) if i.sku else None, "uom": i.uom or "Nos",
-                "quantity": i.approved_quantity if i.approved_quantity is not None else i.quantity,
+                "quantity": quantity,
                 "est_unit_price": i.est_unit_price, "tax_percent": i.tax_percent,
             }
-            for i in pr.items if i.id not in taken
+            for i, quantity in open_items
         ],
         "quotations": [
             {
@@ -1640,6 +1654,7 @@ def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str,
 
     items = {i.id: i for i in pr.items}
     taken = ordered_items(pr.id, db)
+    open_quantities = {item.id: quantity for item, quantity in _still_to_order(pr, db)}
     chosen, priced = [], []
     for number, raw in enumerate(raw_lines, start=1):
         try:
@@ -1662,14 +1677,15 @@ def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str,
     if quotation is None or expired is not None:
         lines = []
         for number, (item, raw) in enumerate(priced, start=1):
-            limit = item.approved_quantity if item.approved_quantity is not None else item.quantity
+            limit = open_quantities.get(item.id, 0.0)
             try:
                 quantity = float(raw.get("quantity"))
             except (TypeError, ValueError):
                 raise HTTPException(status_code=400, detail=f"Line {number} needs a quantity.")
-            if limit and quantity > limit:
-                raise HTTPException(status_code=400,
-                                    detail=f"Line {number}: {pr.pr_number} asks for {limit:g} {item.uom or ''}, not {quantity:g}.")
+            if quantity > limit + 1e-9:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Line {number}: {pr.pr_number} has {limit:g} {item.uom or ''} still to order, not {quantity:g}.")
             if raw.get("unit_rate") in (None, ""):
                 raise HTTPException(status_code=400, detail=f"Line {number} needs a rate.")
             try:

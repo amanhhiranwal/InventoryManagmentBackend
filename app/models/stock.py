@@ -22,6 +22,7 @@ from datetime import datetime
 from sqlalchemy import (
     JSON,
     BigInteger,
+    Boolean,
     CheckConstraint,
     Column,
     Date,
@@ -143,6 +144,9 @@ class StockDocument(Base):
     grn_id = Column(Integer, ForeignKey("goods_receipt.id", ondelete="RESTRICT"), nullable=True, index=True)
     #: A department issue: the purchase requisition it fills from stock.
     requisition_id = Column(Integer, ForeignKey("purchase_requisition.id", ondelete="RESTRICT"), nullable=True, index=True)
+    #: The quantities on its lines are already held in the store (stock
+    #: allocated to a requisition): posting uses the hold, rejecting frees it.
+    holds_reservation = Column(Boolean, nullable=True, default=False)
     remarks = Column(Text, nullable=True)
     created_by = Column(UUID(as_uuid=True), nullable=True)
     created_by_name = Column(String(200), nullable=True)

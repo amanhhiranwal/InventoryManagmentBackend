@@ -15,27 +15,35 @@ their own need-to-buy, so it goes straight to the desk without a manager's
 approval.
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.procurement import (
+    PRE_REQUISITION_TYPES,
     PRIORITIES,
+    PRIORITY_LABELS,
+    PURCHASE_STAGE,
     PURCHASE_TYPES,
     ApprovalStep,
     PRStatus,
     ProcurementStatus,
+    PurchaseStatus,
 )
 from app.core.timezone import iso
 from app.models.procurement import (
     Department,
+    Project,
     PurchaseRequisition,
     PurchaseRequisitionApproval,
     PurchaseRequisitionItem,
     Vendor,
 )
+from app.models.user import User
+from app.services.company_scope_service import CompanyScopeService
 from app.services.procurement import approval_chain, masters
 from app.services.procurement.common import (
     activity_rows,
@@ -61,8 +69,51 @@ from app.services.procurement.common import (
 MODULE = "purchase_requisition"
 
 
+def assert_purchase_approved(pr: PurchaseRequisition) -> None:
+    """Once a purchase requisition has been raised, nothing is ordered
+    until it is approved."""
+
+    if pr.purchase_number and pr.purchase_status != PurchaseStatus.APPROVED:
+        waiting = "waiting for approval" if pr.purchase_status == PurchaseStatus.PENDING_APPROVAL else "not approved"
+        raise HTTPException(status_code=409, detail=f"{pr.purchase_number} is {waiting}. A purchase order can be raised once it is approved.")
+
+
 def link(pr: PurchaseRequisition) -> str:
     return f"/procurement/requisitions/{pr.id}"
+
+
+def type_label(pr: PurchaseRequisition) -> str:
+    """The purchase type in words; "Others" says which other."""
+
+    if pr.purchase_type == "OTHER" and pr.purchase_type_other:
+        return f"Others: {pr.purchase_type_other}"
+    return PURCHASE_TYPES.get(pr.purchase_type, pr.purchase_type)
+
+
+def lines_from_order(order) -> list[dict]:
+    """A sales order's products as requisition lines: what is to be bought
+    for it. Prices stay behind - a requisition carries none."""
+
+    lines = []
+    for raw in order.items or []:
+        if not isinstance(raw, dict):
+            continue
+        name = text(raw.get("product") or raw.get("description") or raw.get("item"), 300)
+        if not name:
+            continue
+        quantity = raw.get("quantity_case")
+        if quantity is None:
+            quantity = raw.get("qty")
+        note = text(raw.get("description"))
+        lines.append({
+            "product_name": name,
+            "sku": text(raw.get("sku"), 100) or "",
+            "model": text(raw.get("model"), 150) or "",
+            "specification": note if note and note != name else "",
+            "uom": text(raw.get("uom") or raw.get("unit"), 30) or "Nos",
+            "quantity": quantity,
+        })
+    return lines
 
 
 # ----------------------------------------------------------------------
@@ -137,6 +188,48 @@ def assert_can_view(pr: PurchaseRequisition, current_user: dict, db: Session) ->
     raise HTTPException(status_code=403, detail="This requisition is not yours to see.")
 
 
+def stage_of(pr: PurchaseRequisition) -> str:
+    """Where the request stands, as the list's tabs sort it. Kept in step
+    with ``_stage_filters``."""
+
+    if pr.status in PRStatus.EDITABLE:
+        return "DRAFT"
+    if pr.status == PRStatus.PENDING_APPROVAL or pr.purchase_status == PurchaseStatus.PENDING_APPROVAL:
+        return "PENDING"
+    if pr.status != PRStatus.APPROVED:
+        return pr.status
+    if pr.procurement_status == ProcurementStatus.CANCELLED:
+        return "CANCELLED"
+    # A request that went through stock allocation closes when its requester
+    # confirms the goods; older ones close with procurement.
+    if pr.procurement_status in (ProcurementStatus.PO_GENERATED, ProcurementStatus.COMPLETED) and (
+            pr.allocated_at is None or pr.goods_received_at is not None):
+        return "COMPLETED"
+    untouched = (ProcurementStatus.AWAITING, ProcurementStatus.ASSIGNED, None)
+    if pr.allocated_at is None and pr.purchase_number is None and pr.procurement_status in untouched:
+        return "NEW"
+    return "APPROVED"
+
+
+def _stage_filters() -> dict:
+    """The list tabs as SQL, matching ``stage_of``."""
+
+    P = PurchaseRequisition
+    settled = (P.status == PRStatus.APPROVED) & or_(
+        P.purchase_status.is_(None), P.purchase_status != PurchaseStatus.PENDING_APPROVAL)
+    return {
+        "NEW": settled & P.allocated_at.is_(None) & P.purchase_number.is_(None) & or_(
+            P.procurement_status.is_(None),
+            P.procurement_status.in_((ProcurementStatus.AWAITING, ProcurementStatus.ASSIGNED))),
+        "DRAFT": P.status.in_(PRStatus.EDITABLE),
+        "PENDING": or_(P.status == PRStatus.PENDING_APPROVAL,
+                       (P.status == PRStatus.APPROVED) & (P.purchase_status == PurchaseStatus.PENDING_APPROVAL)),
+        "COMPLETED": settled & P.procurement_status.in_(
+            (ProcurementStatus.PO_GENERATED, ProcurementStatus.COMPLETED)) & or_(
+            P.allocated_at.is_(None), P.goods_received_at.isnot(None)),
+    }
+
+
 def serialize_item(item: PurchaseRequisitionItem) -> dict:
     return {
         "id": item.id,
@@ -161,6 +254,21 @@ def serialize_item(item: PurchaseRequisitionItem) -> dict:
         "rfq_vendor_ids": item.rfq_vendor_ids or [],
         "remarks": item.remarks,
         "attachments": item.attachments or [],
+        "delivery_location_id": str(item.delivery_location_id) if item.delivery_location_id else None,
+        "delivery_location": item.delivery_location,
+        "delivery_address": item.delivery_address,
+    }
+
+
+def serialize_project(project: Project | None) -> dict | None:
+    if project is None:
+        return None
+    return {
+        "id": project.id,
+        "project_code": project.project_code,
+        "name": project.name,
+        "budget": project.budget,
+        "created_at": iso(project.created_at),
     }
 
 
@@ -170,6 +278,7 @@ def serialize_step(step: PurchaseRequisitionApproval, db: Session) -> dict:
     names = [] if step.approver_label else names_for(step.approver_ids, db)
     return {
         "id": step.id,
+        "stage": step.stage,
         "round": step.round,
         "level": step.level,
         "step": step.step,
@@ -193,19 +302,25 @@ _UNSET = object()
 
 
 def serialize(pr: PurchaseRequisition, db: Session, current_user: dict | None = None, *, full: bool = True,
-              step=_UNSET, item_count: int | None = None) -> dict:
+              step=_UNSET, item_count: int | None = None, requester=_UNSET) -> dict:
     """One requisition. A list passes ``step`` and ``item_count`` already
     looked up for the whole page (serialize_many), so a row costs no
     queries of its own."""
 
+    from app.services.procurement import purchase_request
+
     if step is _UNSET:
-        step = pending_step(pr, db)
+        step = pending_step(pr, db) or purchase_request.pending_step(pr, db)
+    if requester is _UNSET:
+        requester = user_row(pr.requested_by, db)
     data = {
         "id": pr.id,
         "pr_number": pr.pr_number,
         "pr_date": iso(pr.pr_date),
         "requested_by": str(pr.requested_by),
         "requester_name": pr.requester_name,
+        "requester_email": requester.email if requester else None,
+        "requester_location": requester.location if requester else None,
         "employee_id": pr.employee_id,
         "designation": pr.designation,
         "department_id": pr.department_id,
@@ -217,8 +332,10 @@ def serialize(pr: PurchaseRequisition, db: Session, current_user: dict | None = 
         "reporting_manager_id": str(pr.reporting_manager_id) if pr.reporting_manager_id else None,
         "reporting_manager_name": pr.reporting_manager_name,
         "purchase_type": pr.purchase_type,
-        "purchase_type_label": PURCHASE_TYPES.get(pr.purchase_type, pr.purchase_type),
+        "purchase_type_other": pr.purchase_type_other,
+        "purchase_type_label": type_label(pr),
         "priority": pr.priority,
+        "priority_label": PRIORITY_LABELS.get(pr.priority, pr.priority),
         "required_by": pr.required_by.isoformat() if pr.required_by else None,
         "currency": pr.currency,
         "sales_order_id": pr.sales_order_id,
@@ -227,6 +344,8 @@ def serialize(pr: PurchaseRequisition, db: Session, current_user: dict | None = 
         "project_code": pr.project_code,
         "linked_record": pr.linked_record,
         "delivery_location": pr.delivery_location,
+        "delivery_location_id": str(pr.delivery_location_id) if pr.delivery_location_id else None,
+        "delivery_address": pr.delivery_address,
         "purpose": pr.purpose,
         "remarks": pr.remarks,
         "budget_code": pr.budget_code,
@@ -240,6 +359,19 @@ def serialize(pr: PurchaseRequisition, db: Session, current_user: dict | None = 
         "attachments": pr.attachments or [],
         "estimated_total": pr.estimated_total,
         "status": pr.status,
+        "stage": stage_of(pr),
+        "project_id": pr.project_id,
+        "allocated_at": iso(pr.allocated_at),
+        "goods_received_at": iso(pr.goods_received_at),
+        "goods_received_name": pr.goods_received_name,
+        "purchase_number": pr.purchase_number,
+        "purchase_status": pr.purchase_status,
+        "purchase_stage": purchase_request.stage_of(pr),
+        "direct": purchase_request.is_direct(pr),
+        "purchase_raised_name": pr.purchase_raised_name,
+        "purchase_raised_at": iso(pr.purchase_raised_at),
+        "purchase_submitted_at": iso(pr.purchase_submitted_at),
+        "purchase_approved_at": iso(pr.purchase_approved_at),
         "approval_round": pr.approval_round,
         "current_level": pr.current_level,
         "submitted_at": iso(pr.submitted_at),
@@ -259,10 +391,22 @@ def serialize(pr: PurchaseRequisition, db: Session, current_user: dict | None = 
         mine = str(current_user.get("user_id") or "") == str(pr.requested_by)
         data["can_edit"] = mine and pr.status in PRStatus.EDITABLE
         data["can_cancel"] = mine and pr.status in (*PRStatus.EDITABLE, PRStatus.PENDING_APPROVAL)
-        data["can_decide"] = may_decide(step, pr, current_user)
+        data["can_decide"] = step is not None and step.stage != PURCHASE_STAGE and may_decide(step, pr, current_user)
+        data["is_requester"] = mine
+        data["can_receive"] = mine and awaiting_receipt(pr)
+        if full:
+            data.update(purchase_request.permissions(pr, current_user, db))
 
     if full:
+        # Requisitions raised before the cost centre followed the
+        # department have none stored: read it from the department.
+        if not pr.cost_center_code and pr.department_id:
+            department = db.query(Department).filter(Department.id == pr.department_id).first()
+            data["cost_center_code"] = _cost_center(department)
         data["items"] = [serialize_item(i) for i in pr.items or []]
+        project = db.query(Project).filter(Project.id == pr.project_id).first() if pr.project_id else None
+        data["project"] = serialize_project(project)
+        data.update(purchase_request.summary(pr, db, data["items"], project))
         # The vendors asked to quote, by name, in one lookup for all lines.
         asked = {v for i in pr.items or [] for v in (i.rfq_vendor_ids or [])}
         if asked:
@@ -300,8 +444,20 @@ def serialize_many(prs: list[PurchaseRequisition], db: Session, current_user: di
         .filter(PurchaseRequisitionItem.requisition_id.in_(ids))
         .group_by(PurchaseRequisitionItem.requisition_id).all()
     )
+    purchase_waiting = {pr.id: pr.approval_round for pr in prs
+                        if pr.purchase_status == PurchaseStatus.PENDING_APPROVAL}
+    if purchase_waiting:
+        for row in db.query(PurchaseRequisitionApproval).filter(
+            PurchaseRequisitionApproval.requisition_id.in_(list(purchase_waiting)),
+            PurchaseRequisitionApproval.stage == PURCHASE_STAGE,
+            PurchaseRequisitionApproval.decision == "PENDING",
+        ).all():
+            if purchase_waiting.get(row.requisition_id) == row.round:
+                steps[row.requisition_id] = row
+    people = {u.id: u for u in db.query(User).filter(User.id.in_([pr.requested_by for pr in prs])).all()}
     return [
-        serialize(pr, db, current_user, full=False, step=steps.get(pr.id), item_count=counts.get(pr.id, 0))
+        serialize(pr, db, current_user, full=False, step=steps.get(pr.id), item_count=counts.get(pr.id, 0),
+                  requester=people.get(pr.requested_by))
         for pr in prs
     ]
 
@@ -334,6 +490,57 @@ def _number(value, field: str, *, positive: bool = False, allow_none: bool = Tru
     return number
 
 
+def _cost_center(department: Department | None) -> str | None:
+    return (department.code or department.name)[:60] if department else None
+
+
+def _apply_delivery(pr: PurchaseRequisition, payload: dict, current_user: dict, db: Session) -> None:
+    """Where it goes, and so which company it is for.
+
+    A warehouse is looked up here, so its name and its company come from the
+    record rather than from what was sent. For anywhere else the company is
+    the form's choice, else the one picked at the top, else the only one.
+    """
+
+    stores = {w["id"]: w for w in masters.delivery_warehouses(current_user, db)}
+    store_id = text(payload.get("delivery_location_id"), 60)
+    if store_id and store_id not in stores:
+        raise HTTPException(status_code=400, detail="Choose a delivery warehouse from the list.")
+    store = stores.get(store_id)
+
+    pr.delivery_location_id = UUID(store_id) if store else None
+    pr.delivery_location = store["name"] if store else text(payload.get("delivery_location"), 300)
+    pr.delivery_address = text(payload.get("delivery_address"), 600) or (store["address"][:600] if store else None)
+
+    if store:
+        _set_company(pr, store["company_id"], current_user, db)
+    else:
+        _apply_company(pr, payload.get("company_id"), current_user, db)
+
+
+def _apply_company(pr: PurchaseRequisition, chosen, current_user: dict, db: Session) -> None:
+    """The company it is for: the form's choice, else the one picked at the
+    top, else the only one."""
+
+    options = {c["id"] for c in masters.company_options(current_user, db)}
+    company_id = text(chosen, 60)
+    if company_id and company_id not in options:
+        raise HTTPException(status_code=400, detail="Choose one of your companies.")
+    if not company_id:
+        picked = CompanyScopeService.active_company(current_user, db)
+        if picked in options:
+            company_id = picked
+        elif len(options) == 1:
+            company_id = next(iter(options))
+    _set_company(pr, company_id, current_user, db)
+
+
+def _set_company(pr: PurchaseRequisition, company_id: str | None, current_user: dict, db: Session) -> None:
+    names = {c["id"]: c["name"] for c in masters.company_options(current_user, db)}
+    pr.company_id = company_id or None
+    pr.company_name = names.get(company_id) if company_id else None
+
+
 def _apply(pr: PurchaseRequisition, payload: dict, current_user: dict, db: Session, *, priced: bool = False) -> None:
     """The requester's fields and lines, written onto the PR.
 
@@ -341,15 +548,25 @@ def _apply(pr: PurchaseRequisition, payload: dict, current_user: dict, db: Sessi
     requester says what is needed, and any price they send is ignored.
     """
 
-    purchase_type = (text(payload.get("purchase_type")) or "").upper() or pr.purchase_type or "OTHER"
-    if purchase_type not in PURCHASE_TYPES:
+    sent = (text(payload.get("purchase_type")) or "").upper()
+    if sent and sent not in PURCHASE_TYPES:
         raise HTTPException(status_code=400, detail="Choose a purchase type from the list.")
+    # ``priced`` is procurement raising its own; anything else is an
+    # employee's pre-requisition, which has the three types. A draft of one
+    # may be saved before its type is chosen: sending it asks for it.
+    if priced:
+        purchase_type = sent or pr.purchase_type or "OTHER"
+    elif sent and sent not in PRE_REQUISITION_TYPES:
+        raise HTTPException(status_code=400, detail="Requisition type is Stock, Project or Production.")
+    else:
+        purchase_type = sent or (pr.purchase_type if pr.purchase_type in PRE_REQUISITION_TYPES else "")
 
     priority = (text(payload.get("priority")) or "NORMAL").upper()
     if priority not in PRIORITIES:
-        raise HTTPException(status_code=400, detail="Priority is Low, Normal, High or Urgent.")
+        raise HTTPException(status_code=400, detail="Priority is Low, Medium or High.")
 
     pr.purchase_type = purchase_type
+    pr.purchase_type_other = text(payload.get("purchase_type_other"), 150) if purchase_type == "OTHER" else None
     pr.priority = priority
     pr.required_by = _date(payload.get("required_by"), "Required by date")
     pr.currency = (text(payload.get("currency"), 10) or "INR").upper()
@@ -364,17 +581,7 @@ def _apply(pr: PurchaseRequisition, payload: dict, current_user: dict, db: Sessi
             raise HTTPException(status_code=400, detail="That department does not exist.")
     pr.department_id = department.id if department else None
     pr.department_name = department.name if department else text(payload.get("department_name"), 150)
-
-    # The cost centre is the company it is for: one of the caller's own,
-    # filled in when they have only one.
-    options = {c["id"]: c["name"] for c in masters.company_options(current_user, db)}
-    company_id = text(payload.get("company_id"), 60)
-    if not company_id and len(options) == 1:
-        company_id = next(iter(options))
-    if company_id and company_id not in options:
-        raise HTTPException(status_code=400, detail="Choose one of your companies as the cost centre.")
-    pr.company_id = company_id or None
-    pr.company_name = options.get(company_id) if company_id else None
+    pr.cost_center_code = _cost_center(department)
 
     if purchase_type == "SALES_ORDER" and not can_link_sales_order(current_user, db):
         raise HTTPException(
@@ -407,7 +614,18 @@ def _apply(pr: PurchaseRequisition, payload: dict, current_user: dict, db: Sessi
 
     pr.project_code = text(payload.get("project_code"), 100)
     pr.linked_record = text(payload.get("linked_record"), 200)
-    pr.delivery_location = text(payload.get("delivery_location"), 300)
+    # A pre-requisition names the company it is for; delivery is settled on
+    # the purchase requisition. Procurement's own forms send both.
+    if priced or any(k in payload for k in ("delivery_location_id", "delivery_location", "delivery_address")):
+        _apply_delivery(pr, payload, current_user, db)
+    else:
+        _apply_company(pr, payload.get("company_id"), current_user, db)
+
+    pr.project_id = None
+    if purchase_type == "PROJECT" and payload.get("project_id"):
+        project = masters.project_for(payload["project_id"], pr.company_id, db)
+        pr.project_id = project.id
+        pr.project_code = project.project_code
     pr.purpose = text(payload.get("purpose"))
     pr.remarks = text(payload.get("remarks"))
     # The budget is the manager's to record when approving, and vendors are
@@ -475,8 +693,12 @@ def _apply(pr: PurchaseRequisition, payload: dict, current_user: dict, db: Sessi
     pr.estimated_total = money(total)
 
 
-def _assert_complete(pr: PurchaseRequisition, db: Session, current_user: dict) -> None:
-    """Everything the form marks required, checked again on the server."""
+def assert_complete(pr: PurchaseRequisition, db: Session, current_user: dict, *, direct: bool = False,
+                    purchase: bool = False) -> None:
+    """Everything the form marks required, checked again on the server. A
+    pre-requisition, a purchase requisition of procurement's own
+    (``purchase``) and a requisition procurement raises with its delivery and
+    reason (``direct``, also a direct PO) ask for different things."""
 
     problems = []
 
@@ -495,19 +717,29 @@ def _assert_complete(pr: PurchaseRequisition, db: Session, current_user: dict) -
     elif pr.required_by < (pr.pr_date.date() if pr.pr_date else today()):
         problems.append("The required by date cannot be before the date the PR was raised.")
 
-    if not pr.purpose:
-        problems.append("Say why this is needed - the business justification.")
-    if not pr.delivery_location:
-        problems.append("Enter the delivery location.")
-    if pr.purchase_type == "SALES_ORDER" and not pr.sales_order_id:
-        problems.append("Pick the sales order this purchase is for.")
+    if direct or purchase:
+        if pr.purchase_type == "OTHER" and not pr.purchase_type_other:
+            problems.append("Specify the purchase type.")
+        if pr.purchase_type == "SALES_ORDER" and not pr.sales_order_id:
+            problems.append("Pick the sales order this purchase is for.")
+    elif pr.purchase_type not in PRE_REQUISITION_TYPES:
+        problems.append("Requisition type is Stock, Project or Production.")
+    if direct:
+        if not pr.purpose:
+            problems.append("Say why this is needed - the business justification.")
+        if not pr.delivery_location:
+            problems.append("Enter the delivery location.")
+        if not pr.delivery_address:
+            problems.append("Enter the complete delivery address.")
+    elif pr.purchase_type == "PROJECT" and not pr.project_id:
+        problems.append("Select the project.")
 
     # Only asked for once the masters exist, so a fresh install can raise PRs.
     if not pr.department_id and db.query(Department.id).filter(Department.is_active.is_(True)).first():
         problems.append("Choose the department.")
     # Someone with no company on their profile has none to choose.
     if not pr.company_id and masters.company_options(current_user, db):
-        problems.append("Choose the cost centre (company).")
+        problems.append("Choose the company this purchase is for.")
 
     if pr.preferred_vendor_name and not pr.preferred_vendor_reason:
         problems.append("Say why the preferred vendor is preferred.")
@@ -525,7 +757,7 @@ def _assert_may_raise(current_user: dict, db: Session) -> None:
         raise HTTPException(
             status_code=403,
             detail="Your role may not raise purchase requisitions. Ask a super admin to tick "
-                   "My Requisitions for your role on Roles & Access.",
+                   "Pre-Requisitions for your role on Roles & Access.",
         )
 
 
@@ -541,7 +773,7 @@ def create(payload: dict, current_user: dict, db: Session) -> PurchaseRequisitio
     manager = user_row(me.reports_to_id, db) if me.reports_to_id else None
 
     pr = PurchaseRequisition(
-        pr_number=next_reference(db, PurchaseRequisition, "pr_number", "PR"),
+        pr_number=next_reference(db, PurchaseRequisition, "pr_number", "RE"),
         requested_by=me.id,
         requester_name=full_name(me),
         employee_id=me.employee_id,
@@ -556,7 +788,7 @@ def create(payload: dict, current_user: dict, db: Session) -> PurchaseRequisitio
     # Submitting straight away: check it first, so a refusal saves nothing.
     # Otherwise the draft stays behind and the corrected retry makes a second.
     if payload.get("submit"):
-        _assert_complete(pr, db, current_user)
+        assert_complete(pr, db, current_user)
     db.flush()
 
     log(db, current_user, entity_type="requisition", entity_id=pr.id, requisition_id=pr.id,
@@ -567,6 +799,37 @@ def create(payload: dict, current_user: dict, db: Session) -> PurchaseRequisitio
     if payload.get("submit"):
         return submit(pr.id, current_user, db)
     return pr
+
+
+def approved_record(pr_number: str, requester, current_user: dict, db: Session) -> PurchaseRequisition:
+    """A requisition procurement raises itself: no manager to confirm the
+    need, and already assigned to whoever is raising it."""
+
+    manager = user_row(requester.reports_to_id, db) if requester.reports_to_id else None
+    now = datetime.utcnow()
+    who, name = actor(current_user, db)
+    return PurchaseRequisition(
+        pr_number=pr_number,
+        requested_by=requester.id,
+        requester_name=full_name(requester),
+        employee_id=requester.employee_id,
+        designation=requester.roles[0].role_name if requester.roles else None,
+        reporting_manager_id=manager.id if manager else None,
+        reporting_manager_name=full_name(manager) or None,
+        status=PRStatus.APPROVED,
+        submitted_at=now,
+        approved_at=now,
+        procurement_status=ProcurementStatus.ASSIGNED,
+        procurement_since=now,
+        assigned_to=who,
+        assigned_name=name,
+    )
+
+
+def apply_priced(pr: PurchaseRequisition, payload: dict, current_user: dict, db: Session) -> None:
+    """Procurement's own fields and priced lines, written onto the record."""
+
+    _apply(pr, payload, current_user, db, priced=True)
 
 
 def create_direct(payload: dict, current_user: dict, db: Session, *, commit: bool = True) -> PurchaseRequisition:
@@ -609,28 +872,11 @@ def create_direct(payload: dict, current_user: dict, db: Session, *, commit: boo
         if unusable:
             raise HTTPException(status_code=409, detail=f"Not approved or active: {', '.join(sorted(unusable))}.")
 
-    manager = user_row(requester.reports_to_id, db) if requester.reports_to_id else None
-    now = datetime.utcnow()
-    who, name = actor(current_user, db)
-    pr = PurchaseRequisition(
-        pr_number=next_reference(db, PurchaseRequisition, "pr_number", "PR"),
-        requested_by=requester.id,
-        requester_name=full_name(requester),
-        employee_id=requester.employee_id,
-        designation=requester.roles[0].role_name if requester.roles else None,
-        reporting_manager_id=manager.id if manager else None,
-        reporting_manager_name=full_name(manager) or None,
-        status=PRStatus.APPROVED,
-        submitted_at=now,
-        approved_at=now,
-        procurement_status=ProcurementStatus.ASSIGNED,
-        procurement_since=now,
-        assigned_to=who,
-        assigned_name=name,
-    )
+    pr = approved_record(next_reference(db, PurchaseRequisition, "pr_number", "PR"), requester, current_user, db)
+    name = pr.assigned_name
     db.add(pr)
     _apply(pr, payload, current_user, db, priced=True)
-    _assert_complete(pr, db, current_user)
+    assert_complete(pr, db, current_user, direct=True)
     db.flush()
 
     on_behalf = requester.id != me.id
@@ -719,7 +965,7 @@ def submit(pr_id: int, current_user: dict, db: Session) -> PurchaseRequisition:
     if pr.status not in PRStatus.EDITABLE:
         raise HTTPException(status_code=409, detail="This requisition has already been submitted.")
 
-    _assert_complete(pr, db, current_user)
+    assert_complete(pr, db, current_user)
 
     resubmission = pr.status == PRStatus.RETURNED
     pr.approval_round = (pr.approval_round or 0) + 1
@@ -840,7 +1086,7 @@ def decide(pr_id: int, decision: str, remarks: str | None, current_user: dict, d
                    action="Approved PR Received",
                    message=f"{pr.pr_number} from {pr.requester_name} ({pr.department_name or '-'}) "
                            f"is approved and waiting for procurement.",
-                   link=f"/procurement/desk/{pr.id}", current_user=current_user)
+                   link=link(pr), current_user=current_user)
     else:
         step.decision = "REJECTED" if decision == "REJECT" else "RETURNED"
         pr.status = PRStatus.REJECTED if decision == "REJECT" else PRStatus.RETURNED
@@ -861,6 +1107,45 @@ def decide(pr_id: int, decision: str, remarks: str | None, current_user: dict, d
         notify(db, [str(pr.requested_by)], module=MODULE, entity_id=pr.id, action=action,
                message=f"{pr.pr_number}: {remarks}", link=link(pr), current_user=current_user)
 
+    db.commit()
+    db.refresh(pr)
+    return pr
+
+
+def awaiting_receipt(pr: PurchaseRequisition) -> bool:
+    """Procurement has finished - everything issued or delivered - and the
+    requester has yet to say they have the goods."""
+
+    return (pr.status == PRStatus.APPROVED and pr.allocated_at is not None and pr.goods_received_at is None
+            and pr.procurement_status == ProcurementStatus.COMPLETED)
+
+
+def receive_goods(pr_id: int, remarks: str | None, current_user: dict, db: Session) -> PurchaseRequisition:
+    """The requester confirms the goods are with them, which closes the request."""
+
+    pr = get(pr_id, db, lock=True)
+
+    if str(current_user.get("user_id") or "") != str(pr.requested_by):
+        raise HTTPException(status_code=403, detail="Only the person who asked for the goods can confirm them.")
+    if pr.goods_received_at is not None:
+        raise HTTPException(status_code=409, detail=f"{pr.pr_number} is already closed.")
+    if pr.status != PRStatus.APPROVED or pr.allocated_at is None:
+        raise HTTPException(status_code=409, detail=f"Procurement has not allocated stock for {pr.pr_number} yet.")
+    if not awaiting_receipt(pr):
+        raise HTTPException(
+            status_code=409,
+            detail="Not everything has been issued to you yet. Confirm once the store has handed over all of it.",
+        )
+
+    _, name = actor(current_user, db)
+    pr.goods_received_at = datetime.utcnow()
+    pr.goods_received_name = name
+    log(db, current_user, entity_type="requisition", entity_id=pr.id, requisition_id=pr.id,
+        action="Goods Received", remarks=text(remarks, 2000), new={"closed": True})
+    if pr.assigned_to and str(pr.assigned_to) != str(pr.requested_by):
+        notify(db, [str(pr.assigned_to)], module=MODULE, entity_id=pr.id, action="Goods Received",
+               message=f"{name} confirmed the goods for {pr.pr_number}; the request is closed.",
+               link=link(pr), current_user=current_user)
     db.commit()
     db.refresh(pr)
     return pr
@@ -894,48 +1179,102 @@ def cancel(pr_id: int, remarks: str | None, current_user: dict, db: Session) -> 
 # ----------------------------------------------------------------------
 # Lists
 # ----------------------------------------------------------------------
-def list_mine(current_user: dict, db: Session, status: str | None = None, search: str | None = None,
-              page: int = 1, size: int = 20) -> dict:
-    query = db.query(PurchaseRequisition).filter(
-        PurchaseRequisition.requested_by == as_uuid(current_user.get("user_id"))
-    )
-    counts = {}
-    for row_status, in query.with_entities(PurchaseRequisition.status).all():
-        counts[row_status] = counts.get(row_status, 0) + 1
+def search_filters(search: str | None, priority: str | None = None, purchase_type: str | None = None) -> list:
+    """The lists' search box and filter panel, as SQL conditions."""
 
+    P = PurchaseRequisition
+    where = []
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        where.append(or_(P.pr_number.ilike(like), P.purchase_number.ilike(like),
+                         P.purpose.ilike(like), P.requester_name.ilike(like)))
+    if priority:
+        wanted = priority.upper()
+        # "Urgent" was folded into High; see PRIORITY_LABELS.
+        where.append(P.priority.in_(("HIGH", "URGENT") if wanted == "HIGH" else (wanted,)))
+    if purchase_type:
+        where.append(P.purchase_type == purchase_type.upper())
+    return where
+
+
+def list_mine(current_user: dict, db: Session, status: str | None = None, search: str | None = None,
+              page: int = 1, size: int = 20, stage: str | None = None, priority: str | None = None,
+              purchase_type: str | None = None) -> dict:
+    """The pre-requisitions this person sees: their own; procurement also
+    every approved one, to act on; a super admin all of them (``scope`` says
+    which)."""
+
+    me = as_uuid(current_user.get("user_id"))
+    if is_super_admin(current_user):
+        scope, seen = "all", []
+    elif has_permission(current_user, "procurement.read", db):
+        scope = "procurement"
+        seen = [or_(PurchaseRequisition.requested_by == me, PurchaseRequisition.status == PRStatus.APPROVED)]
+    else:
+        scope, seen = "mine", [PurchaseRequisition.requested_by == me]
+    # A purchase requisition raised on its own has no pre-requisition: it is
+    # on the Purchase Requisition list, not here.
+    seen.append(or_(PurchaseRequisition.purchase_number.is_(None),
+                    PurchaseRequisition.purchase_number != PurchaseRequisition.pr_number))
+
+    def count(*where) -> int:
+        return db.query(func.count(PurchaseRequisition.id)).filter(*seen, *where).scalar() or 0
+
+    stages = _stage_filters()
+    counts = {name: count(condition) for name, condition in stages.items()}
+    counts["ALL"] = count()
+
+    query = db.query(PurchaseRequisition).filter(*seen)
+    if stage and stage.upper() in stages:
+        query = query.filter(stages[stage.upper()])
     if status:
         query = query.filter(PurchaseRequisition.status == status.upper())
-    if search:
-        like = f"%{search.strip()}%"
-        query = query.filter(PurchaseRequisition.pr_number.ilike(like) | PurchaseRequisition.purpose.ilike(like))
+    query = query.filter(*search_filters(search, priority, purchase_type))
 
     total = query.count()
     rows = (
         query.order_by(PurchaseRequisition.id.desc())
         .offset(max(0, (page - 1) * size)).limit(min(max(size, 1), 100)).all()
     )
-    # The KPIs for the page: what this person raised and where it stands.
+
+    # The figures across the top: raised this month against last month, what
+    # came from stock, what waits and what is done.
+    month = today().replace(day=1)
+    last_month = (month - timedelta(days=1)).replace(day=1)
     open_statuses = set(ProcurementStatus.OPEN)
-    ordered = {ProcurementStatus.PO_GENERATED, ProcurementStatus.COMPLETED}
-    stages = dict(
-        db.query(PurchaseRequisition.procurement_status, func.count(PurchaseRequisition.id))
-        .filter(PurchaseRequisition.requested_by == as_uuid(current_user.get("user_id")),
-                PurchaseRequisition.status == PRStatus.APPROVED)
-        .group_by(PurchaseRequisition.procurement_status).all()
-    )
     summary = {
-        "raised": sum(n for s, n in counts.items() if s != PRStatus.CANCELLED),
-        "awaiting_approval": counts.get(PRStatus.PENDING_APPROVAL, 0),
-        "returned": counts.get(PRStatus.RETURNED, 0),
-        "with_procurement": sum(n for s, n in stages.items() if s in open_statuses),
-        "ordered": sum(n for s, n in stages.items() if s in ordered),
+        "total": count(PurchaseRequisition.status != PRStatus.CANCELLED),
+        "this_month": count(PurchaseRequisition.pr_date >= month),
+        "last_month": count(PurchaseRequisition.pr_date >= last_month, PurchaseRequisition.pr_date < month),
+        "inhouse_units": _units_from_stock(seen, db),
+        "pending": counts["PENDING"],
+        "completed": counts["COMPLETED"],
+        "with_procurement": count(PurchaseRequisition.status == PRStatus.APPROVED,
+                                  PurchaseRequisition.procurement_status.in_(open_statuses)),
     }
     return {
         "data": serialize_many(rows, db, current_user),
         "total": total,
         "counts": counts,
         "summary": summary,
+        "scope": scope,
     }
+
+
+def _units_from_stock(seen: list, db: Session) -> float:
+    """Units those requests are getting from the stores: allocated or issued."""
+
+    from app.core.stock import DEPARTMENT_ISSUE_DOC, POSTED, SUBMITTED
+    from app.models.stock import StockDocument, StockDocumentLine
+
+    total = (
+        db.query(func.coalesce(func.sum(StockDocumentLine.quantity), 0))
+        .join(StockDocument, StockDocument.id == StockDocumentLine.document_id)
+        .join(PurchaseRequisition, PurchaseRequisition.id == StockDocument.requisition_id)
+        .filter(StockDocument.doc_type == DEPARTMENT_ISSUE_DOC, StockDocument.status.in_((SUBMITTED, POSTED)), *seen)
+        .scalar()
+    )
+    return float(total or 0)
 
 
 def list_for_approval(current_user: dict, db: Session) -> dict:
@@ -996,4 +1335,29 @@ def list_for_approval(current_user: dict, db: Session) -> dict:
             row["my_remarks"] = step.remarks
             decided.append(row)
 
-    return {"pending": waiting, "decided": decided}
+    return {"pending": waiting, "purchases": _purchases_waiting(me, current_user, db), "decided": decided}
+
+
+def _purchases_waiting(me: str, current_user: dict, db: Session) -> list[dict]:
+    """Purchase requisitions waiting on this person's approval."""
+
+    from sqlalchemy import String, cast
+
+    steps = db.query(PurchaseRequisitionApproval.requisition_id).join(
+        PurchaseRequisition,
+        (PurchaseRequisition.id == PurchaseRequisitionApproval.requisition_id)
+        & (PurchaseRequisition.approval_round == PurchaseRequisitionApproval.round),
+    ).filter(
+        PurchaseRequisition.purchase_status == PurchaseStatus.PENDING_APPROVAL,
+        PurchaseRequisitionApproval.stage == PURCHASE_STAGE,
+        PurchaseRequisitionApproval.decision == "PENDING",
+        or_(PurchaseRequisition.purchase_raised_by.is_(None), PurchaseRequisition.purchase_raised_by != as_uuid(me)),
+    )
+    if not is_super_admin(current_user):
+        steps = steps.filter(cast(PurchaseRequisitionApproval.approver_ids, String).like(f'%"{me}"%'))
+    ids = [row[0] for row in steps.distinct().all()]
+    return serialize_many(
+        db.query(PurchaseRequisition).filter(PurchaseRequisition.id.in_(ids or [-1]))
+        .order_by(PurchaseRequisition.purchase_submitted_at).all(),
+        db, current_user,
+    )

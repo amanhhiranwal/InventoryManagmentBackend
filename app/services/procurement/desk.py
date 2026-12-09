@@ -77,7 +77,9 @@ def queue(db: Session, filters: dict, page: int = 1, size: int = 20) -> dict:
     if filters.get("purchase_type"):
         query = query.filter(PurchaseRequisition.purchase_type == filters["purchase_type"].upper())
     if filters.get("priority"):
-        query = query.filter(PurchaseRequisition.priority == filters["priority"].upper())
+        wanted = filters["priority"].upper()
+        # "Urgent" was folded into High; see PRIORITY_LABELS.
+        query = query.filter(PurchaseRequisition.priority.in_(("HIGH", "URGENT") if wanted == "HIGH" else (wanted,)))
     if filters.get("procurement_status"):
         wanted = filters["procurement_status"].strip()
         group = KPI_GROUPS.get(wanted.lower())
@@ -165,7 +167,7 @@ def assign(pr_id: int, user_id: str, remarks: str | None, current_user: dict, db
         remarks=text(remarks))
     notify(db, [str(assignee.id)], module="purchase_requisition", entity_id=pr.id, action=action,
            message=f"{pr.pr_number} from {pr.requester_name} is assigned to you.",
-           link=f"/procurement/desk/{pr.id}", current_user=current_user)
+           link=f"/procurement/requisitions/{pr.id}", current_user=current_user)
     db.commit()
     db.refresh(pr)
     return pr
@@ -210,6 +212,11 @@ def set_status(pr_id: int, status: str, remarks: str | None, current_user: dict,
 
     previous = pr.procurement_status
     pr.procurement_status = status
+    if status == ProcurementStatus.CANCELLED:
+        from app.services.procurement.purchase_request import release_allocation, withdraw
+
+        release_allocation(pr, "Requisition cancelled by procurement", current_user, db)
+        withdraw(pr, db)
     log(db, current_user, entity_type="requisition", entity_id=pr.id, requisition_id=pr.id,
         action="Procurement Status Changed", previous={"procurement_status": previous},
         new={"procurement_status": status}, remarks=text(remarks))

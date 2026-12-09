@@ -95,8 +95,9 @@ DEPARTMENT_ID = None
 
 def pr_payload(lines, **extra):
     payload = {
-        "purchase_type": "OFFICE", "priority": "NORMAL", "required_by": IN_A_WEEK,
-        "delivery_location": "Noida office, B-66 Sector 65", "purpose": f"Procurement flow test {TAG}",
+        "purchase_type": "STOCK", "priority": "NORMAL", "required_by": IN_A_WEEK,
+        "delivery_location": "Noida office", "delivery_address": "B-66 Sector 65, Noida 201301",
+        "purpose": f"Procurement flow test {TAG}",
         "items": lines,
     }
     if DEPARTMENT_ID is not None:
@@ -132,7 +133,7 @@ try:
     check("saved as a draft", ok(r) and data(r)["status"] == "DRAFT", r.text[:200])
     pr = data(r)
     made["prs"].append(pr["id"])
-    check("numbered PR-<year>-", pr["pr_number"].startswith(f"PR-{date.today().year}-"), pr["pr_number"])
+    check("numbered RE-<year>-", pr["pr_number"].startswith(f"RE-{date.today().year}-"), pr["pr_number"])
     check("it carries no price", pr["estimated_total"] == 0, str(pr["estimated_total"]))
     r = api("post", "/purchase-requisitions", anil, json=pr_payload([{**LINE_A, "est_unit_price": 50000}]))
     check("a price an employee sends is ignored", ok(r) and data(r)["estimated_total"] == 0
@@ -403,6 +404,7 @@ try:
     banner("9a. A vendor per item: one PO per vendor, generated together")
     r = api("post", "/purchase-requisitions", anil, json=pr_payload([LINE_A, LINE_B], submit=True))
     vw = data(r)
+    made["prs"].append(vw["id"])
     api("post", f"/purchase-requisitions/{vw['id']}/decision", priya, json={"decision": "APPROVE"})
     vw = data(api("get", f"/procurement/requisitions/{vw['id']}", admin))
     vw_a, vw_b = vw["items"][0], vw["items"][1]
@@ -748,7 +750,9 @@ try:
     banner("13. Procurement raises a requisition directly")
     r = api("post", "/procurement/requisitions", anil, json=pr_payload([LINE_B]))
     check("an employee cannot", r.status_code == 403, f"{r.status_code}")
-    r = api("post", "/procurement/requisitions", admin, json=pr_payload([LINE_B]))
+    # A super admin buys for any company, so which one has to be said.
+    desk_company = data(api("get", "/purchase-requisitions/meta", admin))["companies"][0]["id"]
+    r = api("post", "/procurement/requisitions", admin, json=pr_payload([LINE_B], company_id=desk_company))
     check("it lands on the desk, approved and assigned to whoever raised it", ok(r)
           and data(r)["status"] == "APPROVED" and data(r)["procurement_status"] == "ASSIGNED"
           and data(r)["assigned_to"] == admin_id, r.text[:200])
@@ -763,7 +767,7 @@ try:
     check("an employee cannot list them", api("get", "/procurement/requesters", anil).status_code == 403)
     r = api("post", "/procurement/requisitions", admin, json=pr_payload(
         [{**LINE_B, "tax_percent": 18, "est_unit_price": 2000, "vendor_ids": [vendor_ids[0], vendor_ids[1]]}],
-        requested_for=deepa_id))
+        requested_for=deepa_id, company_id=desk_company))
     check("raised for someone else, with GST and two vendors on the line", ok(r)
           and data(r)["requested_by"] == deepa_id and data(r)["procurement_status"] == "QUOTATION_COLLECTION", r.text[:200])
     if ok(r):
@@ -777,7 +781,7 @@ try:
     r = api("post", "/procurement/requisitions", admin, json=pr_payload([{**LINE_B, "vendor_ids": [999999999]}]))
     check("an unknown vendor is refused before anything is saved", r.status_code == 400, r.text[:150])
 
-    banner("13a. The cost centre is the company")
+    banner("13a. The company a purchase is for")
     admin_companies = data(api("get", "/purchase-requisitions/meta", admin))["companies"]
     anil_companies = data(api("get", "/purchase-requisitions/meta", anil))["companies"]
     check("a super admin may charge any company", len(admin_companies) >= 1, str(admin_companies))
@@ -798,7 +802,7 @@ try:
             made["prs"].append(data(r)["id"])
     else:
         r = api("post", "/procurement/requisitions", admin, json=pr_payload([LINE_B]))
-        check("with several companies one must be chosen", r.status_code == 400 and "cost centre" in r.text, r.text[:200])
+        check("with several companies one must be chosen", r.status_code == 400 and "company this purchase" in r.text, r.text[:200])
         if ok(r):
             made["prs"].append(data(r)["id"])
 
@@ -820,7 +824,8 @@ try:
     if hidden:
         r = api("post", "/purchase-requisitions", anil, json=pr_payload([LINE_A], purchase_type="SALES_ORDER",
                                                                       sales_order_id=hidden[0]))
-        check("and cannot link an order he may not see", r.status_code == 403, f"{r.status_code} {r.text[:120]}")
+        check("and a pre-requisition cannot be raised against a sales order",
+              r.status_code == 400 and "Stock, Project or Production" in r.text, f"{r.status_code} {r.text[:120]}")
         if ok(r):
             made["prs"].append(data(r)["id"])
     else:
@@ -850,14 +855,14 @@ try:
           "SALES_ORDER" in [t["value"] for t in data(api("get", "/purchase-requisitions/meta", anil))["purchase_types"]])
     check("they cannot list sales orders", api("get", "/purchase-requisitions/sales-orders", clerk_token).status_code == 403)
     r = api("post", "/purchase-requisitions", clerk_token, json=pr_payload([LINE_A], purchase_type="SALES_ORDER"))
-    check("nor raise a requisition against one", r.status_code == 403, r.text[:150])
+    check("nor raise a requisition against one", r.status_code == 400 and "Stock, Project or Production" in r.text, r.text[:150])
     r = api("post", "/purchase-requisitions", clerk_token, json=pr_payload([LINE_A], submit=True))
     check("they raise an ordinary requisition, which goes to their manager", ok(r)
           and "Priya" in (data(r)["waiting_on"] or {}).get("approver_label", ""), r.text[:200])
     if ok(r):
         made["prs"].append(data(r)["id"])
         clerk_pr = data(r)
-        check("and see only their own on My Requisitions",
+        check("and see only their own on Pre-Requisitions",
               [x["id"] for x in api("get", "/purchase-requisitions/mine", clerk_token).json()["data"]] == [clerk_pr["id"]])
         check("not someone else's", api("get", f"/purchase-requisitions/{pr['id']}", clerk_token).status_code == 403)
 

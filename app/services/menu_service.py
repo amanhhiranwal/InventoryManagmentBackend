@@ -28,8 +28,17 @@ RENAMED_DEFAULT_TITLES = {
 #: "Users" and the name is freed up for the desk.
 RENAMED_BY_PATH = {
   ("Accounts", "/users"): "Users",
+  ("My Requisitions", "/procurement/requisitions"): "Pre-Requisitions",
   # Briefly called Products; the catalogue is Inventory again.
   ("Products", "/inventory"): "Inventory",
+}
+
+#: Default pages replaced by another at a new address, under the same
+#: heading: (title, path) -> (new title, new path, new icon). The row is kept,
+#: with its permission and position. The procurement desk's list became the
+#: Purchase Requisition list.
+REPLACED_DEFAULT_CHILDREN = {
+  ("Procurement Desk", "/procurement/desk"): ("Purchase Requisition", "/procurement/purchase-requisitions", "LuBook"),
 }
 
 #: Default headings renamed with what is under them, matched on the old
@@ -63,6 +72,15 @@ REICONED_DEFAULTS = {
     # Renamed from Procurement with the old icon, the same one Production
     # under it carries.
     ("Technology", "LuPackageCheck"): "LuCpu",
+}
+
+#: The same for a page under a heading: (title, path, old icon) -> new icon.
+#: The design draws Pre-Requisitions as an open book and Purchase Requisition
+#: as a closed one.
+REICONED_DEFAULT_CHILDREN = {
+    ("Pre-Requisitions", "/procurement/requisitions", "LuClipboardList"): "LuBookOpen",
+    ("Purchase Requisition", "/procurement/purchase-requisitions", "LuFileText"): "LuBook",
+    ("Purchase Requisition", "/procurement/purchase-requisitions", "LuTablet"): "LuBook",
 }
 
 #: Default menus withdrawn before anyone could have arranged them. The row
@@ -123,6 +141,8 @@ REKEYED_DEFAULT_CHILDREN = {
 #: (stock_out.read); either is a reason to see it.
 SIDEBAR_ALSO_FOR = {
     "/inventory/stock-out": ("stock_out.read",),
+    # Procurement works from this list too, whether or not it raises requests.
+    "/procurement/requisitions": ("procurement.read",),
 }
 
 #: Default pages under a heading that moved: (title, path) -> (olds, new).
@@ -329,6 +349,8 @@ DEFAULT_MENUS_DATA = [
       {"title": "Departments", "icon": "LuBuilding", "path": "/departments", "permission_key": "procurement_masters.manage", "order_index": 15},
       # What vendors supply, picked from a list on the vendor form.
       {"title": "Product Categories", "icon": "LuTags", "path": "/product-categories", "permission_key": "procurement_masters.manage", "order_index": 16},
+      # What a "Project" requisition is charged to, with its budget.
+      {"title": "Projects", "icon": "LuFolderKanban", "path": "/projects", "permission_key": "procurement_masters.manage", "order_index": 18},
       {"title": "PR Approval Matrix", "icon": "LuListChecks", "path": "/pr-approval", "permission_key": "procurement_masters.manage", "order_index": 17},
     ]
   },
@@ -352,10 +374,10 @@ DEFAULT_MENUS_DATA = [
     "permission_key": None,
     "order_index": 7,
     "children": [
-      # Approvals are a tab on My Requisitions ("Waiting on me") and are
+      # Approvals are a tab on Pre-Requisitions ("To Approve") and are
       # decided on the requisition or PO itself, so they need no page.
-      {"title": "My Requisitions", "icon": "LuClipboardList", "path": "/procurement/requisitions", "permission_key": "requisition.create", "order_index": 1},
-      {"title": "Procurement Desk", "icon": "LuBriefcase", "path": "/procurement/desk", "permission_key": "procurement.read", "order_index": 2},
+      {"title": "Pre-Requisitions", "icon": "LuBookOpen", "path": "/procurement/requisitions", "permission_key": "requisition.create", "order_index": 1},
+      {"title": "Purchase Requisition", "icon": "LuBook", "path": "/procurement/purchase-requisitions", "permission_key": "procurement.read", "order_index": 2},
       {"title": "Purchase Orders", "icon": "LuFileCheck", "path": "/procurement/purchase-orders", "permission_key": "purchase_order.read", "order_index": 3},
       {"title": "Vendors", "icon": "LuStore", "path": "/procurement/vendors", "permission_key": "vendor.read", "order_index": 4},
       # The Payment Calendar is the Calendar view of Purchase Orders.
@@ -423,6 +445,15 @@ class MenuService:
 
                 changed = True
 
+        # Pages replaced by another; a duplicate of the new one goes.
+        for (old_title, old_path), (title, path, icon) in REPLACED_DEFAULT_CHILDREN.items():
+            for row in [r for r in rows if r.parent_id is not None and r.title == old_title and r.path == old_path]:
+                if any(o.path == path and o.parent_id == row.parent_id for o in rows):
+                    duplicates.append(row)
+                else:
+                    row.title, row.path, row.icon = title, path, icon
+                changed = True
+
         # Headings renamed together with the page under them. The old
         # heading is matched with its old child, so a menu somebody named
         # "Procurement" themselves is never swept up.
@@ -461,6 +492,12 @@ class MenuService:
 
             if new_icon and row.parent_id is None:
                 row.icon = new_icon
+                changed = True
+
+            child_icon = REICONED_DEFAULT_CHILDREN.get((row.title, row.path or "", row.icon))
+
+            if child_icon and row.parent_id is not None:
+                row.icon = child_icon
                 changed = True
 
         # Top-level pages moved under a heading, which is created here if
