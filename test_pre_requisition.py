@@ -12,7 +12,7 @@ transaction that is rolled back; nothing is saved and no mail is sent.
 
 import sys
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import func, text
@@ -20,8 +20,16 @@ from sqlalchemy.orm import Session
 
 from app.database.postgres import engine
 from app.models.menu import MenuItem
+from app.models.notification import Notification
 from app.models.permission import Permission
-from app.models.procurement import Department, PurchaseRequisition
+from app.models.procurement import (
+    Department,
+    PurchaseOrder,
+    PurchaseOrderItem,
+    PurchaseRequisition,
+    Vendor,
+    VendorQuotation,
+)
 from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.stock import StockBalance, StockDocument
@@ -32,8 +40,10 @@ from app.routes import procurement as procurement_routes
 from app.services.menu_service import MenuService
 from app.services.procurement import desk, masters, purchase_orders, purchase_pdf, purchase_request, requisitions
 from app.services.procurement.common import today
+from app.schemas.stock import GrnDecision, GrnInspect, GrnLine, GrnSave
 from app.services.stock import catalogue_sync
 from app.services.stock.documents import StockDocumentService
+from app.services.stock.grn import GoodsReceiptService
 
 passed, failed = [], []
 tag = uuid.uuid4().hex[:8]
@@ -127,6 +137,13 @@ try:
     check("a draft may wait for its type", draft.status == "DRAFT" and draft.purchase_type == "", draft.purchase_type)
     status, detail = refused(lambda: requisitions.submit(draft.id, who(requester), db))
     check("but cannot be sent without it", status == 400 and "Stock, Project or Production" in detail, detail)
+    requisitions.cancel(draft.id, None, who(requester), db)
+    check("a draft that was never sent is dropped without a reason", draft.status == "CANCELLED", draft.status)
+    sent = requisitions.create(payload(submit=True), who(requester), db)
+    status, detail = refused(lambda: requisitions.cancel(sent.id, None, who(requester), db))
+    check("withdrawing one that was sent needs a reason", status == 400 and "needs remarks" in detail, f"{status} {detail}")
+    requisitions.cancel(sent.id, "Raised twice by mistake", who(requester), db)
+    check("and with one it is cancelled", sent.status == "CANCELLED", sent.status)
     pr = requisitions.create(payload(submit=True), who(requester), db)
     data = requisitions.serialize(pr, db, who(manager))
     check("it is numbered RE and goes to the reporting manager",
@@ -255,6 +272,14 @@ try:
           and requisitions.serialize(own, db, who(boss))["can_decide_purchase"], own.purchase_status)
 
     print("\nCancelling while it waits")
+    quiet = purchase_request.save_direct(direct(), who(buyer), db)
+    status, detail = refused(lambda: desk.set_status(quiet.id, "CANCELLED", None, who(buyer), db))
+    check("procurement cancelling a request needs a reason", status == 400 and "needs remarks" in detail, f"{status} {detail}")
+    check("and a refused cancel changes nothing", quiet.procurement_status != "CANCELLED", str(quiet.procurement_status))
+    status, detail = refused(lambda: desk.set_status(quiet.id, "ON_HOLD", None, who(buyer), db))
+    check("so does putting one on hold", status == 400 and "needs remarks" in detail, f"{status} {detail}")
+    desk.set_status(quiet.id, "CANCELLED", "Not needed any more", who(buyer), db)
+    check("with a reason it is cancelled", quiet.procurement_status == "CANCELLED", str(quiet.procurement_status))
     desk.set_status(own.id, "CANCELLED", "Not needed", who(buyer), db)
     status, detail = refused(lambda: purchase_request.decide_purchase(own.id, "APPROVE", None, who(boss), db))
     check("a cancelled one cannot be approved", status == 409, f"{status} {detail}")
@@ -272,6 +297,11 @@ try:
     check("and the two pages carry the design's icons: an open book and a closed one",
           (rows["/procurement/requisitions"].icon, rows["/procurement/purchase-requisitions"].icon) == ("LuBookOpen", "LuBook"),
           str((rows["/procurement/requisitions"].icon, rows["/procurement/purchase-requisitions"].icon)))
+
+    check("and the orders page carries its page-of-text icon",
+          rows["/procurement/purchase-orders"].icon == "LuFileText", str(rows["/procurement/purchase-orders"].icon))
+    check("the orders page is named in the singular, as the design has it",
+          paths.get("/procurement/purchase-orders") == "Purchase Order", str(paths.get("/procurement/purchase-orders")))
 
     print("\nThe store hands the goods over")
     issue = db.query(StockDocument).filter(StockDocument.requisition_id == pr.id,
@@ -358,6 +388,118 @@ try:
           requisitions.list_mine(who(requester), db, stage="COMPLETED", search=whole.pr_number)["total"] == 1)
     status, detail = refused(lambda: requisitions.receive_goods(whole.id, None, who(requester), db))
     check("it cannot be confirmed twice", status == 409 and "already closed" in detail, f"{status} {detail}")
+
+    print("\nGoods bought arrive")
+    bought = requisitions.create(payload(items=[{"product_name": "Panel", "sku": sku, "category": "Interactive Flat Panel",
+                                                  "specification": "75 inch", "quantity": 3}], submit=True), who(requester), db)
+    requisitions.decide(bought.id, "APPROVE", None, who(manager), db)
+    purchase_request.allocate(bought.id, {"warehouse_id": str(warehouse_id), "lines": []}, who(buyer), db)
+    vendor = add(Vendor(vendor_code=f"V{tag}", name=f"Vendor {tag}", address="Nehru Place, New Delhi",
+                        email=f"vendor.{tag}@mailinator.com", city="Noida", state="Uttar Pradesh"))
+    quote = add(VendorQuotation(quotation_number=f"VQ-{tag}", requisition_id=bought.id, vendor_id=vendor.id))
+    order = add(PurchaseOrder(po_number=f"PO-{tag}", requisition_id=bought.id, vendor_id=vendor.id, quotation_id=quote.id,
+                              vendor_name=vendor.name, status="APPROVED", po_date=datetime.utcnow()))
+    line = add(PurchaseOrderItem(purchase_order_id=order.id, requisition_item_id=bought.items[0].id, product_name="Panel",
+                                 sku=sku, quantity=3, received_quantity=0))
+    purchase_orders._sync_requisition(bought, db)
+    db.commit()
+    store_user = who(buyer, admin=True)
+
+    def receive(quantity, units):
+        """One delivery: recorded, posted into quarantine and passed by quality check."""
+        grn = GoodsReceiptService.create(GrnSave(warehouse_id=warehouse_id, purchase_order_id=order.id, lines=[
+            GrnLine(po_item_id=line.id, sku=sku, qty_received=quantity)]), store_user, db)
+        GoodsReceiptService.submit(grn["id"], store_user, db)
+        GoodsReceiptService.post_receipt(grn["id"], store_user, db)
+        return GoodsReceiptService.inspect_and_post(grn["id"], GrnInspect(lines=[GrnDecision(
+            line_id=grn["lines"][0]["id"], qty_accepted=quantity, qty_rejected=0, serials=units)]), store_user, db)
+
+    def issues():
+        db.expire_all()
+        return db.query(StockDocument).filter(StockDocument.requisition_id == bought.id).order_by(StockDocument.id).all()
+
+    check("nothing is issued before anything arrives", issues() == [] and not requisitions.serialize(bought, db, who(requester))["can_receive"])
+    first = receive(2, [f"{tag}-B1".upper(), f"{tag}-B2".upper()])
+    result = first["requester_issues"]
+    check("the first delivery raises an issue to the requester for what came",
+          len(result) == 1 and result[0]["units"] == 2 and result[0]["document"] and not result[0]["error"], str(result))
+    raised_now = issues()
+    check("held in the store, waiting for the storekeeper",
+          len(raised_now) == 1 and raised_now[0].status == "SUBMITTED" and raised_now[0].holds_reservation
+          and order.po_number in (raised_now[0].reason or ""), str([(d.status, d.reason) for d in raised_now]))
+    db.expire_all()
+    check("the requester is told the goods have arrived", db.query(Notification).filter(
+        Notification.user_id == requester.id, Notification.entity_id == bought.id,
+        Notification.action == "Goods Arrived").count() == 1)
+    check("and it is in the request's history", any(a["action"] == "Issued To Requester On Receipt"
+          for a in requisitions.serialize(bought, db, who(buyer))["activity"]))
+    status, detail = refused(lambda: purchase_orders.act(order.id, "CLOSE", None, store_user, db))
+    check("the PO cannot be closed while goods are still to come for the requester",
+          status == 409 and "still has goods to come in" in detail and order.po_number in detail, f"{status} {detail}")
+    check("and stays open", db.query(PurchaseOrder).filter(PurchaseOrder.id == order.id).one().status != "CLOSED")
+    StockDocumentService.approve("DEPARTMENT_ISSUE", raised_now[0].id, who(storekeeper), db)
+    db.refresh(bought)
+    check("issued, but one more unit is still to come: nothing to confirm yet",
+          bought.procurement_status != "COMPLETED" and not requisitions.serialize(bought, db, who(requester))["can_receive"],
+          str(bought.procurement_status))
+    second = receive(1, [f"{tag}-B3".upper()])
+    check("the next delivery issues only the rest",
+          [(r["units"], bool(r["document"])) for r in second["requester_issues"]] == [(1.0, True)], str(second["requester_issues"]))
+    StockDocumentService.approve("DEPARTMENT_ISSUE", [d for d in issues() if d.status == "SUBMITTED"][0].id, who(storekeeper), db)
+    db.refresh(bought)
+    check("once the store has issued all of it the request is complete for procurement, whatever the PO",
+          bought.procurement_status == "COMPLETED" and order.status in ("FULLY_RECEIVED", "APPROVED", "PARTIALLY_RECEIVED"),
+          f"{bought.procurement_status} {order.status}")
+    closed = purchase_orders.act(order.id, "CLOSE", None, store_user, db)
+    check("with everything in, the PO closes", closed.status == "CLOSED", closed.status)
+    check("and the requester may confirm the goods",
+          requisitions.serialize(bought, db, who(requester))["can_receive"])
+    requisitions.receive_goods(bought.id, "All three are here.", who(requester), db)
+    check("which closes it", requisitions.stage_of(bought) == "COMPLETED", requisitions.stage_of(bought))
+
+    print("\nThe Purchase Order list")
+    listing = purchase_orders.list_orders(db, search=order.po_number)
+    row = listing["data"][0]
+    check("a row says who the vendor is and where", (row["vendor_email"], row["vendor_location"])
+          == (f"vendor.{tag}@mailinator.com", "Noida, Uttar Pradesh"), str((row["vendor_email"], row["vendor_location"])))
+    check("what it is for, who has it and when the request began",
+          (row["purpose"], row["assigned_name"]) == ("Stock", buyer.first_name + " " + buyer.last_name)
+          and bool(row["pr_date"]), str((row["purpose"], row["assigned_name"], row["pr_date"])))
+    check("fully received, it is under Completed and not Confirmed",
+          purchase_orders.list_orders(db, search=order.po_number, stage="completed")["total"] == 1
+          and purchase_orders.list_orders(db, search=order.po_number, stage="confirmed")["total"] == 0, order.status)
+    check("the tabs are counted over every order",
+          set(listing["stages"]) == {"all", "draft", "pending", "confirmed", "completed", "cancelled"}
+          and listing["stages"]["all"] >= 1 and listing["stages"]["completed"] >= 1, str(listing["stages"]))
+    check("the KPI row gives the total and the drafts",
+          {"total", "drafts", "committed", "pending_approval"} <= set(listing["summary"]), str(listing["summary"].keys()))
+    status, detail = refused(lambda: purchase_orders.list_orders(db, stage="nonsense"))
+    check("a tab that does not exist is refused", status == 400 and "Unknown stage" in detail, f"{status} {detail}")
+
+    print("\nWhen the issue cannot be raised")
+    other_bought = requisitions.create(payload(items=[{"product_name": "Panel", "sku": sku, "category": "Interactive Flat Panel",
+                                                        "specification": "75 inch", "quantity": 1}], submit=True), who(requester), db)
+    requisitions.decide(other_bought.id, "APPROVE", None, who(manager), db)
+    purchase_request.allocate(other_bought.id, {"warehouse_id": str(warehouse_id), "lines": []}, who(buyer), db)
+    quote2 = add(VendorQuotation(quotation_number=f"VQ2-{tag}", requisition_id=other_bought.id, vendor_id=vendor.id))
+    order2 = add(PurchaseOrder(po_number=f"PO2-{tag}", requisition_id=other_bought.id, vendor_id=vendor.id,
+                               quotation_id=quote2.id, vendor_name=vendor.name, status="APPROVED", po_date=datetime.utcnow()))
+    line2 = add(PurchaseOrderItem(purchase_order_id=order2.id, requisition_item_id=other_bought.items[0].id,
+                                  product_name="Panel", sku=sku, quantity=1, received_quantity=0))
+    grn2 = GoodsReceiptService.create(GrnSave(warehouse_id=warehouse_id, purchase_order_id=order2.id, lines=[
+        GrnLine(po_item_id=line2.id, sku=sku, qty_received=1)]), store_user, db)
+    GoodsReceiptService.submit(grn2["id"], store_user, db)
+    GoodsReceiptService.post_receipt(grn2["id"], store_user, db)
+    passed_qc = GoodsReceiptService.inspect_and_post(grn2["id"], GrnInspect(lines=[GrnDecision(
+        line_id=grn2["lines"][0]["id"], qty_accepted=1, qty_rejected=0, serials=[])]), store_user, db)
+    failure = passed_qc["requester_issues"]
+    check("a serial-numbered product that came in without serial numbers is not issued, and says why",
+          len(failure) == 1 and failure[0]["document"] is None and failure[0]["error"], str(failure))
+    check("yet the quality check went through", passed_qc["status"] == "POSTED", passed_qc["status"])
+    check("the reason is in the request's history",
+          any(a["action"] == "Issue On Receipt Not Raised" for a in requisitions.serialize(other_bought, db, who(buyer))["activity"]))
+    check("and nothing was left half-built",
+          db.query(StockDocument).filter(StockDocument.requisition_id == other_bought.id).count() == 0)
 
     older = requisitions.create(payload(submit=True), who(requester), db)
     requisitions.decide(older.id, "APPROVE", None, who(manager), db)

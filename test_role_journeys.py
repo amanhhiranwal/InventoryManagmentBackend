@@ -93,7 +93,7 @@ SIDEBARS = {
         ("Technology", ["Production"]),
         # Procurement then SCM, in the order goods move: requisition,
         # purchase order, received, held, sent out, delivered.
-        ("Procurement", ["Pre-Requisitions", "Purchase Requisition", "Purchase Orders", "Vendors"]),
+        ("Procurement", ["Pre-Requisitions", "Purchase Requisition", "Purchase Order", "Vendors"]),
         # Stock Out is the super admin's until Roles & Access hands it out.
         ("SCM", ["Stock In", "Inventory", "Stock", "Stock Out", "Logistics"]),
         ("Customers", []),

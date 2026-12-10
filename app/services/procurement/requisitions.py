@@ -1158,6 +1158,10 @@ def cancel(pr_id: int, remarks: str | None, current_user: dict, db: Session) -> 
         raise HTTPException(status_code=403, detail="Only the person who raised this requisition can cancel it.")
     if pr.status not in (*PRStatus.EDITABLE, PRStatus.PENDING_APPROVAL):
         raise HTTPException(status_code=409, detail="An approved, rejected or cancelled requisition cannot be cancelled.")
+    # Dropping a draft that was never sent needs no reason; withdrawing one
+    # that has gone to an approver does.
+    if pr.status != PRStatus.DRAFT and not text(remarks):
+        raise HTTPException(status_code=400, detail="Say why - cancelling a request that was sent needs remarks.")
 
     previous = pr.status
     for step in db.query(PurchaseRequisitionApproval).filter(

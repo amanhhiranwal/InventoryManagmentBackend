@@ -29,6 +29,8 @@ RENAMED_DEFAULT_TITLES = {
 RENAMED_BY_PATH = {
   ("Accounts", "/users"): "Users",
   ("My Requisitions", "/procurement/requisitions"): "Pre-Requisitions",
+  # The design's sidebar names it in the singular, as it does the others.
+  ("Purchase Orders", "/procurement/purchase-orders"): "Purchase Order",
   # Briefly called Products; the catalogue is Inventory again.
   ("Products", "/inventory"): "Inventory",
 }
@@ -76,11 +78,13 @@ REICONED_DEFAULTS = {
 
 #: The same for a page under a heading: (title, path, old icon) -> new icon.
 #: The design draws Pre-Requisitions as an open book and Purchase Requisition
-#: as a closed one.
+#: as a closed one; the Purchase Order is a page with lines of text.
 REICONED_DEFAULT_CHILDREN = {
     ("Pre-Requisitions", "/procurement/requisitions", "LuClipboardList"): "LuBookOpen",
     ("Purchase Requisition", "/procurement/purchase-requisitions", "LuFileText"): "LuBook",
     ("Purchase Requisition", "/procurement/purchase-requisitions", "LuTablet"): "LuBook",
+    ("Purchase Order", "/procurement/purchase-orders", "LuFileCheck"): "LuFileText",
+    ("Purchase Orders", "/procurement/purchase-orders", "LuFileCheck"): "LuFileText",
 }
 
 #: Default menus withdrawn before anyone could have arranged them. The row
@@ -378,7 +382,7 @@ DEFAULT_MENUS_DATA = [
       # decided on the requisition or PO itself, so they need no page.
       {"title": "Pre-Requisitions", "icon": "LuBookOpen", "path": "/procurement/requisitions", "permission_key": "requisition.create", "order_index": 1},
       {"title": "Purchase Requisition", "icon": "LuBook", "path": "/procurement/purchase-requisitions", "permission_key": "procurement.read", "order_index": 2},
-      {"title": "Purchase Orders", "icon": "LuFileCheck", "path": "/procurement/purchase-orders", "permission_key": "purchase_order.read", "order_index": 3},
+      {"title": "Purchase Order", "icon": "LuFileText", "path": "/procurement/purchase-orders", "permission_key": "purchase_order.read", "order_index": 3},
       {"title": "Vendors", "icon": "LuStore", "path": "/procurement/vendors", "permission_key": "vendor.read", "order_index": 4},
       # The Payment Calendar is the Calendar view of Purchase Orders.
     ]

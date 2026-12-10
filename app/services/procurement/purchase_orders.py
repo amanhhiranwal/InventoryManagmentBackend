@@ -44,6 +44,7 @@ from app.models.procurement import (
     PurchaseOrderPayment,
     PurchaseRequisition,
     PurchaseRequisitionItem,
+    Vendor,
     VendorQuotation,
 )
 from app.services.procurement import approval_chain, masters, requisitions
@@ -133,6 +134,34 @@ def ordered_quantities(requisition_id: int, db: Session) -> dict[int, float]:
     return {item_id: float(qty or 0) for item_id, qty in rows}
 
 
+def still_on_order(requisition_id: int, db: Session) -> dict[int, float]:
+    """How much of each requisition line is on live POs and has not arrived:
+    the ordered quantity less what the quality check has accepted into
+    stock. While goods are on their way the line is covered by the order and
+    cannot also be filled from stock; once they are in stock they can be
+    issued to the requester against it."""
+
+    from app.core.stock import GRN_POSTED
+    from app.models.goods_receipt import GoodsReceipt, GoodsReceiptLine
+
+    arrived = {
+        item_id: float(qty or 0)
+        for item_id, qty in (
+            db.query(PurchaseOrderItem.requisition_item_id, func.sum(GoodsReceiptLine.qty_accepted))
+            .join(GoodsReceiptLine, GoodsReceiptLine.po_item_id == PurchaseOrderItem.id)
+            .join(GoodsReceipt, GoodsReceipt.id == GoodsReceiptLine.grn_id)
+            .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.purchase_order_id)
+            .filter(PurchaseOrder.requisition_id == requisition_id, PurchaseOrder.status.in_(LIVE),
+                    GoodsReceiptLine.non_stock.isnot(True), GoodsReceipt.status == GRN_POSTED,
+                    PurchaseOrderItem.requisition_item_id.isnot(None))
+            .group_by(PurchaseOrderItem.requisition_item_id)
+            .all()
+        )
+    }
+    return {item_id: max(0.0, qty - arrived.get(item_id, 0.0))
+            for item_id, qty in ordered_quantities(requisition_id, db).items()}
+
+
 def issued_quantities(requisition_id: int, db: Session, *, excluding_document: int | None = None,
                       posted_only: bool = False) -> dict[int, float]:
     """How much of each requisition line is issued from stock, or about to
@@ -168,6 +197,39 @@ def ordered_items(requisition_id: int, db: Session) -> set[int]:
             if ordered.get(item.id, 0) + issued.get(item.id, 0) + 1e-9 >= needed(item)}
 
 
+def received_unstocked(requisition_id: int, db: Session) -> dict[int, float]:
+    """How much of each requisition line came in on a PO as a non-stock
+    line (an office or one-off purchase): the goods are received but never
+    enter stock, so no issue can hand them over - receiving them is the
+    delivery."""
+
+    from app.core.stock import GRN_POSTED, GRN_QC_PENDING
+    from app.models.goods_receipt import GoodsReceipt, GoodsReceiptLine
+
+    rows = (
+        db.query(PurchaseOrderItem.requisition_item_id, func.sum(GoodsReceiptLine.qty_received))
+        .join(GoodsReceiptLine, GoodsReceiptLine.po_item_id == PurchaseOrderItem.id)
+        .join(GoodsReceipt, GoodsReceipt.id == GoodsReceiptLine.grn_id)
+        .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.purchase_order_id)
+        .filter(PurchaseOrder.requisition_id == requisition_id, PurchaseOrder.status.in_(LIVE),
+                GoodsReceiptLine.non_stock.is_(True), GoodsReceipt.status.in_((GRN_QC_PENDING, GRN_POSTED)),
+                PurchaseOrderItem.requisition_item_id.isnot(None))
+        .group_by(PurchaseOrderItem.requisition_item_id)
+        .all()
+    )
+    return {item_id: float(qty or 0) for item_id, qty in rows}
+
+
+def _with_requester(pr: PurchaseRequisition, db: Session) -> bool:
+    """Every line is with the person who asked: issued to them from stock
+    (the store has posted it), or bought and received as a non-stock line."""
+
+    issued = issued_quantities(pr.id, db, posted_only=True)
+    unstocked = received_unstocked(pr.id, db)
+    return bool(pr.items) and all(
+        issued.get(item.id, 0) + unstocked.get(item.id, 0) + 1e-9 >= needed(item) for item in pr.items)
+
+
 def _sync_requisition(pr: PurchaseRequisition, db: Session) -> None:
     """The PR's procurement status from its lines and orders."""
 
@@ -188,6 +250,15 @@ def _sync_requisition(pr: PurchaseRequisition, db: Session) -> None:
         # Every PO was cancelled: the lines are back to being sourced.
         if pr.procurement_status in (ProcurementStatus.PO_APPROVAL, ProcurementStatus.PO_GENERATED):
             pr.procurement_status = ProcurementStatus.COMPARISON
+        return
+
+    # A request that went through stock allocation is done when the requester
+    # has everything - what stock held plus what the POs brought in and the
+    # store issued on - whatever state the POs are left in. Older requests
+    # and direct PRs have no one to hand over to: they end with the POs.
+    direct = pr.purchase_number is not None and pr.purchase_number == pr.pr_number
+    if pr.allocated_at is not None and not direct and _with_requester(pr, db):
+        pr.procurement_status = ProcurementStatus.COMPLETED
         return
 
     awaiting = any(po.status in (POStatus.DRAFT, POStatus.PENDING_APPROVAL) for po in live)
@@ -813,6 +884,26 @@ LABELS = {
 }
 
 
+def _assert_goods_in(po: PurchaseOrder, db: Session) -> None:
+    """A PO bought for a pre-requisition that went through stock allocation
+    cannot be closed while goods are still to come in: the requester is given
+    what arrives, and is waiting for all of it. Closing the order would leave
+    the request open for good. Receive the rest on Stock In, or cancel the PO
+    (its lines go back to being sourced). Orders for older requests and a
+    procurement team's own PRs have no one waiting and close as before."""
+
+    pr = db.query(PurchaseRequisition).filter(PurchaseRequisition.id == po.requisition_id).first()
+    if pr is None or pr.allocated_at is None or (pr.purchase_number is not None and pr.purchase_number == pr.pr_number):
+        return
+    short = [i.product_name or i.sku for i in po.items if (i.received_quantity or 0) + 1e-9 < i.quantity]
+    if short:
+        raise HTTPException(
+            status_code=409,
+            detail=(f"{po.po_number} still has goods to come in ({', '.join(short)}). Receive them on Stock In first "
+                    f"so {pr.requester_name or 'the requester'} gets them, or cancel the PO."),
+        )
+
+
 def act(po_id: int, action: str, remarks: str | None, current_user: dict, db: Session) -> PurchaseOrder:
     from app.services.procurement.common import require
 
@@ -830,6 +921,8 @@ def act(po_id: int, action: str, remarks: str | None, current_user: dict, db: Se
             status_code=409,
             detail=f"A {po.status.replace('_', ' ').lower()} PO cannot move to {target.replace('_', ' ').lower()}.",
         )
+    if action == "CLOSE":
+        _assert_goods_in(po, db)
     if action == "CANCEL" and not remarks:
         raise HTTPException(status_code=400, detail="Say why - cancelling a PO needs remarks.")
     if action == "CANCEL" and db.query(PurchaseOrderPayment.id).filter(
@@ -1128,8 +1221,22 @@ def serialize_step(step: PurchaseOrderApproval, db: Session) -> dict:
 _UNSET = object()
 
 
+def request_info(pr: PurchaseRequisition, db: Session) -> dict:
+    """Who asked for the goods and for what: the 'Requester Info' of a PO,
+    on its own page and on the form that is filled from the request."""
+
+    requester = user_row(pr.requested_by, db)
+    return {
+        "pr_number": pr.pr_number, "employee_id": pr.employee_id, "requester_name": pr.requester_name,
+        "requester_location": requester.location if requester else None,
+        "department_name": pr.department_name, "company_name": pr.company_name,
+        "purchase_type_label": requisitions.type_label(pr) if pr.purchase_type else None,
+        "required_by": iso(pr.required_by),
+    }
+
+
 def serialize(po: PurchaseOrder, db: Session, *, full: bool = True, current_user: dict | None = None,
-              pr=_UNSET, quote=_UNSET, step=_UNSET, item_count: int | None = None) -> dict:
+              pr=_UNSET, quote=_UNSET, step=_UNSET, item_count: int | None = None, vendor=_UNSET) -> dict:
     """One PO. A list passes what it already looked up for the whole page
     (serialize_many), so a row costs no queries of its own."""
 
@@ -1139,6 +1246,8 @@ def serialize(po: PurchaseOrder, db: Session, *, full: bool = True, current_user
         quote = db.query(VendorQuotation.quotation_number).filter(VendorQuotation.id == po.quotation_id).scalar()
     if step is _UNSET:
         step = pending_step(po, db)
+    if vendor is _UNSET:
+        vendor = db.query(Vendor).filter(Vendor.id == po.vendor_id).first()
 
     data = {
         "id": po.id,
@@ -1192,6 +1301,13 @@ def serialize(po: PurchaseOrder, db: Session, *, full: bool = True, current_user
         "next_actions": [a for a, target in ACTIONS.items() if target in POStatus.MOVES.get(po.status, ())],
         "waiting_on": serialize_step(step, db) if step else None,
         "requester_name": pr.requester_name if pr else None,
+        # The list's own columns: who the vendor is and where, what the
+        # order is for, who in procurement has it and when the request began.
+        "vendor_email": vendor.email if vendor else None,
+        "vendor_location": ", ".join(p for p in (vendor.city, vendor.state) if p) if vendor else None,
+        "purpose": requisitions.type_label(pr) if pr and pr.purchase_type else None,
+        "assigned_name": (pr.assigned_name if pr and pr.assigned_name else po.created_by_name),
+        "pr_date": iso(pr.created_at) if pr else None,
     }
     if current_user is not None:
         data["can_decide"] = may_decide(step, po, current_user)
@@ -1224,6 +1340,13 @@ def serialize(po: PurchaseOrder, db: Session, *, full: bool = True, current_user
             }
             for i in po.items
         ]
+        # The request behind the order and the vendor, as the detail page shows them.
+        data["requisition"] = request_info(pr, db) if pr else None
+        data["vendor"] = {
+            "name": vendor.name, "contact_person": vendor.contact_person, "designation": vendor.designation,
+            "mobile": vendor.mobile, "email": vendor.email, "address": vendor.address, "city": vendor.city,
+            "state": vendor.state, "pin_code": vendor.pin_code, "gstin": vendor.gstin, "pan": vendor.pan,
+        } if vendor else None
         data["approvals"] = [serialize_step(a, db) for a in approvals(po, db)]
         data["payments"] = payments(po, db)
         data["activity"] = activity_rows(db, entity_type="purchase_order", entity_id=po.id)
@@ -1258,22 +1381,40 @@ def serialize_many(pos: list[PurchaseOrder], db: Session, current_user: dict | N
         .filter(PurchaseOrderItem.purchase_order_id.in_(ids))
         .group_by(PurchaseOrderItem.purchase_order_id).all()
     )
+    vendors = {v.id: v for v in db.query(Vendor).filter(Vendor.id.in_({po.vendor_id for po in pos})).all()}
     return [
         serialize(po, db, full=False, current_user=current_user, pr=prs.get(po.requisition_id),
-                  quote=quotes.get(po.quotation_id), step=steps.get(po.id), item_count=counts.get(po.id, 0))
+                  quote=quotes.get(po.quotation_id), step=steps.get(po.id), item_count=counts.get(po.id, 0),
+                  vendor=vendors.get(po.vendor_id))
         for po in pos
     ]
 
 
+#: The tabs on the Purchase Order list, each a group of statuses.
+STAGES = {
+    "draft": (POStatus.DRAFT,),
+    "pending": (POStatus.PENDING_APPROVAL,),
+    "confirmed": (POStatus.APPROVED, POStatus.SENT, POStatus.ACKNOWLEDGED, POStatus.PARTIALLY_RECEIVED),
+    "completed": (POStatus.FULLY_RECEIVED, POStatus.CLOSED),
+    "cancelled": (POStatus.CANCELLED,),
+}
+
+
 def list_orders(db: Session, *, search: str | None = None, status: str | None = None,
                 vendor_id: int | None = None, requisition_id: int | None = None,
-                page: int = 1, size: int = 20) -> dict:
+                page: int = 1, size: int = 20, stage: str | None = None) -> dict:
     query = db.query(PurchaseOrder)
 
     from sqlalchemy import func
 
     counts = dict(db.query(PurchaseOrder.status, func.count(PurchaseOrder.id)).group_by(PurchaseOrder.status).all())
+    stages = {name: sum(counts.get(s, 0) for s in statuses) for name, statuses in STAGES.items()}
+    stages["all"] = sum(counts.values())
 
+    if stage:
+        if stage.lower() not in STAGES:
+            raise HTTPException(status_code=400, detail=f"Unknown stage {stage}.")
+        query = query.filter(PurchaseOrder.status.in_(STAGES[stage.lower()]))
     if status:
         query = query.filter(PurchaseOrder.status == status.upper())
     if vendor_id:
@@ -1287,7 +1428,8 @@ def list_orders(db: Session, *, search: str | None = None, status: str | None = 
     total = query.count()
     size = min(max(size, 1), 100)
     rows = query.order_by(PurchaseOrder.id.desc()).offset(max(0, (page - 1) * size)).limit(size).all()
-    return {"data": serialize_many(rows, db), "total": total, "counts": counts, "summary": summary(db)}
+    return {"data": serialize_many(rows, db), "total": total, "counts": counts, "stages": stages,
+            "summary": summary(db)}
 
 
 # ----------------------------------------------------------------------
@@ -1611,6 +1753,7 @@ def requisition_prefill(pr_id, current_user: dict, db: Session) -> dict:
         "purchase_type_other": pr.purchase_type_other,
         "purpose": pr.purpose,
         "preferred_vendor_id": pr.preferred_vendor_id,
+        "request": request_info(pr, db),
         "items": [
             {
                 "id": i.id, "product_name": i.product_name, "sku": i.sku,
@@ -1739,6 +1882,15 @@ def summary(db: Session) -> dict:
         return int(count), float(value)
 
     committed = total(COMMITTED)
+    drafts = total((POStatus.DRAFT,))
+    # Every order that is not cancelled.
+    open_statuses = tuple(s for name in ("draft", "pending", "confirmed", "completed") for s in STAGES[name])
+    every = total(open_statuses)
+    month = today().replace(day=1)
+    before = (month - timedelta(days=1)).replace(day=1)
+
+    def raised(*conditions) -> int:
+        return int(db.query(func.count(PurchaseOrder.id)).filter(PurchaseOrder.status.in_(open_statuses), *conditions).scalar())
     pending = total((POStatus.PENDING_APPROVAL,))
     to_receive = total(TO_RECEIVE)
     received = total(RECEIVED)
@@ -1757,6 +1909,9 @@ def summary(db: Session) -> dict:
     )
     return {
         "committed": {"count": committed[0], "value": committed[1]},
+        "drafts": {"count": drafts[0], "value": drafts[1]},
+        "total": {"count": every[0], "value": every[1], "this_month": raised(PurchaseOrder.po_date >= month),
+                  "last_month": raised(PurchaseOrder.po_date >= before, PurchaseOrder.po_date < month)},
         "pending_approval": {"count": pending[0], "value": pending[1]},
         "to_receive": {"count": to_receive[0], "value": to_receive[1]},
         "received": {"count": received[0], "value": received[1]},

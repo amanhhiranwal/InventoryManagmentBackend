@@ -352,7 +352,7 @@ def _asked(lines) -> list[dict]:
 
 
 def _hold(pr: PurchaseRequisition, warehouse_id, asked: list[dict], remarks: str | None,
-          current_user: dict, db: Session) -> StockDocument:
+          current_user: dict, db: Session, reason: str | None = None) -> StockDocument:
     from app.services.procurement import desk
     from app.services.stock.documents import StockDocumentService
 
@@ -374,7 +374,7 @@ def _hold(pr: PurchaseRequisition, warehouse_id, asked: list[dict], remarks: str
         doc_number=next_reference(db, StockDocument, "doc_number", f"{(company.company_code or 'CO').upper()}-DIS"),
         doc_type=DEPARTMENT_ISSUE_DOC, company_id=warehouse.company_id, warehouse_id=warehouse.id,
         status=SUBMITTED, submitted_at=datetime.utcnow(), movement_date=today(),
-        reason=f"Allocated to {pr.pr_number}", remarks=remarks, created_by=user_id, created_by_name=name,
+        reason=reason or f"Allocated to {pr.pr_number}", remarks=remarks, created_by=user_id, created_by_name=name,
         holds_reservation=True,
     )
     db.add(document)
@@ -399,6 +399,105 @@ def _hold(pr: PurchaseRequisition, warehouse_id, asked: list[dict], remarks: str
     document.lines = held
     db.flush()
     return document
+
+
+def issue_received(grn, current_user: dict, db: Session) -> list[dict]:
+    """Goods bought for a pre-requisition, once accepted into stock, go on to
+    the person who asked: an issue to them for their share is raised for the
+    store to approve, as the allocation from stock was.
+
+    Only a request that went through stock allocation is served this way
+    (older requests and a procurement team's own PR have no one to hand
+    over to), and never more than a line still needs - so two receipts, or
+    stock already held for it, cannot hand over twice.
+
+    A refused issue never fails the quality check. If the issue cannot be
+    raised (the store is not the requisition's company's, a serial-numbered
+    product came in without serial numbers) it is left undone, written to
+    the request's history and sent to procurement's bell, and the store can
+    still raise the issue from Stock > Department Issues. What happened for
+    each request is returned, so the caller can show it.
+    """
+
+    from app.models.procurement import PurchaseOrder, PurchaseOrderItem, PurchaseRequisitionItem
+    from app.services.procurement import purchase_orders
+
+    if not grn.purchase_order_id:
+        return []
+    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == grn.purchase_order_id).first()
+    if po is None:
+        return []
+    # The session does not autoflush: the accepted stock must be in the
+    # tables before the issue looks for it to hold.
+    db.flush()
+
+    # What the GRN accepted, per requisition: line -> quantity and serials.
+    accepted: dict[int, dict[int, dict]] = {}
+    for line in grn.lines:
+        quantity = Decimal(line.qty_accepted or 0)
+        if line.non_stock or not line.po_item_id or quantity <= 0:
+            continue
+        po_item = db.query(PurchaseOrderItem).filter(PurchaseOrderItem.id == line.po_item_id).first()
+        if po_item is None or po_item.requisition_item_id is None:
+            continue
+        item = db.query(PurchaseRequisitionItem).filter(PurchaseRequisitionItem.id == po_item.requisition_item_id).first()
+        if item is None:
+            continue
+        slot = accepted.setdefault(item.requisition_id, {}).setdefault(item.id, {"quantity": Decimal(0), "serials": []})
+        slot["quantity"] += quantity
+        slot["serials"] += list(line.serials or [])
+
+    results = []
+    for pr_id, lines in accepted.items():
+        pr = requisitions.get(pr_id, db, lock=True)
+        if (pr.allocated_at is None or is_direct(pr) or pr.status != PRStatus.APPROVED
+                or pr.goods_received_at is not None):
+            continue
+
+        issued = purchase_orders.issued_quantities(pr.id, db)
+        items = {item.id: item for item in pr.items}
+        asked = []
+        for item_id, got in lines.items():
+            item = items[item_id]
+            still = Decimal(str(purchase_orders.needed(item))) - Decimal(str(issued.get(item_id, 0)))
+            quantity = min(got["quantity"], still)
+            if quantity <= 0:
+                continue
+            serials = got["serials"][:int(quantity)] if got["serials"] else []
+            asked.append({"item_id": item_id, "quantity": quantity, "serials": serials})
+        if not asked:
+            continue
+
+        units = sum((row["quantity"] for row in asked), Decimal(0))
+        remarks = f"Received on {grn.grn_number} against {po.po_number}"
+        result = {"requisition_id": pr.id, "pr_number": pr.pr_number, "units": float(units),
+                  "document": None, "error": None}
+        try:
+            # Its own savepoint: a refusal undoes the half-built issue and
+            # nothing else of the quality check.
+            with db.begin_nested():
+                document = _hold(pr, str(grn.warehouse_id), asked, remarks, current_user, db,
+                                 reason=f"Received for {pr.pr_number} on {po.po_number}")
+            result["document"] = document.doc_number
+            log(db, current_user, entity_type="requisition", entity_id=pr.id, requisition_id=pr.id,
+                action="Issued To Requester On Receipt", remarks=remarks,
+                new={"units": float(units), "issue": document.doc_number, "purchase_order": po.po_number})
+            notify(db, [str(pr.requested_by)], module=MODULE, entity_id=pr.id, action="Goods Arrived",
+                   message=(f"{units.normalize():f} unit(s) bought for {pr.pr_number} have arrived; the store is "
+                            f"issuing them to you under {document.doc_number}."),
+                   link=requisitions.link(pr), current_user=current_user)
+        except HTTPException as error:
+            result["error"] = str(error.detail)
+            log(db, current_user, entity_type="requisition", entity_id=pr.id, requisition_id=pr.id,
+                action="Issue On Receipt Not Raised", remarks=result["error"],
+                new={"units": float(units), "grn": grn.grn_number, "purchase_order": po.po_number})
+            owner = [str(pr.assigned_to)] if pr.assigned_to else []
+            notify(db, owner, module=MODULE, entity_id=pr.id, action="Issue On Receipt Not Raised",
+                   message=(f"Goods for {pr.pr_number} were accepted on {grn.grn_number} but could not be issued to "
+                            f"the requester: {result['error']} Raise the issue from Stock > Department Issues."),
+                   link=requisitions.link(pr), current_user=current_user)
+        results.append(result)
+    return results
 
 
 # ----------------------------------------------------------------------

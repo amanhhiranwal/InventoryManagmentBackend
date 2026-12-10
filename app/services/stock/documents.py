@@ -330,7 +330,9 @@ class StockDocumentService:
 
         lines = StockDocumentService._lines(DEPARTMENT_ISSUE_DOC, payload.lines, warehouse, db)
         items = {item.id: item for item in pr.items}
-        ordered = purchase_orders.ordered_quantities(pr.id, db)
+        # What is still on its way: goods that have arrived and passed quality
+        # check are in stock and may be issued against their order.
+        ordered = purchase_orders.still_on_order(pr.id, db)
         issued = purchase_orders.issued_quantities(pr.id, db, excluding_document=doc.id)
         asked: dict[int, Decimal] = {}
         for index, (line, raw) in enumerate(zip(lines, payload.lines), start=1):

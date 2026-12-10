@@ -739,10 +739,11 @@ def get_payment_calendar(start: str | None = None, end: str | None = None, statu
 
 @router.get("/purchase-orders")
 def list_purchase_orders(search: str | None = None, status: str | None = None, vendor_id: int | None = None,
-                         requisition_id: int | None = None, page: int = 1, size: int = 20,
+                         requisition_id: int | None = None, page: int = 1, size: int = 20, stage: str | None = None,
                          db: Session = Depends(get_db), current_user=Depends(require_permission("purchase_order.read"))):
     return {"success": True, **purchase_orders.list_orders(db, search=search, status=status, vendor_id=vendor_id,
-                                                           requisition_id=requisition_id, page=page, size=size)}
+                                                           requisition_id=requisition_id, page=page, size=size,
+                                                           stage=stage)}
 
 
 @router.post("/purchase-orders")
