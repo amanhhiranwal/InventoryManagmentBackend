@@ -14,11 +14,15 @@ import sys
 import uuid
 from datetime import datetime, timedelta
 
+from io import BytesIO
+
 from fastapi import HTTPException
+from openpyxl import load_workbook
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
 from app.database.postgres import engine
+from app.middleware.permission_middleware import require_granted
 from app.models.menu import MenuItem
 from app.models.notification import Notification
 from app.models.permission import Permission
@@ -37,6 +41,7 @@ from app.models.user import User
 from app.models.user_company import UserCompany
 from app.models.user_role import UserRole
 from app.routes import procurement as procurement_routes
+from app.services import export_service
 from app.services.menu_service import MenuService
 from app.services.procurement import desk, masters, purchase_orders, purchase_pdf, purchase_request, requisitions
 from app.services.procurement.common import today
@@ -505,8 +510,38 @@ try:
           and listing["stages"]["all"] >= 1 and listing["stages"]["completed"] >= 1, str(listing["stages"]))
     check("the KPI row gives the total and the drafts",
           {"total", "drafts", "committed", "pending_approval"} <= set(listing["summary"]), str(listing["summary"].keys()))
+    by_value = purchase_orders.list_orders(db, sort="value", direction="desc", size=10)["data"]
+    check("sorted by value, largest first", len(by_value) > 1
+          and all(a["grand_total"] >= b["grand_total"] for a, b in zip(by_value, by_value[1:])), str([r["grand_total"] for r in by_value]))
+    by_number = [r["po_number"] for r in purchase_orders.list_orders(db, sort="po_number", direction="asc", size=10)["data"]]
+    check("by number, lowest first", by_number == sorted(by_number), str(by_number))
+    check("by the date of the request", len(purchase_orders.list_orders(db, sort="pr_date", direction="desc", size=5)["data"]) > 0)
+    status, detail = refused(lambda: purchase_orders.list_orders(db, sort="grand_total; drop table x"))
+    check("any other column is refused", status == 400 and "Cannot sort" in detail, f"{status} {detail}")
+    status, detail = refused(lambda: purchase_orders.list_orders(db, sort="value", direction="sideways"))
+    check("and so is a direction that is not asc or desc", status == 400, f"{status} {detail}")
     status, detail = refused(lambda: purchase_orders.list_orders(db, stage="nonsense"))
     check("a tab that does not exist is refused", status == 400 and "Unknown stage" in detail, f"{status} {detail}")
+
+    print("\nExport Data")
+    book = load_workbook(BytesIO(export_service.purchase_orders(store_user, db)), read_only=True)
+    sheet_rows = list(book.active.iter_rows(values_only=True))
+    head = list(sheet_rows[0])
+    mine = [dict(zip(head, r)) for r in sheet_rows[1:] if r[head.index("PO Number")] == order.po_number]
+    check("the file has the order, with the list's columns",
+          len(mine) == 1 and head[:3] == ["PO Number", "PO Date", "Vendor Name"], str(head))
+    check("its vendor, place, purpose, value and status read as on screen",
+          (mine[0]["Vendor Email"], mine[0]["Vendor Location"], mine[0]["Purpose"], mine[0]["Order Value"], mine[0]["Status"])
+          == (f"vendor.{tag}@mailinator.com", "Noida, Uttar Pradesh", "Stock", float(order.grand_total), "Closed"),
+          str(mine[0]))
+    check("and its requisition and who has it", (mine[0]["Requisition"], mine[0]["Assigned To"])
+          == (bought.pr_number, buyer.first_name + " " + buyer.last_name), str(mine[0]))
+    check("every order is there, not a page of them", len(sheet_rows) - 1 >= db.query(PurchaseOrder).count(),
+          f"{len(sheet_rows) - 1} rows for {db.query(PurchaseOrder).count()} orders")
+    status, detail = refused(lambda: require_granted("purchase_order.export")(current_user=who(buyer), db=db))
+    check("downloading needs its own tick, not just the right to read", status == 403, f"{status} {detail}")
+    check("a super admin needs none",
+          require_granted("purchase_order.export")(current_user=who(buyer, admin=True), db=db) is not None)
 
     print("\nWhen the issue cannot be raised")
     other_bought = requisitions.create(payload(items=[{"product_name": "Panel", "sku": sku, "category": "Interactive Flat Panel",

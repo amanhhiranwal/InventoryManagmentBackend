@@ -322,3 +322,50 @@ def sales_orders(current_user: dict, db: Session) -> bytes:
             companies.get(order.company_id, ""),
         ])
     return workbook("Sales Orders", headers, out)
+
+
+#: The words the Purchase Order list uses for each stored status.
+PO_STATUSES = {
+    "DRAFT": "Draft", "PENDING_APPROVAL": "Pending Approval", "APPROVED": "Approved", "SENT": "Sent",
+    "ACKNOWLEDGED": "Acknowledged", "PARTIALLY_RECEIVED": "Part Received", "FULLY_RECEIVED": "Fully Received",
+    "CLOSED": "Closed", "CANCELLED": "Cancelled",
+}
+
+
+def purchase_orders(current_user: dict, db: Session) -> bytes:
+    """Every purchase order, as the Purchase Order list reads them: that list
+    shows all of them to whoever may open it, so the file does too."""
+
+    from app.models.procurement import PurchaseOrder, PurchaseRequisition
+    from app.services.procurement import purchase_orders as orders
+
+    headers = ["PO Number", "PO Date", "Vendor Name", "Vendor Email", "Vendor Location", "Requisition", "Purpose",
+               "Order Value", "Assigned To", "PR Date", "Expected Delivery", "Payment Terms", "Status", "Created By"]
+    out = []
+    query = db.query(PurchaseOrder).order_by(PurchaseOrder.id.desc())
+    # In pages of 500: the lookups for a page are read once, not per row.
+    for start in range(0, query.count(), 500):
+        page = query.offset(start).limit(500).all()
+        shown = {row["id"]: row for row in orders.serialize_many(page, db)}
+        requests = {pr.id: pr for pr in db.query(PurchaseRequisition).filter(
+            PurchaseRequisition.id.in_({po.requisition_id for po in page})).all()}
+        for po in page:
+            row = shown[po.id]
+            request = requests.get(po.requisition_id)
+            out.append([
+                po.po_number,
+                _date(po.po_date),
+                row["vendor_name"] or "",
+                row["vendor_email"] or "",
+                row["vendor_location"] or "",
+                row["pr_number"] or "",
+                row["purpose"] or "",
+                _money(po.grand_total),
+                row["assigned_name"] or "",
+                _date(request.created_at) if request else None,
+                po.expected_delivery,
+                po.payment_terms or "",
+                PO_STATUSES.get(po.status, po.status or ""),
+                po.created_by_name or "",
+            ])
+    return workbook("Purchase Orders", headers, out)

@@ -1400,9 +1400,20 @@ STAGES = {
 }
 
 
+#: The columns the Purchase Order list can be sorted by.
+SORTS = {
+    "po_number": PurchaseOrder.po_number,
+    "vendor": PurchaseOrder.vendor_name,
+    "value": PurchaseOrder.grand_total,
+    "status": PurchaseOrder.status,
+    "pr_date": PurchaseRequisition.created_at,
+}
+
+
 def list_orders(db: Session, *, search: str | None = None, status: str | None = None,
                 vendor_id: int | None = None, requisition_id: int | None = None,
-                page: int = 1, size: int = 20, stage: str | None = None) -> dict:
+                page: int = 1, size: int = 20, stage: str | None = None,
+                sort: str | None = None, direction: str | None = None) -> dict:
     query = db.query(PurchaseOrder)
 
     from sqlalchemy import func
@@ -1425,9 +1436,21 @@ def list_orders(db: Session, *, search: str | None = None, status: str | None = 
         like = f"%{search.strip()}%"
         query = query.filter(or_(PurchaseOrder.po_number.ilike(like), PurchaseOrder.vendor_name.ilike(like)))
 
+    if sort:
+        if sort not in SORTS:
+            raise HTTPException(status_code=400, detail=f"Cannot sort purchase orders by {sort}.")
+        if direction and direction.lower() not in ("asc", "desc"):
+            raise HTTPException(status_code=400, detail="Sort ascending (asc) or descending (desc).")
+        if sort == "pr_date":
+            query = query.join(PurchaseRequisition, PurchaseRequisition.id == PurchaseOrder.requisition_id)
+        column = SORTS[sort]
+        order = (column.asc() if (direction or "asc").lower() == "asc" else column.desc(), PurchaseOrder.id.desc())
+    else:
+        order = (PurchaseOrder.id.desc(),)
+
     total = query.count()
     size = min(max(size, 1), 100)
-    rows = query.order_by(PurchaseOrder.id.desc()).offset(max(0, (page - 1) * size)).limit(size).all()
+    rows = query.order_by(*order).offset(max(0, (page - 1) * size)).limit(size).all()
     return {"data": serialize_many(rows, db), "total": total, "counts": counts, "stages": stages,
             "summary": summary(db)}
 
