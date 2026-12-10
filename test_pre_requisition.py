@@ -271,6 +271,38 @@ try:
     check("sent, it waits on the approver", own.purchase_status == "PENDING_APPROVAL"
           and requisitions.serialize(own, db, who(boss))["can_decide_purchase"], own.purchase_status)
 
+    print("\nA delivery address typed in for Others")
+
+    def elsewhere(parts=None, **line):
+        item = {"product_name": "Stand", "category": "Accessories", "quantity": 2, "est_unit_price": 500, "tax_percent": 18,
+                "delivery_location": "Client site", **line}
+        if parts is not None:
+            item["delivery_parts"] = parts
+        return direct(items=[item])
+
+    site = {"line1": "Plot 4, Sector 62", "line2": "Near the metro", "city": "Noida", "state": "Uttar Pradesh", "pincode": "201301"}
+    status, detail = refused(lambda: purchase_request.save_direct(elsewhere({**site, "pincode": "20130"}), who(buyer), db))
+    check("a PIN code must be six digits", status == 400 and "six digits" in detail, f"{status} {detail}")
+    status, detail = refused(lambda: purchase_request.save_direct(elsewhere({**site, "line1": "x" * 201}), who(buyer), db))
+    check("a part that is too long is refused, not cut short", status == 400 and "longer than 200" in detail, f"{status} {detail}")
+    half = purchase_request.save_direct(elsewhere({"line1": "Plot 4", "city": "Noida"}), who(buyer), db)
+    check("a half-typed address is kept in a draft", half.items[0].delivery_parts["line1"] == "Plot 4"
+          and half.items[0].delivery_parts["pincode"] == "", str(half.items[0].delivery_parts))
+    status, detail = refused(lambda: purchase_request.save_direct(
+        {**elsewhere({"line1": "Plot 4", "city": "Noida"}), "submit": True}, who(buyer), db))
+    check("but cannot be sent until line 1, city, state and PIN code are there",
+          status == 400 and "complete the delivery address" in detail, f"{status} {detail}")
+    placed = purchase_request.save_direct(elsewhere(site), who(buyer), db)
+    check("the parts are laid out as an address", placed.items[0].delivery_address
+          == "Plot 4, Sector 62\nNear the metro\nNoida, Uttar Pradesh - 201301", repr(placed.items[0].delivery_address))
+    data = requisitions.serialize(placed, db, who(buyer))
+    check("and come back as parts, to be edited again", data["items"][0]["delivery_parts"] == site, str(data["items"][0]["delivery_parts"]))
+    check("the PDF carries the laid-out address", purchase_pdf.render(placed, db).startswith(b"%PDF"))
+    older = purchase_request.save_direct(elsewhere(None, delivery_address="12 Old Road, Delhi"), who(buyer), db)
+    check("one block of text, as older callers send it, still saves", older.items[0].delivery_address == "12 Old Road, Delhi"
+          and older.items[0].delivery_parts is None, str(older.items[0].delivery_address))
+    check("a warehouse brings its own address and no parts", own.items[0].delivery_parts is None and bool(own.items[0].delivery_address))
+
     print("\nCancelling while it waits")
     quiet = purchase_request.save_direct(direct(), who(buyer), db)
     status, detail = refused(lambda: desk.set_status(quiet.id, "CANCELLED", None, who(buyer), db))

@@ -257,6 +257,7 @@ def serialize_item(item: PurchaseRequisitionItem) -> dict:
         "delivery_location_id": str(item.delivery_location_id) if item.delivery_location_id else None,
         "delivery_location": item.delivery_location,
         "delivery_address": item.delivery_address,
+        "delivery_parts": item.delivery_parts,
     }
 
 
