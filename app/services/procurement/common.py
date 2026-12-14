@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.references import next_number
+from app.core.references import next_number, peek_next
 from app.core.timezone import iso, now_ist
 from app.models.procurement import ProcurementActivity
 from app.models.user import User
@@ -301,8 +301,9 @@ def jsonable(value):
 # ----------------------------------------------------------------------
 # Numbers
 # ----------------------------------------------------------------------
-def next_reference(db: Session, model, column: str, prefix: str, *, yearly: bool = True, width: int = 5) -> str:
-    """The next reference in a series - PR-2026-00001, VEN-00001 - never reused."""
+def _series(db: Session, model, column: str, prefix: str, yearly: bool, width: int):
+    """A series' printed lead, its counter's name, the highest number on
+    record, and whether a number is already used."""
 
     year = now_ist().year
     lead = f"{prefix}-{year}-" if yearly else f"{prefix}-"
@@ -320,7 +321,26 @@ def next_reference(db: Session, model, column: str, prefix: str, *, yearly: bool
     def taken(number: int) -> bool:
         return db.query(model.id).filter(field == f"{lead}{number:0{width}d}").first() is not None
 
+    return lead, series, issued_so_far, taken
+
+
+def next_reference(db: Session, model, column: str, prefix: str, *, yearly: bool = True, width: int = 5) -> str:
+    """The next reference in a series - PR-2026-00001, VEN-00001 - never reused."""
+
+    lead, series, issued_so_far, taken = _series(db, model, column, prefix, yearly, width)
     return f"{lead}{next_number(db, series, issued_so_far, taken):0{width}d}"
+
+
+def peek_reference(db: Session, model, column: str, prefix: str, *, yearly: bool = True, width: int = 5) -> str:
+    """What next_reference would give now, without taking it, for a form to
+    show. Not a promise: whoever saves first gets it."""
+
+    lead, series, issued_so_far, taken = _series(db, model, column, prefix, yearly, width)
+    number = peek_next(db, series, issued_so_far)
+    # A counter that has fallen behind the data would show a used number.
+    if taken(number):
+        number = max(number, issued_so_far()) + 1
+    return f"{lead}{number:0{width}d}"
 
 
 # ----------------------------------------------------------------------

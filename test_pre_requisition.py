@@ -44,7 +44,7 @@ from app.routes import procurement as procurement_routes
 from app.services import export_service
 from app.services.menu_service import MenuService
 from app.services.procurement import desk, masters, purchase_orders, purchase_pdf, purchase_request, requisitions
-from app.services.procurement.common import today
+from app.services.procurement.common import peek_reference, today
 from app.schemas.stock import GrnDecision, GrnInspect, GrnLine, GrnSave
 from app.services.stock import catalogue_sync
 from app.services.stock.documents import StockDocumentService
@@ -163,7 +163,20 @@ try:
     check("withdrawing one that was sent needs a reason", status == 400 and "needs remarks" in detail, f"{status} {detail}")
     requisitions.cancel(sent.id, "Raised twice by mistake", who(requester), db)
     check("and with one it is cancelled", sent.status == "CANCELLED", sent.status)
+    def upcoming():
+        return peek_reference(db, PurchaseRequisition, "pr_number", "RE")
+
+    shown = procurement_routes.requisition_meta(db=db, current_user=who(requester))["data"]["next_number"]
+    check("the form is given the next number, and looking does not take it", shown == upcoming() == upcoming(), shown)
     pr = requisitions.create(payload(submit=True), who(requester), db)
+    check("which is the one the next request gets", pr.pr_number == shown, f"{shown} {pr.pr_number}")
+    check("and the form then moves on", upcoming() > shown, upcoming())
+    # Wound back so that the plain next number is one already printed.
+    issued = int(pr.pr_number.rsplit("-", 1)[1])
+    counter = {"n": f"re_{today().year}"}
+    db.execute(text("update document_counter set seq = :s where name = :n"), {**counter, "s": issued - 1})
+    check("a counter that fell behind skips the used number", upcoming() > pr.pr_number, f"{upcoming()} {pr.pr_number}")
+    db.execute(text("update document_counter set seq = :s where name = :n"), {**counter, "s": issued})
     data = requisitions.serialize(pr, db, who(manager))
     check("it is numbered RE and goes to the reporting manager",
           pr.pr_number.startswith("RE-") and data["can_decide"] and data["stage"] == "PENDING", str(data["pr_number"]))
