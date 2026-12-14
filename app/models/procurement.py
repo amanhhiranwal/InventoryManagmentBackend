@@ -142,6 +142,13 @@ class Vendor(Base):
     account_type = Column(String(10), nullable=True)
     #: Nine digits, from the IFSC lookup or the cheque.
     micr = Column(String(9), nullable=True)
+    #: The PIN code of the bank branch.
+    bank_pin = Column(String(10), nullable=True)
+
+    #: As the Purchase Order shows them.
+    website = Column(String(255), nullable=True)
+    coi_number = Column(String(60), nullable=True)
+    registration_no = Column(String(60), nullable=True)
 
     product_categories = Column(JSON, nullable=True)
     brands = Column(JSON, nullable=True)
@@ -526,6 +533,12 @@ class PurchaseOrder(Base):
     vendor_gstin = Column(String(20), nullable=True)
     vendor_reference = Column(String(100), nullable=True)
     quotation_version = Column(String(40), nullable=True)
+
+    #: Who to reach at the vendor about this order.
+    contact_name = Column(String(150), nullable=True)
+    contact_designation = Column(String(100), nullable=True)
+    contact_mobile = Column(String(30), nullable=True)
+    contact_email = Column(String(200), nullable=True)
 
     bill_to = Column(String(600), nullable=True)
     ship_to = Column(String(600), nullable=True)

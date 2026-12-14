@@ -687,6 +687,13 @@ def update_vendor(vendor_id: int, payload: Body, db: Session = Depends(get_db),
     return _ok(vendors.serialize(vendors.update(vendor_id, payload, current_user, db), db, full=True), "Vendor updated.")
 
 
+@router.patch("/vendors/{vendor_id}/bank")
+def update_vendor_bank(vendor_id: int, payload: Body, db: Session = Depends(get_db),
+                       current_user=Depends(require_permission("vendor.manage"))):
+    return _ok(vendors.serialize(vendors.update_bank(vendor_id, payload, current_user, db), db, full=True),
+               "Bank details saved.")
+
+
 @router.post("/vendors/{vendor_id}/action")
 def vendor_action(vendor_id: int, payload: Body, db: Session = Depends(get_db),
                   current_user=Depends(require_permission("vendor.read"))):

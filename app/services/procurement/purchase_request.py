@@ -19,7 +19,14 @@ from pydantic import ValidationError
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.procurement import PURCHASE_STAGE, ApprovalStep, PRStatus, ProcurementStatus, PurchaseStatus
+from app.core.procurement import (
+    PRE_REQUISITION_TYPES,
+    PURCHASE_STAGE,
+    ApprovalStep,
+    PRStatus,
+    ProcurementStatus,
+    PurchaseStatus,
+)
 from app.core.stock import CREATE_DEPARTMENT_ISSUE, DEPARTMENT_ISSUE_DOC, DRAFT, POSTED, SUBMITTED
 from app.core.stock import REJECTED_DOC
 from app.models.company import Company
@@ -762,6 +769,13 @@ def save_direct(payload: dict, current_user: dict, db: Session, pr_id: int | Non
             raise HTTPException(status_code=409, detail="This purchase requisition can no longer be changed.")
         _assert_nothing_ordered(pr, db)
         action = "Purchase Requisition Updated"
+
+    # The form offers the same types as a pre-requisition. A draft saved
+    # earlier under another type keeps it until it is changed.
+    chosen = (text(payload.get("purchase_type")) or "").upper()
+    if chosen and chosen not in PRE_REQUISITION_TYPES and chosen != pr.purchase_type:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Requisition type is Stock, Project, Production or Others.")
 
     send = bool(payload.get("submit"))
     remarks = text(payload.get("remarks"), 2000)

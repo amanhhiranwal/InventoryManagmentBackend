@@ -288,6 +288,10 @@ try:
 
     status, detail = refused(lambda: purchase_request.save_direct(direct(), who(requester), db))
     check("only procurement adds one", status == 403, f"{status} {detail}")
+    for kind in ("OFFICE", "SALES_ORDER"):
+        status, detail = refused(lambda: purchase_request.save_direct(direct(purchase_type=kind), who(buyer), db))
+        check(f"the form takes the pre-requisition's types only, not {kind}",
+              status == 400 and "Stock, Project, Production or Others" in detail, f"{status} {detail}")
     status, detail = refused(lambda: purchase_request.save_direct(
         direct(items=[{"product_name": "Stand", "quantity": 2}], submit=True), who(buyer), db))
     check("it cannot be sent without price and address",
