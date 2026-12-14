@@ -324,6 +324,52 @@ def sales_orders(current_user: dict, db: Session) -> bytes:
     return workbook("Sales Orders", headers, out)
 
 
+#: The words the Pre-Requisition list uses for each stage.
+REQUISITION_STAGES = {
+    "NEW": "New", "DRAFT": "Draft", "PENDING": "Pending", "APPROVED": "Approved",
+    "COMPLETED": "Completed", "REJECTED": "Rejected", "CANCELLED": "Cancelled",
+}
+
+
+def pre_requisitions(current_user: dict, db: Session) -> bytes:
+    """Every pre-requisition on the reader's own list: the same rows the page
+    shows them, so the file never says more than the screen."""
+
+    from app.models.procurement import PurchaseRequisition
+    from app.services.procurement import requisitions
+
+    headers = ["RE Number", "PR Number", "Requested Date", "Requestor", "Requestor Email", "Location",
+               "Department", "Company", "Requisition Type", "Priority", "Required By", "Items",
+               "Assigned To", "Status"]
+    scope, seen = requisitions.visible(current_user, db)
+    # As on screen: "New" is procurement's word, others see it approved.
+    stages = {**REQUISITION_STAGES, "NEW": "Approved"} if scope == "mine" else REQUISITION_STAGES
+    query = db.query(PurchaseRequisition).filter(*seen).order_by(*requisitions.list_order(None, None))
+    out = []
+    # In pages of 500: the lookups for a page are read once, not per row.
+    for start in range(0, query.count(), 500):
+        page = query.offset(start).limit(500).all()
+        for pr, row in zip(page, requisitions.serialize_many(page, db)):
+            out.append([
+                row["pr_number"],
+                row["purchase_number"] or "",
+                _date(pr.pr_date),
+                row["requester_name"] or "",
+                row["requester_email"] or "",
+                row["requester_location"] or "",
+                row["department_name"] or "",
+                row["company_name"] or "",
+                row["purchase_type_label"] or "",
+                row["priority_label"] or "",
+                _date(pr.required_by),
+                row["item_count"],
+                # As on screen: whoever it waits on, otherwise who has it.
+                (row["waiting_on"] or {}).get("approver_label") or row["assigned_name"] or "",
+                stages.get(row["stage"], row["stage"]),
+            ])
+    return workbook("Pre-Requisitions", headers, out)
+
+
 #: The words the Purchase Order list uses for each stored status.
 PO_STATUSES = {
     "DRAFT": "Draft", "PENDING_APPROVAL": "Pending Approval", "APPROVED": "Approved", "SENT": "Sent",

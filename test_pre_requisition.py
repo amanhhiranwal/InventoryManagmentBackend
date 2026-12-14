@@ -135,13 +135,27 @@ try:
 
     print("\nThe pre-requisition")
     status, detail = refused(lambda: requisitions.create(payload(purchase_type="OFFICE"), who(requester), db))
-    check("only Stock, Project or Production", status == 400 and "Stock, Project or Production" in detail, detail)
+    check("only the employee's types", status == 400 and "Stock, Project, Production or Others" in detail, detail)
     status, detail = refused(lambda: requisitions.create(payload(purchase_type="PROJECT", submit=True), who(requester), db))
     check("a Project request needs its project", status == 400 and "Select the project" in detail, detail)
     draft = requisitions.create(payload(purchase_type=""), who(requester), db)
     check("a draft may wait for its type", draft.status == "DRAFT" and draft.purchase_type == "", draft.purchase_type)
     status, detail = refused(lambda: requisitions.submit(draft.id, who(requester), db))
-    check("but cannot be sent without it", status == 400 and "Stock, Project or Production" in detail, detail)
+    check("but cannot be sent without it", status == 400 and "Stock, Project, Production or Others" in detail, detail)
+    status, detail = refused(lambda: requisitions.create(payload(purchase_type="OTHER", submit=True), who(requester), db))
+    check("Others has to say what", status == 400 and "Specify the requisition type" in detail, detail)
+    named = requisitions.create(payload(purchase_type="OTHER", purchase_type_other="Trade show booth", submit=True),
+                                who(requester), db)
+    check("and then reads as such", requisitions.type_label(named) == "Others: Trade show booth", requisitions.type_label(named))
+    waiting = requisitions.list_mine(who(manager), db, search=named.pr_number, stage="PENDING")
+    check("the manager has it on their own list while it waits", waiting["total"] == 1, str(waiting["total"]))
+    check("someone it does not concern has not", requisitions.list_mine(who(storekeeper), db, search=named.pr_number)["total"] == 0)
+    requisitions.decide(named.id, "RETURN", "Which show is it for?", who(manager), db)
+    check("sent back, it is under Rejected and not Draft",
+          requisitions.list_mine(who(manager), db, search=named.pr_number, stage="REJECTED")["total"] == 1
+          and requisitions.list_mine(who(requester), db, search=named.pr_number, stage="DRAFT")["total"] == 0)
+    status, detail = refused(lambda: requisitions.list_mine(who(manager), db, sort="nonsense"))
+    check("an unknown sort column is refused", status == 400 and "Cannot sort" in detail, f"{status} {detail}")
     requisitions.cancel(draft.id, None, who(requester), db)
     check("a draft that was never sent is dropped without a reason", draft.status == "CANCELLED", draft.status)
     sent = requisitions.create(payload(submit=True), who(requester), db)
@@ -156,6 +170,7 @@ try:
     check("no purpose or delivery address is asked", pr.status == "PENDING_APPROVAL", pr.status)
     requisitions.decide(pr.id, "APPROVE", None, who(manager), db)
     check("approved, it is New for procurement", requisitions.stage_of(pr) == "NEW", requisitions.stage_of(pr))
+    check("and the manager still sees it", requisitions.list_mine(who(manager), db, search=pr.pr_number)["total"] == 1)
     listed = requisitions.list_mine(who(buyer), db, search=pr.pr_number)
     check("and procurement sees it on the list", listed["scope"] == "procurement" and listed["total"] == 1, str(listed["total"]))
 
@@ -542,6 +557,20 @@ try:
     check("downloading needs its own tick, not just the right to read", status == 403, f"{status} {detail}")
     check("a super admin needs none",
           require_granted("purchase_order.export")(current_user=who(buyer, admin=True), db=db) is not None)
+
+    status, detail = refused(lambda: require_granted("requisition.export")(current_user=who(requester), db=db))
+    check("exporting pre-requisitions needs its own tick", status == 403, f"{status} {detail}")
+    sheet = load_workbook(BytesIO(export_service.pre_requisitions(who(manager), db))).active
+    numbers = {row[0] for row in sheet.iter_rows(min_row=2, values_only=True)}
+    waiting_row = requisitions.create(payload(submit=True), who(requester), db)
+    sheet = load_workbook(BytesIO(export_service.pre_requisitions(who(manager), db))).active
+    by_number = {row[0]: row for row in sheet.iter_rows(min_row=2, values_only=True)}
+    label = requisitions.serialize(waiting_row, db)["waiting_on"]["approver_label"]
+    check("a waiting request exports with whom it waits on", label and by_number[waiting_row.pr_number][12] == label,
+          str(by_number.get(waiting_row.pr_number)))
+    numbers = set(by_number)
+    check("and the file holds what that person's list holds",
+          numbers == {row["pr_number"] for row in requisitions.list_mine(who(manager), db, size=100)["data"]}, str(numbers))
 
     print("\nWhen the issue cannot be raised")
     other_bought = requisitions.create(payload(items=[{"product_name": "Panel", "sku": sku, "category": "Interactive Flat Panel",

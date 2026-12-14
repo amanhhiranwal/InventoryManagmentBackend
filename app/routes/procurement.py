@@ -324,9 +324,10 @@ def vendor_options(db: Session = Depends(get_db), current_user=Depends(get_curre
 @router.get("/purchase-requisitions/mine")
 def my_requisitions(status: str | None = None, search: str | None = None, page: int = 1, size: int = 20,
                     stage: str | None = None, priority: str | None = None, purchase_type: str | None = None,
+                    sort: str | None = None, direction: str | None = None,
                     db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     result = requisitions.list_mine(current_user, db, status=status, search=search, page=page, size=size, stage=stage,
-                                    priority=priority, purchase_type=purchase_type)
+                                    priority=priority, purchase_type=purchase_type, sort=sort, direction=direction)
     return {"success": True, **result}
 
 

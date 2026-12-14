@@ -19,7 +19,7 @@ from datetime import date, datetime, timedelta
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_
+from sqlalchemy import String, cast, func, or_
 from sqlalchemy.orm import Session
 
 from app.core.procurement import (
@@ -192,8 +192,10 @@ def stage_of(pr: PurchaseRequisition) -> str:
     """Where the request stands, as the list's tabs sort it. Kept in step
     with ``_stage_filters``."""
 
-    if pr.status in PRStatus.EDITABLE:
+    if pr.status == PRStatus.DRAFT:
         return "DRAFT"
+    if pr.status in (PRStatus.RETURNED, PRStatus.REJECTED):
+        return "REJECTED"
     if pr.status == PRStatus.PENDING_APPROVAL or pr.purchase_status == PurchaseStatus.PENDING_APPROVAL:
         return "PENDING"
     if pr.status != PRStatus.APPROVED:
@@ -221,7 +223,8 @@ def _stage_filters() -> dict:
         "NEW": settled & P.allocated_at.is_(None) & P.purchase_number.is_(None) & or_(
             P.procurement_status.is_(None),
             P.procurement_status.in_((ProcurementStatus.AWAITING, ProcurementStatus.ASSIGNED))),
-        "DRAFT": P.status.in_(PRStatus.EDITABLE),
+        "DRAFT": P.status == PRStatus.DRAFT,
+        "REJECTED": P.status.in_((PRStatus.RETURNED, PRStatus.REJECTED)),
         "PENDING": or_(P.status == PRStatus.PENDING_APPROVAL,
                        (P.status == PRStatus.APPROVED) & (P.purchase_status == PurchaseStatus.PENDING_APPROVAL)),
         "COMPLETED": settled & P.procurement_status.in_(
@@ -553,12 +556,12 @@ def _apply(pr: PurchaseRequisition, payload: dict, current_user: dict, db: Sessi
     if sent and sent not in PURCHASE_TYPES:
         raise HTTPException(status_code=400, detail="Choose a purchase type from the list.")
     # ``priced`` is procurement raising its own; anything else is an
-    # employee's pre-requisition, which has the three types. A draft of one
+    # employee's pre-requisition, which has its own types. A draft of one
     # may be saved before its type is chosen: sending it asks for it.
     if priced:
         purchase_type = sent or pr.purchase_type or "OTHER"
     elif sent and sent not in PRE_REQUISITION_TYPES:
-        raise HTTPException(status_code=400, detail="Requisition type is Stock, Project or Production.")
+        raise HTTPException(status_code=400, detail="Requisition type is Stock, Project, Production or Others.")
     else:
         purchase_type = sent or (pr.purchase_type if pr.purchase_type in PRE_REQUISITION_TYPES else "")
 
@@ -724,7 +727,9 @@ def assert_complete(pr: PurchaseRequisition, db: Session, current_user: dict, *,
         if pr.purchase_type == "SALES_ORDER" and not pr.sales_order_id:
             problems.append("Pick the sales order this purchase is for.")
     elif pr.purchase_type not in PRE_REQUISITION_TYPES:
-        problems.append("Requisition type is Stock, Project or Production.")
+        problems.append("Requisition type is Stock, Project, Production or Others.")
+    elif pr.purchase_type == "OTHER" and not pr.purchase_type_other:
+        problems.append("Specify the requisition type.")
     if direct:
         if not pr.purpose:
             problems.append("Say why this is needed - the business justification.")
@@ -1202,25 +1207,78 @@ def search_filters(search: str | None, priority: str | None = None, purchase_typ
     return where
 
 
-def list_mine(current_user: dict, db: Session, status: str | None = None, search: str | None = None,
-              page: int = 1, size: int = 20, stage: str | None = None, priority: str | None = None,
-              purchase_type: str | None = None) -> dict:
-    """The pre-requisitions this person sees: their own; procurement also
-    every approved one, to act on; a super admin all of them (``scope`` says
-    which)."""
+def _approved_by(me: UUID | None, db: Session):
+    """The requests this person confirms or has decided as manager, whatever
+    became of them since. Purchase approvals are not counted: those are
+    followed on the Purchase Requisition and Purchase Order lists."""
+
+    if me is None:
+        return PurchaseRequisition.id.in_([])
+    step = PurchaseRequisitionApproval
+    return PurchaseRequisition.id.in_(
+        db.query(step.requisition_id).filter(
+            or_(step.stage.is_(None), step.stage != PURCHASE_STAGE),
+            or_(step.decided_by == me, cast(step.approver_ids, String).like(f'%"{me}"%')),
+        )
+    )
+
+
+def visible(current_user: dict, db: Session) -> tuple[str, list]:
+    """Which pre-requisitions this person's list holds: the scope's name and
+    the SQL conditions. The export reads the same ones."""
 
     me = as_uuid(current_user.get("user_id"))
     if is_super_admin(current_user):
         scope, seen = "all", []
     elif has_permission(current_user, "procurement.read", db):
         scope = "procurement"
-        seen = [or_(PurchaseRequisition.requested_by == me, PurchaseRequisition.status == PRStatus.APPROVED)]
+        seen = [or_(PurchaseRequisition.requested_by == me, _approved_by(me, db),
+                    PurchaseRequisition.status == PRStatus.APPROVED)]
     else:
-        scope, seen = "mine", [PurchaseRequisition.requested_by == me]
+        scope, seen = "mine", [or_(PurchaseRequisition.requested_by == me, _approved_by(me, db))]
     # A purchase requisition raised on its own has no pre-requisition: it is
     # on the Purchase Requisition list, not here.
     seen.append(or_(PurchaseRequisition.purchase_number.is_(None),
                     PurchaseRequisition.purchase_number != PurchaseRequisition.pr_number))
+    return scope, seen
+
+
+#: The column headers the list can be sorted by.
+SORTS = {
+    "number": (PurchaseRequisition.pr_number,),
+    "requestor": (PurchaseRequisition.requester_name,),
+    "purpose": (PurchaseRequisition.purchase_type,),
+    "cost_center": (PurchaseRequisition.company_name,),
+    "assigned": (PurchaseRequisition.assigned_name,),
+    "date": (PurchaseRequisition.pr_date,),
+    "status": (PurchaseRequisition.status, PurchaseRequisition.procurement_status),
+}
+
+
+def list_order(sort: str | None, direction: str | None) -> tuple:
+    """A pressed column header; otherwise what moved last - raised, sent or
+    approved - comes first, so a request just approved is on top."""
+
+    P = PurchaseRequisition
+    if not sort:
+        return (func.coalesce(P.approved_at, P.submitted_at, P.created_at).desc(), P.id.desc())
+    if sort not in SORTS:
+        raise HTTPException(status_code=400, detail=f"Cannot sort requisitions by {sort}.")
+    way = (direction or "asc").lower()
+    if way not in ("asc", "desc"):
+        raise HTTPException(status_code=400, detail="Sort ascending (asc) or descending (desc).")
+    return (*(column.asc() if way == "asc" else column.desc() for column in SORTS[sort]), P.id.desc())
+
+
+def list_mine(current_user: dict, db: Session, status: str | None = None, search: str | None = None,
+              page: int = 1, size: int = 20, stage: str | None = None, priority: str | None = None,
+              purchase_type: str | None = None, sort: str | None = None, direction: str | None = None) -> dict:
+    """The pre-requisitions this person sees: their own and the ones they
+    approve as manager; procurement also every approved one, to act on; a
+    super admin all of them (``scope`` says which)."""
+
+    order = list_order(sort, direction)
+    scope, seen = visible(current_user, db)
 
     def count(*where) -> int:
         return db.query(func.count(PurchaseRequisition.id)).filter(*seen, *where).scalar() or 0
@@ -1237,10 +1295,7 @@ def list_mine(current_user: dict, db: Session, status: str | None = None, search
     query = query.filter(*search_filters(search, priority, purchase_type))
 
     total = query.count()
-    rows = (
-        query.order_by(PurchaseRequisition.id.desc())
-        .offset(max(0, (page - 1) * size)).limit(min(max(size, 1), 100)).all()
-    )
+    rows = query.order_by(*order).offset(max(0, (page - 1) * size)).limit(min(max(size, 1), 100)).all()
 
     # The figures across the top: raised this month against last month, what
     # came from stock, what waits and what is done.
@@ -1310,7 +1365,7 @@ def list_for_approval(current_user: dict, db: Session) -> dict:
     waiting = serialize_many(
         db.query(PurchaseRequisition)
         .filter(PurchaseRequisition.id.in_(pending_ids or [-1]))
-        .order_by(PurchaseRequisition.submitted_at).all(),
+        .order_by(PurchaseRequisition.submitted_at.desc()).all(),
         db, current_user,
     )
 
@@ -1363,6 +1418,6 @@ def _purchases_waiting(me: str, current_user: dict, db: Session) -> list[dict]:
     ids = [row[0] for row in steps.distinct().all()]
     return serialize_many(
         db.query(PurchaseRequisition).filter(PurchaseRequisition.id.in_(ids or [-1]))
-        .order_by(PurchaseRequisition.purchase_submitted_at).all(),
+        .order_by(PurchaseRequisition.purchase_submitted_at.desc()).all(),
         db, current_user,
     )

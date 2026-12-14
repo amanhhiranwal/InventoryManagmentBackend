@@ -825,7 +825,7 @@ try:
         r = api("post", "/purchase-requisitions", anil, json=pr_payload([LINE_A], purchase_type="SALES_ORDER",
                                                                       sales_order_id=hidden[0]))
         check("and a pre-requisition cannot be raised against a sales order",
-              r.status_code == 400 and "Stock, Project or Production" in r.text, f"{r.status_code} {r.text[:120]}")
+              r.status_code == 400 and "Stock, Project, Production or Others" in r.text, f"{r.status_code} {r.text[:120]}")
         if ok(r):
             made["prs"].append(data(r)["id"])
     else:
@@ -855,7 +855,7 @@ try:
           "SALES_ORDER" in [t["value"] for t in data(api("get", "/purchase-requisitions/meta", anil))["purchase_types"]])
     check("they cannot list sales orders", api("get", "/purchase-requisitions/sales-orders", clerk_token).status_code == 403)
     r = api("post", "/purchase-requisitions", clerk_token, json=pr_payload([LINE_A], purchase_type="SALES_ORDER"))
-    check("nor raise a requisition against one", r.status_code == 400 and "Stock, Project or Production" in r.text, r.text[:150])
+    check("nor raise a requisition against one", r.status_code == 400 and "Stock, Project, Production or Others" in r.text, r.text[:150])
     r = api("post", "/purchase-requisitions", clerk_token, json=pr_payload([LINE_A], submit=True))
     check("they raise an ordinary requisition, which goes to their manager", ok(r)
           and "Priya" in (data(r)["waiting_on"] or {}).get("approver_label", ""), r.text[:200])
