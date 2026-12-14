@@ -148,7 +148,11 @@ try:
                                 who(requester), db)
     check("and then reads as such", requisitions.type_label(named) == "Others: Trade show booth", requisitions.type_label(named))
     waiting = requisitions.list_mine(who(manager), db, search=named.pr_number, stage="PENDING")
-    check("the manager has it on their own list while it waits", waiting["total"] == 1, str(waiting["total"]))
+    check("the manager has it on their own list while it waits, to decide",
+          waiting["total"] == 1 and waiting["data"][0]["can_decide"], str(waiting["total"]))
+    queue = requisitions.list_for_approval(who(manager), db)
+    check("and it is not sent a second time with the purchase approvals", set(queue) == {"purchases", "decided"}
+          and named.id not in [r["id"] for r in queue["purchases"]], str(sorted(queue)))
     check("someone it does not concern has not", requisitions.list_mine(who(storekeeper), db, search=named.pr_number)["total"] == 0)
     requisitions.decide(named.id, "RETURN", "Which show is it for?", who(manager), db)
     check("sent back, it is under Rejected and not Draft",

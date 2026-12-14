@@ -157,10 +157,10 @@ try:
     steps = data(api("get", f"/purchase-requisitions/{pr['id']}", anil))["approvals"]
     check("and on nobody else - the amount bands are for the PO", len(steps) == 1, str(steps))
 
-    queue = data(api("get", "/purchase-requisitions/approvals", priya))
-    check("it is in the manager's Waiting on me", any(p["id"] == pr["id"] for p in queue["pending"]))
-    queue = data(api("get", "/purchase-requisitions/approvals", deepa))
-    check("and not in a colleague's", not any(p["id"] == pr["id"] for p in queue["pending"]))
+    waiting = {p["id"]: p for p in data(api("get", "/purchase-requisitions/mine?stage=PENDING&size=100", priya))}
+    check("it is on the manager's Pending list, for them to decide", waiting.get(pr["id"], {}).get("can_decide") is True)
+    theirs = data(api("get", "/purchase-requisitions/mine?stage=PENDING&size=100", deepa))
+    check("and not on a colleague's", not any(p["id"] == pr["id"] for p in theirs))
 
     r = api("put", f"/purchase-requisitions/{pr['id']}", anil, json=pr_payload([LINE_A]))
     check("the employee cannot edit it once submitted", r.status_code == 409, r.text[:150])

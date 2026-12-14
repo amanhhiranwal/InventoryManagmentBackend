@@ -336,8 +336,8 @@ def my_requisitions(status: str | None = None, search: str | None = None, page: 
 
 @router.get("/purchase-requisitions/approvals")
 def requisitions_for_approval(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    """What waits on this person: requisitions (a manager confirming a need)
-    and purchase orders (the amount-based approval), plus PRs they decided."""
+    """Purchase requisitions and orders waiting on this person, plus the
+    requests they decided. Pre-requisitions are on /mine, under Pending."""
     data = requisitions.list_for_approval(current_user, db)
     data["purchase_orders"] = purchase_orders.list_waiting(current_user, db)
     return _ok(data)

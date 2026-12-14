@@ -1338,36 +1338,14 @@ def _units_from_stock(seen: list, db: Session) -> float:
 
 
 def list_for_approval(current_user: dict, db: Session) -> dict:
-    """PRs waiting on this person's decision now, and those they decided.
+    """Purchase requisitions waiting on this person's decision, and the
+    requests they have decided.
 
-    Only the pending steps that name this person are read (all of them
-    for a super admin, who stands in for anyone), rather than every
-    pending PR in the business.
+    A pre-requisition waiting on them is not repeated here: it is on their
+    own list, under Pending (see ``list_mine``).
     """
 
-    from sqlalchemy import String, cast
-
     me = str(current_user.get("user_id") or "")
-
-    steps = db.query(PurchaseRequisitionApproval.requisition_id).join(
-        PurchaseRequisition,
-        (PurchaseRequisition.id == PurchaseRequisitionApproval.requisition_id)
-        & (PurchaseRequisition.approval_round == PurchaseRequisitionApproval.round),
-    ).filter(
-        PurchaseRequisition.status == PRStatus.PENDING_APPROVAL,
-        PurchaseRequisitionApproval.decision == "PENDING",
-        PurchaseRequisition.requested_by != as_uuid(me),
-    )
-    if not is_super_admin(current_user):
-        steps = steps.filter(cast(PurchaseRequisitionApproval.approver_ids, String).like(f'%"{me}"%'))
-
-    pending_ids = [row[0] for row in steps.distinct().all()]
-    waiting = serialize_many(
-        db.query(PurchaseRequisition)
-        .filter(PurchaseRequisition.id.in_(pending_ids or [-1]))
-        .order_by(PurchaseRequisition.submitted_at.desc()).all(),
-        db, current_user,
-    )
 
     # This person's latest decision on each PR they decided, so the history
     # can be split into what they approved and what they sent back or rejected.
@@ -1395,7 +1373,7 @@ def list_for_approval(current_user: dict, db: Session) -> dict:
             row["my_remarks"] = step.remarks
             decided.append(row)
 
-    return {"pending": waiting, "purchases": _purchases_waiting(me, current_user, db), "decided": decided}
+    return {"purchases": _purchases_waiting(me, current_user, db), "decided": decided}
 
 
 def _purchases_waiting(me: str, current_user: dict, db: Session) -> list[dict]:
