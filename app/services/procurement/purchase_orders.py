@@ -19,6 +19,7 @@ not part of this module. The PO is not sent anywhere by the system:
 procurement downloads the PDF, shares it and marks it sent.
 """
 
+import re
 from datetime import date, datetime, timedelta
 from io import BytesIO
 
@@ -26,14 +27,17 @@ from fastapi import HTTPException
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from app.core.field_checks import check_email, check_mobile, digits
 from app.core.procurement import (
     CREDIT_DAY_OPTIONS,
     PAYMENT_MODES,
     PAYMENT_TERMS,
+    PRE_REQUISITION_TYPES,
     ApprovalStep,
     POStatus,
     PRStatus,
     ProcurementStatus,
+    PurchaseStatus,
     QuotationStatus,
 )
 from app.core.timezone import iso
@@ -59,6 +63,7 @@ from app.services.procurement.common import (
     log,
     money,
     next_reference,
+    peek_reference,
     notify,
     require,
     text,
@@ -1262,6 +1267,10 @@ def serialize(po: PurchaseOrder, db: Session, *, full: bool = True, current_user
         "vendor_address": po.vendor_address,
         "vendor_gstin": po.vendor_gstin,
         "vendor_reference": po.vendor_reference,
+        "contact_name": po.contact_name,
+        "contact_designation": po.contact_designation,
+        "contact_mobile": po.contact_mobile,
+        "contact_email": po.contact_email,
         "quotation_id": po.quotation_id,
         "quotation_number": quote,
         "quotation_version": po.quotation_version,
@@ -1349,6 +1358,9 @@ def serialize(po: PurchaseOrder, db: Session, *, full: bool = True, current_user
         } if vendor else None
         data["approvals"] = [serialize_step(a, db) for a in approvals(po, db)]
         data["payments"] = payments(po, db)
+        # The files sent with the order, kept with the vendor's quotation.
+        files = db.query(VendorQuotation.attachments).filter(VendorQuotation.id == po.quotation_id).scalar()
+        data["attachments"] = files or []
         data["activity"] = activity_rows(db, entity_type="purchase_order", entity_id=po.id)
 
     return data
@@ -1499,6 +1511,8 @@ def form_meta(current_user: dict, db: Session) -> dict:
         ],
         "terms": DEFAULT_TERMS,
         "gst_rates": list(GST_RATES),
+        # The number the order will take, unless someone saves one first.
+        "next_number": peek_reference(db, PurchaseOrder, "po_number", "PO"),
     }
 
 
@@ -1523,6 +1537,42 @@ def _direct_date(value, field: str) -> date:
         return date.fromisoformat(str(value)[:10])
     except ValueError:
         raise HTTPException(status_code=400, detail=f"The {field} is not a date.")
+
+
+def _direct_contact(payload: dict) -> dict:
+    """Who to reach at the vendor about the order: all four are asked for."""
+
+    name = text(payload.get("contact_name"), 150)
+    designation = text(payload.get("contact_designation"), 100)
+    if not name:
+        raise HTTPException(status_code=400, detail="Enter the primary contact's full name.")
+    if not designation:
+        raise HTTPException(status_code=400, detail="Enter the primary contact's designation.")
+    code = text(payload.get("contact_dial_code"), 6) or "+91"
+    if not re.fullmatch(r"\+\d{1,4}", code):
+        raise HTTPException(status_code=400, detail="Choose the mobile number's country code.")
+    number = text(payload.get("contact_mobile"), 30)
+    if code == "+91":
+        check_mobile(number, required=True)
+    elif not number or not 6 <= len(digits(number)) <= 15:
+        raise HTTPException(status_code=400, detail="Enter the primary contact's mobile number.")
+    number = digits(number)
+    email = check_email(payload.get("contact_email"), required=True)
+    return {"contact_name": name, "contact_designation": designation,
+            "contact_mobile": f"{code} {number}", "contact_email": email[:200]}
+
+
+def _typed_ship_to(parts) -> str:
+    """A delivery address typed into the form, checked and laid out as the
+    purchase requisition's is."""
+
+    from app.services.procurement.purchase_request import ADDRESS_REQUIRED, _address_parts, _address_text
+
+    checked = _address_parts("Delivery address", parts)
+    if not checked or not all(checked.get(key) for key in ADDRESS_REQUIRED):
+        raise HTTPException(status_code=400,
+                            detail="Complete the delivery address (street address, PIN code, city and state).")
+    return _address_text(checked)[:600]
 
 
 def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrder:
@@ -1555,7 +1605,8 @@ def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrd
     expected = _direct_date(payload.get("expected_delivery"), "expected delivery date")
     if expected < today():
         raise HTTPException(status_code=400, detail="The expected delivery date cannot be in the past.")
-    ship_to = text(payload.get("ship_to"), 600)
+    _direct_contact(payload)
+    ship_to = _typed_ship_to(payload["ship_parts"]) if payload.get("ship_parts") else text(payload.get("ship_to"), 600)
     if not ship_to:
         raise HTTPException(status_code=400, detail="Enter where the goods are to be delivered (Ship To).")
 
@@ -1570,6 +1621,10 @@ def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrd
     if payload.get("requisition_id") not in (None, ""):
         return _direct_against_requisition(payload, raw_lines, company_id, vendor_id, expected, ship_to,
                                            current_user, db)
+
+    # A new purchase takes the same requisition types as the other forms.
+    if (text(payload.get("purchase_type")) or "STOCK").upper() not in PRE_REQUISITION_TYPES:
+        raise HTTPException(status_code=400, detail="Requisition type is Stock, Project, Production or Others.")
 
     pr_lines, priced = [], []
     for number, raw in enumerate(raw_lines, start=1):
@@ -1652,6 +1707,8 @@ def _finish_direct(payload: dict, pr: PurchaseRequisition, quotation: VendorQuot
         "terms": terms if isinstance(terms, list) and any(str(t).strip() for t in terms) else None,
         "remarks": payload.get("remarks"),
     }, current_user, db, commit=False)
+    for key, value in _direct_contact(payload).items():
+        setattr(po, key, value)
     # What the buyer typed wins over the quotation's own wording.
     for key in ("delivery_terms", "freight_terms", "warranty_terms"):
         value = text(payload.get(key), 300)
@@ -1715,7 +1772,9 @@ def _still_to_order(pr: PurchaseRequisition, db: Session) -> list[tuple]:
 
 def requisition_options(current_user: dict, db: Session) -> list[dict]:
     """Approved desk requisitions of the caller's companies with lines not yet
-    on a live PO, newest first, for the form's Requisition picker."""
+    on a live PO, newest first, for the form's Requisition picker. One whose
+    purchase requisition still waits for approval is not offered: it would be
+    refused."""
 
     require(current_user, "purchase_order.manage", db)
     require(current_user, "procurement.manage", db)
@@ -1724,6 +1783,8 @@ def requisition_options(current_user: dict, db: Session) -> list[dict]:
         db.query(PurchaseRequisition)
         .filter(PurchaseRequisition.status == PRStatus.APPROVED,
                 PurchaseRequisition.procurement_status.notin_(_OPEN_FOR_PO_BLOCKED),
+                or_(PurchaseRequisition.purchase_number.is_(None),
+                    PurchaseRequisition.purchase_status == PurchaseStatus.APPROVED),
                 PurchaseRequisition.company_id.in_(mine or ["00000000-0000-0000-0000-000000000000"]))
         .order_by(PurchaseRequisition.id.desc())
         .limit(200)
@@ -1735,7 +1796,7 @@ def requisition_options(current_user: dict, db: Session) -> list[dict]:
         open_lines = [i for i in pr.items if i.id not in taken]
         if open_lines:
             result.append({
-                "id": pr.id, "pr_number": pr.pr_number, "purpose": pr.purpose,
+                "id": pr.id, "pr_number": pr.pr_number, "purchase_number": pr.purchase_number, "purpose": pr.purpose,
                 "company_name": pr.company_name, "requester_name": pr.requester_name,
                 "required_by": iso(pr.required_by), "open_lines": len(open_lines),
             })
@@ -1756,8 +1817,12 @@ def requisition_prefill(pr_id, current_user: dict, db: Session) -> dict:
     # A purchase requisition gives each line its delivery address.
     places = {(i.delivery_location, i.delivery_address) for i, _ in open_items if i.delivery_address}
     location, address = pr.delivery_location, pr.delivery_address
+    fields = None
     if not address and len(places) == 1:
         location, address = next(iter(places))
+        rows = [requisitions.serialize_item(i) for i, _ in open_items if i.delivery_address]
+        requisitions._lay_out_warehouses(rows, db)
+        fields = rows[0]["delivery_fields"]
     quotations = (
         db.query(VendorQuotation)
         .filter(VendorQuotation.requisition_id == pr.id, VendorQuotation.is_latest.is_(True),
@@ -1773,6 +1838,7 @@ def requisition_prefill(pr_id, current_user: dict, db: Session) -> dict:
         "required_by": iso(pr.required_by),
         "delivery_location": location,
         "delivery_address": address,
+        "delivery_fields": fields,
         "purchase_type_other": pr.purchase_type_other,
         "purpose": pr.purpose,
         "preferred_vendor_id": pr.preferred_vendor_id,
@@ -1783,6 +1849,7 @@ def requisition_prefill(pr_id, current_user: dict, db: Session) -> dict:
                 "hsn": _hsn_for_sku(i.sku) if i.sku else None, "uom": i.uom or "Nos",
                 "quantity": quantity,
                 "est_unit_price": i.est_unit_price, "tax_percent": i.tax_percent,
+                "specification": i.specification, "category": i.category,
             }
             for i, quantity in open_items
         ],

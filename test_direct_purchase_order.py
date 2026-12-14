@@ -110,6 +110,8 @@ def body(**changes):
         "delivery_terms": "Door delivery", "warranty_terms": "1 year",
         "terms": ["Deliver between 10 am and 5 pm.", "Quote this PO number on the invoice."],
         "remarks": f"Direct PO test {TAG}",
+        "contact_name": "Arjun Mehta", "contact_designation": "Sales Manager",
+        "contact_dial_code": "+91", "contact_mobile": "98765 43210", "contact_email": f"arjun.{TAG.lower()}@mailinator.com",
         "items": [
             {"sku": SKU, "quantity": 4, "uom": "Nos", "unit_rate": 2500, "gst_rate": 18},
             {"product_name": "Installation service", "quantity": 1, "uom": "Job", "unit_rate": 1000, "gst_rate": 18,
@@ -136,6 +138,22 @@ try:
     r = api("get", "/purchase-orders/form-meta", salesperson)
     check("no purchase_order.manage, no form", r.status_code == 403, str(r.status_code))
 
+    check("the form shows the number the order will take", str(meta.get("next_number", "")).startswith("PO-"), str(meta.get("next_number")))
+
+    print("\nBank details corrected from the order form")
+    bank = {"account_holder": "Acme Pvt Ltd", "bank_name": "HDFC Bank", "branch": "MG Road", "account_number": "50200084729104",
+            "ifsc": "hdfc0000128", "bank_pin": "201302"}
+    before_name = scalar("select name from vendor where id = :i", i=good_vendor)
+    r = api("patch", f"/vendors/{good_vendor}/bank", salesperson, json=bank)
+    check("refused: without vendor.manage", r.status_code == 403, str(r.status_code))
+    r = api("patch", f"/vendors/{good_vendor}/bank", admin, json={**bank, "ifsc": "nonsense"})
+    check("refused: an IFSC that is not one", r.status_code == 400 and "IFSC" in r.text, r.text[:160])
+    r = api("patch", f"/vendors/{good_vendor}/bank", admin, json=bank)
+    saved = data(r) if r.status_code == 200 else {}
+    check("saved, the IFSC in capitals, and nothing else about the vendor changed",
+          saved.get("ifsc") == "HDFC0000128" and saved.get("account_number") == "50200084729104"
+          and saved.get("bank_pin") == "201302" and saved.get("name") == before_name, r.text[:200])
+
     print("\nRefusals")
     before = prs_now()
     cases = [
@@ -151,6 +169,12 @@ try:
         ("no Ship To", admin, body(ship_to=""), 400, "Ship To"),
         ("an unapproved vendor", admin, body(vendor_id=draft_vendor), 409, None),
         ("bad payment terms, found after the requisition is built", admin, body(payment_term_type="NONSENSE"), 400, None),
+        ("no contact name", admin, body(contact_name=" "), 400, "full name"),
+        ("no contact designation", admin, body(contact_designation=""), 400, "designation"),
+        ("an Indian mobile number that is not ten digits", admin, body(contact_mobile="98765"), 400, "digits"),
+        ("a contact email that is not one", admin, body(contact_email="arjun at example"), 400, "email"),
+        ("a requisition type the forms no longer offer", admin, body(purchase_type="OFFICE"), 400, "Stock, Project"),
+        ("a typed delivery address that is half done", admin, body(ship_to="", ship_parts={"line1": "Plot 4", "city": "Noida"}), 400, "Complete the delivery address"),
     ]
     for name, token, payload, code, word in cases:
         r = api("post", "/purchase-orders/direct", token, json=payload)
@@ -159,8 +183,10 @@ try:
     check("and not one refusal left a requisition behind", prs_now() == before, f"{before} -> {prs_now()}")
 
     print("\nA direct PO")
-    r = api("post", "/purchase-orders/direct", buyer, json=body())
+    paper = {"key": f"test-{TAG}.pdf", "name": "Quotation.pdf", "size": 10, "type": "application/pdf"}
+    r = api("post", "/purchase-orders/direct", buyer, json=body(attachments=[paper]))
     po = data(r)
+    check("documents sent with the order come back on it", po.get("attachments") == [paper], str(po.get("attachments")))
     check("a buyer creates it as a draft", r.status_code == 200 and po["status"] == "DRAFT", r.text[:200])
     pos.append(po.get("id"))
     lines = {i["product_name"]: i for i in po["items"]}
@@ -177,7 +203,18 @@ try:
           and po["terms"] == body()["terms"] and po["warranty_terms"] == "1 year" and po["delivery_terms"] == "Door delivery",
           str({k: po.get(k) for k in ("expected_delivery", "ship_to", "terms", "warranty_terms")})[:300])
     pr_status = scalar("select status || '/' || procurement_status from purchase_requisition where id = :i", i=po["requisition_id"])
+    check("the primary contact is kept with the order",
+          (po["contact_name"], po["contact_designation"], po["contact_mobile"], po["contact_email"])
+          == ("Arjun Mehta", "Sales Manager", "+91 9876543210", f"arjun.{TAG.lower()}@mailinator.com"),
+          str({k: po.get(k) for k in ("contact_name", "contact_mobile", "contact_email")}))
     check("behind it, an approved requisition with its PO raised", pr_status.startswith("APPROVED/"), pr_status)
+    typed = api("post", "/purchase-orders/direct", buyer, json=body(
+        ship_to="", contact_dial_code="+1", contact_mobile="(512) 555-0100",
+        ship_parts={"line1": "1 Market Street", "city": "Austin", "state": "Texas", "pincode": "73301", "country": "United States"}))
+    check("a typed delivery address is laid out on the order, and another country's number is taken",
+          typed.status_code == 200 and data(typed)["ship_to"] == "1 Market Street\nAustin, Texas - 73301, United States"
+          and data(typed)["contact_mobile"] == "+1 5125550100", typed.text[:200])
+    pos.append((data(typed) or {}).get("id") if typed.status_code == 200 else None)
     check("and the vendor's quotation, selected",
           scalar("select status from vendor_quotation where id = :i", i=po["quotation_id"]) == "SELECTED")
     check("the requisition is for that company",

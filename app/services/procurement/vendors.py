@@ -110,6 +110,10 @@ def _apply(vendor: Vendor, payload: dict) -> None:
     vendor.bank_address = text(payload.get("bank_address"), 500)
     vendor.account_type = account_type
     vendor.micr = micr
+    vendor.bank_pin = check_pin(payload.get("bank_pin"), field="Bank PIN code") or None
+    vendor.website = text(payload.get("website"), 255)
+    vendor.coi_number = text(payload.get("coi_number"), 60)
+    vendor.registration_no = text(payload.get("registration_no"), 60)
     vendor.product_categories = _list_of(payload.get("product_categories"))
     vendor.brands = _list_of(payload.get("brands"))
     if payload.get("payment_term_type"):
@@ -170,15 +174,49 @@ def update(vendor_id: int, payload: dict, current_user: dict, db: Session) -> Ve
         if duplicate:
             raise HTTPException(status_code=409, detail=f"{duplicate.name} ({duplicate.vendor_code}) already has that GSTIN.")
 
-    # A changed GSTIN, account number or IFSC has to be checked again: the
-    # account number and IFSC together are where the money goes.
     after = {"name": vendor.name, "gstin": vendor.gstin, "account_number": vendor.account_number, "ifsc": vendor.ifsc}
-    if vendor.documents_verified and any(before[key] != after[key] for key in ("gstin", "account_number", "ifsc")):
+    _recheck_if_changed(vendor, before, after)
+
+    log(db, current_user, entity_type="vendor", entity_id=vendor.id, action="Vendor Updated",
+        previous=before, new=after)
+    db.commit()
+    db.refresh(vendor)
+    return vendor
+
+
+def _recheck_if_changed(vendor: Vendor, before: dict, after: dict) -> None:
+    """A changed GSTIN, account number or IFSC has to be checked again: the
+    account number and IFSC together are where the money goes."""
+
+    if vendor.documents_verified and any(before.get(key) != after.get(key) for key in ("gstin", "account_number", "ifsc")):
         vendor.documents_verified = False
         vendor.verified_by = None
         vendor.verified_at = None
 
-    log(db, current_user, entity_type="vendor", entity_id=vendor.id, action="Vendor Updated",
+
+#: What the Purchase Order's Banking Details edits, with each field's length.
+BANK_FIELDS = {"account_holder": 150, "bank_name": 150, "branch": 150, "account_number": 40}
+
+
+def update_bank(vendor_id: int, payload: dict, current_user: dict, db: Session) -> Vendor:
+    """The bank details alone, as they are corrected from a purchase order.
+    Nothing else about the vendor is touched."""
+
+    vendor = get(vendor_id, db)
+    before = {"account_number": vendor.account_number, "ifsc": vendor.ifsc}
+
+    ifsc = (text(payload.get("ifsc"), 15) or "").upper() or None
+    if ifsc and not IFSC.match(ifsc):
+        raise HTTPException(status_code=400, detail=f"{ifsc} is not an IFSC - four letters, 0, then six characters.")
+    bank_pin = check_pin(payload.get("bank_pin"), field="Bank PIN code") or None
+
+    for field, limit in BANK_FIELDS.items():
+        setattr(vendor, field, text(payload.get(field), limit))
+    vendor.ifsc, vendor.bank_pin = ifsc, bank_pin
+
+    after = {"account_number": vendor.account_number, "ifsc": vendor.ifsc}
+    _recheck_if_changed(vendor, before, after)
+    log(db, current_user, entity_type="vendor", entity_id=vendor.id, action="Vendor Bank Details Updated",
         previous=before, new=after)
     db.commit()
     db.refresh(vendor)
@@ -308,6 +346,10 @@ def serialize(vendor: Vendor, db: Session, *, full: bool = False) -> dict:
         "bank_address": vendor.bank_address,
         "account_type": vendor.account_type,
         "micr": vendor.micr,
+        "bank_pin": vendor.bank_pin,
+        "website": vendor.website,
+        "coi_number": vendor.coi_number,
+        "registration_no": vendor.registration_no,
         "product_categories": vendor.product_categories or [],
         "brands": vendor.brands or [],
         "payment_terms": vendor.payment_terms,
