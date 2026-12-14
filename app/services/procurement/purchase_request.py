@@ -615,7 +615,10 @@ def save_purchase(pr_id: int, payload: dict, current_user: dict, db: Session) ->
 
 #: An Indian PIN code: six digits, not starting with 0.
 PINCODE = re.compile(r"^[1-9]\d{5}$")
-#: The parts of an address typed in for "Others", and which of them a send needs.
+#: A postal code anywhere else: letters and digits, with spaces or hyphens.
+POSTCODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 -]{1,11}$")
+#: The parts of a typed-in address, and which of them a send needs. A country
+#: is kept too when one is sent.
 ADDRESS_PARTS = ("line1", "line2", "city", "state", "pincode")
 ADDRESS_REQUIRED = ("line1", "city", "state", "pincode")
 
@@ -636,22 +639,27 @@ def _address_parts(item, raw) -> dict | None:
             status_code=400,
             detail=f"{item.product_name}: the delivery address {too_long[0].replace('line', 'line ')} is longer than 200 characters.",
         )
+    # A country on its own is no address: the form starts with one chosen.
     if not any(parts.values()):
         return None
-    if parts["pincode"] and not PINCODE.match(parts["pincode"]):
-        raise HTTPException(
-            status_code=400,
-            detail=f"{item.product_name}: a PIN code is six digits, not starting with 0.",
-        )
+    country = text(raw.get("country"), 100)
+    if country:
+        parts["country"] = country
+    in_india = (country or "India").lower() == "india"
+    if parts["pincode"] and not (PINCODE if in_india else POSTCODE).match(parts["pincode"]):
+        problem = "a PIN code is six digits, not starting with 0." if in_india else "the ZIP code is not valid."
+        raise HTTPException(status_code=400, detail=f"{item.product_name}: {problem}")
     return parts
 
 
 def _address_text(parts: dict) -> str:
-    """The parts laid out as an address: line 1, line 2, then city, state - PIN."""
+    """The parts laid out as an address: line 1, line 2, then city, state - PIN,
+    country."""
 
     place = ", ".join(p for p in (parts["city"], parts["state"]) if p)
     if parts["pincode"]:
         place = f"{place} - {parts['pincode']}" if place else parts["pincode"]
+    place = ", ".join(p for p in (place, parts.get("country")) if p)
     return "\n".join(p for p in (parts["line1"], parts["line2"], place) if p)
 
 
@@ -662,8 +670,8 @@ def _set_delivery(item, raw: dict, stores: dict) -> None:
     store = stores.get(store_id)
     item.delivery_location_id = store_id if store else None
     item.delivery_location = store["name"] if store else text(raw.get("delivery_location"), 300)
-    # A warehouse brings its own address; "Others" is typed in as parts, or
-    # (older callers) as one block of text.
+    # A warehouse brings its own address; any other is typed in as parts, or
+    # (older callers) as one block of text. It need not be given a name.
     parts = None if store else _address_parts(item, raw.get("delivery_parts"))
     item.delivery_parts = parts
     if parts:
@@ -692,10 +700,10 @@ def _send(pr: PurchaseRequisition, remarks: str | None, current_user: dict, db: 
     for item, _ in buying:
         if not item.est_unit_price:
             problems.append(f"{item.product_name}: enter the estimated price.")
-        if not (item.delivery_location and item.delivery_address):
-            problems.append(f"{item.product_name}: choose the delivery address.")
+        if not item.delivery_address:
+            problems.append(f"{item.product_name}: enter the delivery address.")
         elif item.delivery_parts and not all(item.delivery_parts.get(k) for k in ADDRESS_REQUIRED):
-            problems.append(f"{item.product_name}: complete the delivery address (line 1, city, state and PIN code).")
+            problems.append(f"{item.product_name}: complete the delivery address (street address, PIN code, city and state).")
     if problems:
         raise HTTPException(status_code=400, detail=" ".join(problems))
 

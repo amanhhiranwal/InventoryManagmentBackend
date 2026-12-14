@@ -34,6 +34,7 @@ from app.core.procurement import (
     PurchaseStatus,
 )
 from app.core.timezone import iso
+from app.models.location import Location
 from app.models.procurement import (
     Department,
     Project,
@@ -261,7 +262,25 @@ def serialize_item(item: PurchaseRequisitionItem) -> dict:
         "delivery_location": item.delivery_location,
         "delivery_address": item.delivery_address,
         "delivery_parts": item.delivery_parts,
+        # Field by field, for reading. A warehouse line is filled in by
+        # _lay_out_warehouses, since only its text is stored.
+        "delivery_fields": item.delivery_parts,
     }
+
+
+def _lay_out_warehouses(items: list[dict], db: Session) -> None:
+    """A line delivered to a warehouse keeps the address as text. Its fields
+    are read from the warehouse's record - only while that record still says
+    the same, so an old requisition never shows an address it was not sent to."""
+
+    wanted = {UUID(i["delivery_location_id"]) for i in items if i["delivery_location_id"] and not i["delivery_fields"]}
+    if not wanted:
+        return
+    found = {str(w.id): w for w in db.query(Location).filter(Location.id.in_(wanted)).all()}
+    for item in items:
+        store = found.get(item["delivery_location_id"])
+        if store and item["delivery_address"] == masters.warehouse_address(store)[:600].strip():
+            item["delivery_fields"] = masters.warehouse_parts(store)
 
 
 def serialize_project(project: Project | None) -> dict | None:
@@ -408,6 +427,7 @@ def serialize(pr: PurchaseRequisition, db: Session, current_user: dict | None = 
             department = db.query(Department).filter(Department.id == pr.department_id).first()
             data["cost_center_code"] = _cost_center(department)
         data["items"] = [serialize_item(i) for i in pr.items or []]
+        _lay_out_warehouses(data["items"], db)
         project = db.query(Project).filter(Project.id == pr.project_id).first() if pr.project_id else None
         data["project"] = serialize_project(project)
         data.update(purchase_request.summary(pr, db, data["items"], project))
