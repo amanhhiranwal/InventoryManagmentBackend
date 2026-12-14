@@ -369,8 +369,8 @@ DEFAULT_MENUS_DATA = [
   # Buying: a requisition an employee raises, up to the purchase order.
   # My Requisitions is the requisition.create tick - every role has it
   # unless a super admin removes it - and approvers keep the page whatever
-  # their role, since "Waiting on me" lives on it (routes/menu.py). The
-  # procurement team's pages each need their own.
+  # their role, since what waits on them is listed there (routes/menu.py).
+  # The procurement team's pages each need their own.
   {
     "title": "Procurement",
     "icon": "LuShoppingCart",
@@ -378,8 +378,9 @@ DEFAULT_MENUS_DATA = [
     "permission_key": None,
     "order_index": 7,
     "children": [
-      # Approvals are a tab on Pre-Requisitions ("To Approve") and are
-      # decided on the requisition or PO itself, so they need no page.
+      # Approvals need no page: a pre-requisition to approve is under Pending
+      # on Pre-Requisitions, a purchase requisition or PO under "To Approve"
+      # there, and each is decided on the record itself.
       {"title": "Pre-Requisitions", "icon": "LuBookOpen", "path": "/procurement/requisitions", "permission_key": "requisition.create", "order_index": 1},
       {"title": "Purchase Requisition", "icon": "LuBook", "path": "/procurement/purchase-requisitions", "permission_key": "procurement.read", "order_index": 2},
       {"title": "Purchase Order", "icon": "LuFileText", "path": "/procurement/purchase-orders", "permission_key": "purchase_order.read", "order_index": 3},

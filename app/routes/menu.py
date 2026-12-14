@@ -41,8 +41,8 @@ def get_user_sidebar(
             for p in role_perms:
                 user_perms.add(p.permission_name)
 
-    # An approver keeps My Requisitions for its "Waiting on me" tab even
-    # when their role may not raise requisitions. This only shows the page:
+    # An approver keeps My Requisitions, where what waits on them is listed,
+    # even when their role may not raise requisitions. This only shows the page:
     # raising one is still refused on the server without the permission.
     from app.core.procurement import RAISE_REQUISITION
     from app.services.procurement.approval_chain import is_approver
