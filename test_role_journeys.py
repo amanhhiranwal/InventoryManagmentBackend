@@ -1212,6 +1212,9 @@ finally:
             # Order lines are a JSON column on sales_order, not a table.
             run("delete from notifications where module = 'sales_order' and entity_id = any(:ids)", ids=orders)
             run("delete from sales_order_activity where sales_order_id = any(:ids)", ids=orders)
+            from seed_sales_team import drop_customers_from
+
+            drop_customers_from(orders)
             run("delete from sales_order where id = any(:ids)", ids=orders)
 
         # Committed before the API deletes below, which run on their own

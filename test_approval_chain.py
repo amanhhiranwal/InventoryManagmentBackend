@@ -1222,6 +1222,9 @@ finally:
             run("delete from sales_proforma_invoice where id = any(:ids)", ids=created_invoices)
         if created_orders:
             run("delete from sales_order_activity where sales_order_id = any(:ids)", ids=created_orders)
+            from seed_sales_team import drop_customers_from
+
+            drop_customers_from(created_orders)
             run("delete from sales_order where id = any(:ids)", ids=created_orders)
 
             # The order's stock movements go with it, or they stay on the

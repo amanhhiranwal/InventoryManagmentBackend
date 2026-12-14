@@ -751,6 +751,9 @@ finally:
             # test run leaves stale orders in real people's notifications.
             run("delete from notifications where module = 'sales_order' and entity_id = any(:ids)", ids=created_orders)
             run("delete from sales_order_activity where sales_order_id = any(:ids)", ids=created_orders)
+            from seed_sales_team import drop_customers_from
+
+            drop_customers_from(created_orders)
             run("delete from sales_order where id = any(:ids)", ids=created_orders)
 
         if created_keys:
