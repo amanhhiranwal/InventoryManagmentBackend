@@ -261,6 +261,19 @@ def warehouse_address(location: Location) -> str:
     return "\n".join(p for p in (location.address_line_1, location.address_line_2, place) if p)
 
 
+def warehouse_parts(location: Location) -> dict:
+    """The same address in its parts, for an address laid out field by field."""
+
+    return {
+        "line1": location.address_line_1 or "",
+        "line2": location.address_line_2 or "",
+        "city": location.city or "",
+        "state": location.state or "",
+        "pincode": location.postal_code or "",
+        "country": location.country or "",
+    }
+
+
 def delivery_warehouses(current_user: dict, db: Session) -> list[dict]:
     """Where a requisition can be delivered: the warehouses of the companies
     this person may buy for."""
@@ -273,6 +286,7 @@ def delivery_warehouses(current_user: dict, db: Session) -> list[dict]:
             "company_id": str(w.company_id),
             "company_name": names[str(w.company_id)],
             "address": warehouse_address(w),
+            "parts": warehouse_parts(w),
         }
         for w in warehouses_of(list(names), db)
     ]

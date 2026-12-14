@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.database.postgres import engine
 from app.middleware.permission_middleware import require_granted
+from app.models.location import Location
 from app.models.menu import MenuItem
 from app.models.notification import Notification
 from app.models.permission import Permission
@@ -339,6 +340,35 @@ try:
     check("one block of text, as older callers send it, still saves", older.items[0].delivery_address == "12 Old Road, Delhi"
           and older.items[0].delivery_parts is None, str(older.items[0].delivery_address))
     check("a warehouse brings its own address and no parts", own.items[0].delivery_parts is None and bool(own.items[0].delivery_address))
+
+    abroad = {"line1": "1 Market Street", "line2": "", "city": "Austin", "state": "Texas", "pincode": "73301", "country": "United States"}
+    away = purchase_request.save_direct(elsewhere(abroad), who(buyer), db)
+    check("another country takes its own postcode and is named in the address",
+          away.items[0].delivery_address == "1 Market Street\nAustin, Texas - 73301, United States", repr(away.items[0].delivery_address))
+    status, detail = refused(lambda: purchase_request.save_direct(
+        elsewhere({**site, "country": "India", "pincode": "73301"}), who(buyer), db))
+    check("but India still needs six digits", status == 400 and "six digits" in detail, f"{status} {detail}")
+    blank = {"line1": "", "line2": "", "city": "", "state": "", "pincode": "", "country": "India"}
+    empty = purchase_request.save_direct(elsewhere(blank, delivery_location=None), who(buyer), db)
+    check("a country on its own is no address",
+          empty.items[0].delivery_address is None and empty.items[0].delivery_parts is None, str(empty.items[0].delivery_address))
+    bare = purchase_request.save_direct({**elsewhere(site, delivery_location=None), "submit": True}, who(buyer), db)
+    check("a typed address needs no name of its own to be sent",
+          bare.purchase_status == "PENDING_APPROVAL" and bare.items[0].delivery_location is None, bare.purchase_status)
+
+    print("\nA delivery address read field by field")
+    record = db.query(Location).filter(Location.id == uuid.UUID(store_id)).one()
+    line = requisitions.serialize(own, db, who(buyer))["items"][0]
+    check("each warehouse is offered with its address in parts", store["parts"] == masters.warehouse_parts(record), str(store.get("parts")))
+    check("a warehouse line reads from the warehouse's record",
+          line["delivery_fields"] == masters.warehouse_parts(record) and line["delivery_parts"] is None, str(line["delivery_fields"]))
+    line = requisitions.serialize(bare, db, who(buyer))["items"][0]
+    check("a typed line reads as typed", line["delivery_fields"] == site, str(line["delivery_fields"]))
+    record.city = f"Moved {tag}"
+    db.commit()
+    line = requisitions.serialize(own, db, who(buyer))["items"][0]
+    check("once the record changes, an older line keeps only what it was sent to",
+          line["delivery_fields"] is None and bool(line["delivery_address"]), str(line["delivery_fields"]))
 
     print("\nCancelling while it waits")
     quiet = purchase_request.save_direct(direct(), who(buyer), db)
