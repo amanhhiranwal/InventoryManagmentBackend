@@ -811,6 +811,12 @@ class GoodsReceiptService:
         grn.inspected_by_name = name
         grn.posted_at = datetime.utcnow()
 
+        # The accepted goods are in stock: those bought for a pre-requisition
+        # go on to the person who asked, for the store to approve.
+        from app.services.procurement.purchase_request import issue_received
+
+        requester_issues = issue_received(grn, current_user, db)
+
         # Until the ledger is live the desks sell from the Inventory list:
         # accepted goods go onto it too, and come off again if this fails.
         from app.services.stock.catalogue_sync import add_accepted_to_catalogue, ledger_off, undo_catalogue
@@ -825,7 +831,11 @@ class GoodsReceiptService:
             db.rollback()
             raise
         db.refresh(grn)
-        return grn_dict(grn, db)
+        result = grn_dict(grn, db)
+        # What became of the share of each pre-requisition: the issue
+        # raised, or why it could not be.
+        result["requester_issues"] = requester_issues
+        return result
 
     @staticmethod
     def letterhead(grn_id: int, current_user: dict, db: Session) -> dict:

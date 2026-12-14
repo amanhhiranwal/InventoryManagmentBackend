@@ -49,6 +49,7 @@ from app.services.procurement.common import (
     full_name,
     has_permission,
     may_raise_requisition,
+    peek_reference,
     user_row,
 )
 
@@ -192,7 +193,7 @@ def requisition_meta(db: Session = Depends(get_db), current_user=Depends(get_cur
             if has_permission(current_user, "procurement.manage", db) else {})
 
     return _ok({
-        # An employee's pre-requisition has three types; procurement's own
+        # An employee's pre-requisition has its own types; procurement's own
         # forms offer the rest of purchase_types.
         "pre_requisition_types": [{"value": k, "label": PURCHASE_TYPES[k]} for k in PRE_REQUISITION_TYPES],
         "projects": [{**p, "used": used.get(p["id"], 0.0)} for p in projects],
@@ -207,6 +208,8 @@ def requisition_meta(db: Session = Depends(get_db), current_user=Depends(get_cur
         "companies": masters.company_options(current_user, db),
         "warehouses": masters.delivery_warehouses(current_user, db),
         "matrix": masters.describe_matrix(db),
+        # The number the form shows before the request is saved.
+        "next_number": peek_reference(db, PurchaseRequisition, "pr_number", "RE"),
         "me": {
             "id": str(me.id) if me else None,
             "name": full_name(me),
@@ -324,16 +327,17 @@ def vendor_options(db: Session = Depends(get_db), current_user=Depends(get_curre
 @router.get("/purchase-requisitions/mine")
 def my_requisitions(status: str | None = None, search: str | None = None, page: int = 1, size: int = 20,
                     stage: str | None = None, priority: str | None = None, purchase_type: str | None = None,
+                    sort: str | None = None, direction: str | None = None,
                     db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     result = requisitions.list_mine(current_user, db, status=status, search=search, page=page, size=size, stage=stage,
-                                    priority=priority, purchase_type=purchase_type)
+                                    priority=priority, purchase_type=purchase_type, sort=sort, direction=direction)
     return {"success": True, **result}
 
 
 @router.get("/purchase-requisitions/approvals")
 def requisitions_for_approval(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    """What waits on this person: requisitions (a manager confirming a need)
-    and purchase orders (the amount-based approval), plus PRs they decided."""
+    """Purchase requisitions and orders waiting on this person, plus the
+    requests they decided. Pre-requisitions are on /mine, under Pending."""
     data = requisitions.list_for_approval(current_user, db)
     data["purchase_orders"] = purchase_orders.list_waiting(current_user, db)
     return _ok(data)
@@ -342,7 +346,7 @@ def requisitions_for_approval(db: Session = Depends(get_db), current_user=Depend
 @router.post("/purchase-requisitions")
 def create_requisition(payload: Body, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     pr = requisitions.create(payload, current_user, db)
-    message = "Requisition submitted for approval." if payload.get("submit") else "Requisition saved as draft."
+    message = f"{pr.pr_number} submitted for approval." if payload.get("submit") else f"{pr.pr_number} saved as draft."
     return _ok(requisitions.serialize(pr, db, current_user), message)
 
 
@@ -357,7 +361,7 @@ def get_requisition(pr_id: int, db: Session = Depends(get_db), current_user=Depe
 def update_requisition(pr_id: int, payload: Body, db: Session = Depends(get_db),
                        current_user=Depends(get_current_user)):
     pr = requisitions.update(pr_id, payload, current_user, db)
-    message = "Requisition submitted for approval." if payload.get("submit") else "Requisition saved."
+    message = f"{pr.pr_number} submitted for approval." if payload.get("submit") else f"{pr.pr_number} saved."
     return _ok(requisitions.serialize(pr, db, current_user), message)
 
 
@@ -739,10 +743,12 @@ def get_payment_calendar(start: str | None = None, end: str | None = None, statu
 
 @router.get("/purchase-orders")
 def list_purchase_orders(search: str | None = None, status: str | None = None, vendor_id: int | None = None,
-                         requisition_id: int | None = None, page: int = 1, size: int = 20,
+                         requisition_id: int | None = None, page: int = 1, size: int = 20, stage: str | None = None,
+                         sort: str | None = None, direction: str | None = None,
                          db: Session = Depends(get_db), current_user=Depends(require_permission("purchase_order.read"))):
     return {"success": True, **purchase_orders.list_orders(db, search=search, status=status, vendor_id=vendor_id,
-                                                           requisition_id=requisition_id, page=page, size=size)}
+                                                           requisition_id=requisition_id, page=page, size=size,
+                                                           stage=stage, sort=sort, direction=direction)}
 
 
 @router.post("/purchase-orders")

@@ -1810,6 +1810,10 @@ class SalesOrderService:
                 remarks=remarks or None,
             )
 
+            from app.routes.customer import record_delivered_customer
+
+            record_delivered_customer(order, current_user, db)
+
         return order, activity
 
     @staticmethod
@@ -1974,6 +1978,10 @@ class SalesOrderService:
                 actor_id=current_user.get("user_id"),
                 remarks=getattr(request, "remarks", None),
             )
+
+            from app.routes.customer import record_delivered_customer
+
+            record_delivered_customer(saved, current_user, db)
 
         return saved
 

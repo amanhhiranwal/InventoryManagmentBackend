@@ -63,9 +63,10 @@ PURCHASE_TYPES = {
     "OTHER": "Others",
 }
 
-#: What an employee's pre-requisition may be for. The other types are for
-#: procurement's own purchases (New Procurement, a direct PO).
-PRE_REQUISITION_TYPES = ("STOCK", "PROJECT", "PRODUCTION")
+#: What an employee's pre-requisition may be for; "Others" says which in
+#: their own words. The rest are for procurement's own purchases (New
+#: Procurement, a direct PO).
+PRE_REQUISITION_TYPES = ("STOCK", "PROJECT", "PRODUCTION", "OTHER")
 
 
 class PurchaseStatus:

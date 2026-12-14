@@ -126,8 +126,10 @@ try:
     two = person("Two", alpha, beta, manager=manager)
 
     print("\nPurchase type and priority")
-    status, detail = raise_pr(employee, purchase_type="OTHER")
-    check("a pre-requisition is Stock, Project or Production", status == 400 and "Stock, Project or Production" in detail, detail)
+    status, detail = raise_pr(employee, purchase_type="OFFICE")
+    check("an office purchase is not an employee's type", status == 400 and "Stock, Project, Production or Others" in detail, detail)
+    status, detail = raise_pr(employee, purchase_type="OTHER", submit=True)
+    check("an employee may choose Others, and says what", status == 400 and "Specify the requisition type" in detail, detail)
     status, detail = raise_direct(employee, purchase_type="OTHER")
     check("'Others' needs saying what", status == 400 and "Specify the purchase type" in detail, detail)
     status, pr = raise_direct(employee, purchase_type="OTHER", purchase_type_other="Repair work")

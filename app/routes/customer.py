@@ -1,13 +1,15 @@
 """Customers: list, detail, create / edit, stage and status, Activity History,
-conversion to a lead, and bulk import from a spreadsheet.
+conversion to a lead, bulk import from a spreadsheet, and the customers that
+delivered sales orders add by themselves.
 
 Customers live in MongoDB. Who sees which customer follows the role
 hierarchy, exactly as for leads: your own, your team's, and older records
 that were saved before a creator was recorded.
 """
 
+import logging
 import re
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from typing import Optional
 from uuid import UUID
 
@@ -15,6 +17,7 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from pymongo import ReturnDocument
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.database.dependencies import get_db
@@ -26,10 +29,37 @@ from app.core.field_checks import (
     check_pan,
     check_pin,
 )
+from app.core.timezone import IST, UTC
+from app.core.workflow_status import SalesOrderStatus
 from app.middleware.permission_middleware import require_granted, require_permission
+from app.models.sales_order import SalesOrder
 from app.services.lead_service import get_visible_creator_user_ids
 
 router = APIRouter(prefix="/customers", tags=["Customers Master"])
+logger = logging.getLogger(__name__)
+
+#: An order at any of these has reached its buyer, who is then a customer.
+DELIVERED_STATUSES = (
+    SalesOrderStatus.DELIVERED,
+    SalesOrderStatus.INSTALLED,
+    SalesOrderStatus.COMPLETED,
+)
+
+#: What the list's search box looks through.
+SEARCH_FIELDS = (
+    "customer_code", "name", "contact_name", "email", "phone", "category",
+    "customer_type", "assigned_to_name", "creator_name", "state", "gst", "pan",
+)
+
+#: The list's sortable columns.
+SORTS = {
+    "code": "customer_code",
+    "name": "contact_name",
+    "company": "name",
+    "assigned": "assigned_to_name",
+    "status": "status",
+    "activity": "last_activity_at",
+}
 
 #: Pipeline shown as the stepper on Contact Details, in order.
 CUSTOMER_STAGES = ["NEW", "CONTACTED", "OPEN_DEAL", "CLOSED"]
@@ -190,6 +220,7 @@ def _record_activity(
     activity_type: str = "System",
     from_stage: str | None = None,
     to_stage: str | None = None,
+    order_id: int | None = None,
 ) -> dict:
     entry = {
         "customer_id": customer_id,
@@ -202,6 +233,8 @@ def _record_activity(
         "created_by_name": _user_name(current_user),
         "created_at": _now(),
     }
+    if order_id is not None:
+        entry["order_id"] = order_id
     _activities().insert_one(entry)
     _customers().update_one(
         {"_id": ObjectId(customer_id)},
@@ -445,17 +478,266 @@ def _assert_lead_source(value: str | None, db: Session) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Delivered orders make customers
+# ---------------------------------------------------------------------------
+
+def _named(name: str) -> dict:
+    """The customer of this name, however it was typed."""
+
+    return {"name": {"$regex": f"^\\s*{re.escape(name)}\\s*$", "$options": "i"}}
+
+
+def order_customer_fields(order: SalesOrder) -> dict:
+    """The buyer a sales order describes, as a customer record holds them."""
+
+    info = order.customer_information or {}
+    contact = info.get("primary_contact") or {}
+    billing = order.billing_address or {}
+    name = _clean(order.company_name) or _clean(order.customer_name)
+
+    return {
+        "name": name,
+        "customer_name": name,
+        "contact_name": _clean(contact.get("name")) or _clean(order.customer_name) or name,
+        "designation": _clean(contact.get("designation")),
+        "email": _clean(contact.get("email")),
+        "phone": _clean(contact.get("phone")),
+        "address": _clean(billing.get("street")),
+        "city": _clean(billing.get("city")),
+        "state": _clean(billing.get("state")) or _clean(order.state),
+        "pin_code": _clean(billing.get("pin")),
+        "country": _clean(billing.get("country")) or "India",
+        "gst": _clean(info.get("gst")).upper(),
+        "pan": _clean(info.get("pan")).upper(),
+        "coi": _clean(info.get("cin")),
+        "customer_type": _clean(order.customer_type),
+    }
+
+
+def _order_owner(order: SalesOrder, db: Session) -> tuple[str | None, str | None]:
+    """Who follows this customer up: the order's assignee, else its creator."""
+
+    from app.models.user import User
+
+    wanted = _clean(order.assigned_to).lower()
+    if wanted:
+        full = func.lower(func.trim(func.concat(User.first_name, " ", User.last_name)))
+        user = db.query(User).filter(full == wanted).first()
+        if user:
+            return str(user.id), _full_name(user)
+
+    return (str(order.creator_id) if order.creator_id else None), order.creator_name
+
+
+def add_customer_from_order(order: SalesOrder, actor: dict, db: Session) -> bool:
+    """Add a delivered order's buyer to Customers, or note the delivery on the
+    record they already have, filling only what it lacks. Safe to repeat for
+    the same order. True when a new customer was made."""
+
+    fields = order_customer_fields(order)
+    if not fields["name"]:
+        raise ValueError("The order names no company or customer.")
+
+    delivered = f"Order {order.order_number or order.id} delivered."
+    existing = _customers().find_one(_named(fields["name"]))
+
+    if existing:
+        customer_id = str(existing["_id"])
+        missing = {key: value for key, value in fields.items()
+                   if value and not existing.get(key) and key not in ("name", "customer_name")}
+        if missing:
+            _customers().update_one({"_id": existing["_id"]}, {"$set": {**missing, "updated_at": _now()}})
+        if not _activities().find_one({"customer_id": customer_id, "order_id": order.id}):
+            _record_activity(customer_id, "Order Delivered", actor, delivered,
+                             activity_type="Order", order_id=order.id)
+        return False
+
+    owner_id, owner_name = _order_owner(order, db)
+    now = _now()
+    doc = {
+        **fields,
+        "customer_code": _reserve_codes(1)[0],
+        "stage": "CLOSED",
+        "status": "Active",
+        "isRegistered": bool(fields["gst"]),
+        "kycDocs": [],
+        "creator_id": str(order.creator_id) if order.creator_id else None,
+        "creator_name": order.creator_name,
+        "assigned_to_id": owner_id,
+        "assigned_to_name": owner_name,
+        "source": "sales_order",
+        "created_at": now,
+        "updated_at": now,
+        "last_activity_at": now,
+    }
+    _customers().insert_one(doc)
+    _record_activity(str(doc["_id"]), "Customer Created", actor, delivered,
+                     to_stage="CLOSED", order_id=order.id)
+    return True
+
+
+def record_delivered_customer(order: SalesOrder, current_user: dict, db: Session) -> None:
+    """Run once a change of status is saved. If the customer cannot be
+    recorded the delivery still stands: it is logged and written on the
+    order's history, for someone to add them by hand."""
+
+    if order.status not in DELIVERED_STATUSES:
+        return
+
+    try:
+        add_customer_from_order(order, current_user, db)
+    except Exception:
+        logger.exception("Customer not recorded for sales order %s", order.order_number)
+        from app.services.sales_order_service import SalesOrderService
+
+        SalesOrderService.record_activity(
+            db, order, action="Customer Not Recorded",
+            description="The customer record could not be created. Add them on the Customers page.",
+            user_id=current_user.get("user_id"),
+        )
+
+
+def _last_orders(docs: list[dict], current_user: dict, db: Session) -> dict:
+    """Each customer's latest order this person can see, for Duplicate and New
+    Sales Order. Orders carry no customer id, so they are matched by name."""
+
+    from app.services.sales_order_service import SalesOrderService
+
+    names = {_clean(doc.get(key)).lower() for doc in docs for key in ("name", "contact_name")} - {""}
+    if not names:
+        return {}
+
+    company = func.lower(func.trim(SalesOrder.company_name))
+    person = func.lower(func.trim(SalesOrder.customer_name))
+    rows = (
+        SalesOrderService.visible_query(current_user, db)
+        .filter(SalesOrder.status != SalesOrderStatus.CANCELLED, or_(company.in_(names), person.in_(names)))
+        .order_by(None).order_by(SalesOrder.id.desc())
+        .with_entities(SalesOrder.id, SalesOrder.order_number, SalesOrder.company_name, SalesOrder.customer_name)
+        .all()
+    )
+
+    found = {}
+    for doc in docs:
+        organisation = _clean(doc.get("name")).lower()
+        contact = _clean(doc.get("contact_name")).lower()
+        for row in rows:
+            row_company, row_person = _clean(row.company_name).lower(), _clean(row.customer_name).lower()
+            # A contact's name alone counts only for an order with no company:
+            # two companies can both have a Ramesh Gupta.
+            if organisation in (row_company, row_person) or (contact and not row_company and row_person == contact):
+                found[doc["_id"]] = {"id": str(row.id), "number": row.order_number or ""}
+                break
+
+    return found
+
+
+# ---------------------------------------------------------------------------
 # List / detail
 # ---------------------------------------------------------------------------
 
+def _list_query(current_user: dict, db: Session, *, search: str | None, status: str | None,
+                customer_type: str | None, assigned_to: str | None, state: str | None,
+                date_from: date | None, date_to: date | None) -> dict:
+    """What this person may see, narrowed by the search box and the filters."""
+
+    clauses = [c for c in [_visibility_query(current_user, db)] if c]
+
+    term = _clean(search).lstrip("#")
+    if term:
+        like = {"$regex": re.escape(term), "$options": "i"}
+        clauses.append({"$or": [{field: like} for field in SEARCH_FIELDS]})
+
+    if status == "Inactive":
+        clauses.append({"status": "Inactive"})
+    elif status == "Active":
+        clauses.append({"status": {"$ne": "Inactive"}})
+
+    if customer_type:
+        clauses.append({"customer_type": customer_type})
+    if state:
+        clauses.append({"state": state})
+    if assigned_to:
+        # The list names the creator where no one is assigned.
+        clauses.append({"$or": [
+            {"assigned_to_name": assigned_to},
+            {"assigned_to_name": {"$in": [None, ""]}, "creator_name": assigned_to},
+        ]})
+
+    # Times are stored as UTC text; the days picked are Indian days.
+    active_at = {"$ifNull": ["$last_activity_at", {"$ifNull": ["$updated_at", "$created_at"]}]}
+    for day, compare, shift in ((date_from, "$gte", 0), (date_to, "$lt", 1)):
+        if day:
+            start = datetime.combine(day + timedelta(days=shift), time.min, IST)
+            clauses.append({"$expr": {compare: [active_at, start.astimezone(UTC).replace(tzinfo=None).isoformat()]}})
+
+    return {"$and": clauses} if clauses else {}
+
+
 @router.get("")
 def get_customers(
+    page: int | None = None,
+    size: int | None = None,
+    search: str | None = None,
+    status: str | None = None,
+    customer_type: str | None = None,
+    assigned_to: str | None = None,
+    state: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    sort: str | None = None,
+    direction: str | None = None,
     db: Session = Depends(get_db),
     current_user=Depends(require_permission("customer.read")),
 ):
+    """One page of the customers this person can see, searched across all of
+    them. Without page and size, every match comes back (the export)."""
+
+    if sort and sort not in SORTS:
+        raise HTTPException(status_code=400, detail=f"Cannot sort customers by {sort}.")
+    way = (direction or "asc").lower()
+    if way not in ("asc", "desc"):
+        raise HTTPException(status_code=400, detail="Sort ascending (asc) or descending (desc).")
+
     _backfill_codes()
-    cursor = _customers().find(_visibility_query(current_user, db)).sort("_id", -1)
-    return {"success": True, "data": [_serialize(doc) for doc in cursor]}
+    query = _list_query(current_user, db, search=search, status=status, customer_type=customer_type,
+                        assigned_to=assigned_to, state=state, date_from=date_from, date_to=date_to)
+
+    cursor = _customers().find(query)
+    if sort:
+        cursor = cursor.sort([(SORTS[sort], 1 if way == "asc" else -1), ("_id", -1)]).collation(
+            {"locale": "en", "strength": 2})
+    else:
+        cursor = cursor.sort("_id", -1)
+
+    if not page or not size:
+        return {"success": True, "data": [_serialize(doc) for doc in cursor]}
+
+    size = min(max(size, 1), 100)
+    rows = [_serialize(doc) for doc in cursor.skip((max(1, page) - 1) * size).limit(size)]
+    orders = _last_orders(rows, current_user, db)
+    for row in rows:
+        row["last_order"] = orders.get(row["id"])
+
+    total = _customers().count_documents(query)
+    inactive = _customers().count_documents({"$and": [query, {"status": "Inactive"}]} if query else {"status": "Inactive"})
+
+    # The filter drop-downs offer what is there across the whole list.
+    everyone = list(_customers().find(_visibility_query(current_user, db),
+                                      {"assigned_to_name": 1, "creator_name": 1, "state": 1}))
+    assignees = {doc.get("assigned_to_name") or doc.get("creator_name") for doc in everyone}
+    states = {doc.get("state") for doc in everyone}
+
+    return {
+        "success": True,
+        "data": rows,
+        "total": total,
+        "counts": {"Active": total - inactive, "Inactive": inactive},
+        "options": {
+            "assigned_to": sorted(name for name in assignees if name),
+            "states": sorted(name for name in states if name),
+        },
+    }
 
 
 @router.get("/meta")

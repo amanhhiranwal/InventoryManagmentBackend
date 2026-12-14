@@ -322,3 +322,96 @@ def sales_orders(current_user: dict, db: Session) -> bytes:
             companies.get(order.company_id, ""),
         ])
     return workbook("Sales Orders", headers, out)
+
+
+#: The words the Pre-Requisition list uses for each stage.
+REQUISITION_STAGES = {
+    "NEW": "New", "DRAFT": "Draft", "PENDING": "Pending", "APPROVED": "Approved",
+    "COMPLETED": "Completed", "REJECTED": "Rejected", "CANCELLED": "Cancelled",
+}
+
+
+def pre_requisitions(current_user: dict, db: Session) -> bytes:
+    """Every pre-requisition on the reader's own list: the same rows the page
+    shows them, so the file never says more than the screen."""
+
+    from app.models.procurement import PurchaseRequisition
+    from app.services.procurement import requisitions
+
+    headers = ["RE Number", "PR Number", "Requested Date", "Requestor", "Requestor Email", "Location",
+               "Department", "Company", "Requisition Type", "Priority", "Required By", "Items",
+               "Assigned To", "Status"]
+    scope, seen = requisitions.visible(current_user, db)
+    # As on screen: "New" is procurement's word, others see it approved.
+    stages = {**REQUISITION_STAGES, "NEW": "Approved"} if scope == "mine" else REQUISITION_STAGES
+    query = db.query(PurchaseRequisition).filter(*seen).order_by(*requisitions.list_order(None, None))
+    out = []
+    # In pages of 500: the lookups for a page are read once, not per row.
+    for start in range(0, query.count(), 500):
+        page = query.offset(start).limit(500).all()
+        for pr, row in zip(page, requisitions.serialize_many(page, db)):
+            out.append([
+                row["pr_number"],
+                row["purchase_number"] or "",
+                _date(pr.pr_date),
+                row["requester_name"] or "",
+                row["requester_email"] or "",
+                row["requester_location"] or "",
+                row["department_name"] or "",
+                row["company_name"] or "",
+                row["purchase_type_label"] or "",
+                row["priority_label"] or "",
+                _date(pr.required_by),
+                row["item_count"],
+                # As on screen: whoever it waits on, otherwise who has it.
+                (row["waiting_on"] or {}).get("approver_label") or row["assigned_name"] or "",
+                stages.get(row["stage"], row["stage"]),
+            ])
+    return workbook("Pre-Requisitions", headers, out)
+
+
+#: The words the Purchase Order list uses for each stored status.
+PO_STATUSES = {
+    "DRAFT": "Draft", "PENDING_APPROVAL": "Pending Approval", "APPROVED": "Approved", "SENT": "Sent",
+    "ACKNOWLEDGED": "Acknowledged", "PARTIALLY_RECEIVED": "Part Received", "FULLY_RECEIVED": "Fully Received",
+    "CLOSED": "Closed", "CANCELLED": "Cancelled",
+}
+
+
+def purchase_orders(current_user: dict, db: Session) -> bytes:
+    """Every purchase order, as the Purchase Order list reads them: that list
+    shows all of them to whoever may open it, so the file does too."""
+
+    from app.models.procurement import PurchaseOrder, PurchaseRequisition
+    from app.services.procurement import purchase_orders as orders
+
+    headers = ["PO Number", "PO Date", "Vendor Name", "Vendor Email", "Vendor Location", "Requisition", "Purpose",
+               "Order Value", "Assigned To", "PR Date", "Expected Delivery", "Payment Terms", "Status", "Created By"]
+    out = []
+    query = db.query(PurchaseOrder).order_by(PurchaseOrder.id.desc())
+    # In pages of 500: the lookups for a page are read once, not per row.
+    for start in range(0, query.count(), 500):
+        page = query.offset(start).limit(500).all()
+        shown = {row["id"]: row for row in orders.serialize_many(page, db)}
+        requests = {pr.id: pr for pr in db.query(PurchaseRequisition).filter(
+            PurchaseRequisition.id.in_({po.requisition_id for po in page})).all()}
+        for po in page:
+            row = shown[po.id]
+            request = requests.get(po.requisition_id)
+            out.append([
+                po.po_number,
+                _date(po.po_date),
+                row["vendor_name"] or "",
+                row["vendor_email"] or "",
+                row["vendor_location"] or "",
+                row["pr_number"] or "",
+                row["purpose"] or "",
+                _money(po.grand_total),
+                row["assigned_name"] or "",
+                _date(request.created_at) if request else None,
+                po.expected_delivery,
+                po.payment_terms or "",
+                PO_STATUSES.get(po.status, po.status or ""),
+                po.created_by_name or "",
+            ])
+    return workbook("Purchase Orders", headers, out)

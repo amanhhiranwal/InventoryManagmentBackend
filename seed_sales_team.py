@@ -96,6 +96,23 @@ def api(method, path, token, **kw):
     )
 
 
+def drop_customers_from(order_ids) -> None:
+    """A delivered order adds its buyer to Customers (MongoDB). A suite that
+    deletes its orders takes the customers they made with it; a customer who
+    was there before is left alone."""
+
+    from bson import ObjectId
+
+    from app.database.mongodb import sync_mongo_db
+
+    ids = [int(i) for i in order_ids if i]
+    history = sync_mongo_db["customer_activities"]
+    for row in list(history.find({"order_id": {"$in": ids}, "action": "Customer Created"})):
+        sync_mongo_db["customers"].delete_one({"_id": ObjectId(row["customer_id"]), "source": "sales_order"})
+        history.delete_many({"customer_id": row["customer_id"]})
+    history.delete_many({"order_id": {"$in": ids}})
+
+
 def rows(response):
     body = response.json()
     return body if isinstance(body, list) else body.get("data", [])

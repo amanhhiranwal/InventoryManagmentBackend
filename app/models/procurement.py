@@ -338,6 +338,10 @@ class PurchaseRequisitionItem(Base):
     delivery_location_id = Column(UUID(as_uuid=True), nullable=True)
     delivery_location = Column(String(300), nullable=True)
     delivery_address = Column(String(600), nullable=True)
+    #: An address typed in for "Others", kept as its parts - line1, line2, city,
+    #: state, pincode - so it can be edited again. ``delivery_address`` is the
+    #: same address laid out as text, which is what the PDF and the PO read.
+    delivery_parts = Column(JSON, nullable=True)
 
     requisition = relationship("PurchaseRequisition", back_populates="items")
 
