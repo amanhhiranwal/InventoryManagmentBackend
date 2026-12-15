@@ -137,6 +137,9 @@ RETIRED_DEFAULT_CHILDREN = {
 #: keeps stock_out.read as a tick inside the page.
 REKEYED_DEFAULT_CHILDREN = {
     ("Stock Out", "/inventory/stock-out"): ("stock_out.read", "dispatch.read"),
+    # Projects has its own ticks; roles that kept the Masters tick are given them
+    # by the release setup (apply_release_setup.master_access).
+    ("Projects", "/projects"): ("procurement_masters.manage", "project.read"),
 }
 
 #: Pages shown in the sidebar for more than their own permission: path ->
@@ -354,7 +357,7 @@ DEFAULT_MENUS_DATA = [
       # What vendors supply, picked from a list on the vendor form.
       {"title": "Product Categories", "icon": "LuTags", "path": "/product-categories", "permission_key": "procurement_masters.manage", "order_index": 16},
       # What a "Project" requisition is charged to, with its budget.
-      {"title": "Projects", "icon": "LuFolderKanban", "path": "/projects", "permission_key": "procurement_masters.manage", "order_index": 18},
+      {"title": "Projects", "icon": "LuFolderKanban", "path": "/projects", "permission_key": "project.read", "order_index": 18},
       {"title": "PR Approval Matrix", "icon": "LuListChecks", "path": "/pr-approval", "permission_key": "procurement_masters.manage", "order_index": 17},
     ]
   },

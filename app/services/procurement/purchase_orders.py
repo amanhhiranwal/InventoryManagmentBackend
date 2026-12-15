@@ -1475,6 +1475,48 @@ GST_RATES = (0, 5, 12, 18, 28)
 MAX_DIRECT_LINES = 100
 
 
+def _gst_rate(number: int, raw: dict) -> float:
+    """A form line's GST slab, 18% when none was chosen."""
+
+    try:
+        gst = float(raw.get("gst_rate") if raw.get("gst_rate") not in (None, "") else 18)
+    except (TypeError, ValueError):
+        gst = -1
+    if gst not in GST_RATES:
+        raise HTTPException(status_code=400, detail=f"Line {number} GST is one of {', '.join(map(str, GST_RATES))}%.")
+    return gst
+
+
+def _added_line(number: int, raw: dict, company_id: str) -> PurchaseOrderItem:
+    """A product the requisition does not list, added on the order itself. It
+    has no requisition line, so the requisition is left as it was approved;
+    the order's own approval by amount covers it with the rest."""
+
+    from app.services.procurement.quotations import price_line
+    from app.services.sales_order_service import _hsn_for_sku
+    from app.services.stock.documents import catalogue_product
+
+    sku = (text(raw.get("sku"), 100) or "").upper() or None
+    name = text(raw.get("product_name"), 300)
+    if sku:
+        product = catalogue_product(sku, company_id)
+        if product is None:
+            raise HTTPException(status_code=400, detail=f"Line {number}: {sku} is not in this company's catalogue.")
+        name = name or product.get("name")
+    if not name:
+        raise HTTPException(status_code=400, detail=f"Line {number} needs a product.")
+    if raw.get("unit_rate") in (None, ""):
+        raise HTTPException(status_code=400, detail=f"Line {number} needs a rate.")
+    figures = price_line({"quantity": raw.get("quantity"), "unit_rate": raw.get("unit_rate"),
+                          "gst_rate": _gst_rate(number, raw)}, number)
+    return PurchaseOrderItem(
+        product_name=name, sku=sku, hsn=text(raw.get("hsn"), 20) or (_hsn_for_sku(sku) if sku else None),
+        description=text(raw.get("description"), 500), uom=text(raw.get("uom"), 30) or "Nos",
+        **{key: figures[key] for key in ("quantity", "unit_rate", "discount_amount", "taxable_amount",
+                                         "gst_rate", "gst_amount", "total")},
+    )
+
+
 def _company_bill_to(company) -> str:
     """The company's name, address and GSTIN, as the PO's Bill To."""
 
@@ -1639,12 +1681,7 @@ def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrd
             name = name or product.get("name")
         if not name:
             raise HTTPException(status_code=400, detail=f"Line {number} needs a product.")
-        try:
-            gst = float(raw.get("gst_rate") if raw.get("gst_rate") not in (None, "") else 18)
-        except (TypeError, ValueError):
-            gst = -1
-        if gst not in GST_RATES:
-            raise HTTPException(status_code=400, detail=f"Line {number} GST is one of {', '.join(map(str, GST_RATES))}%.")
+        gst = _gst_rate(number, raw)
         if raw.get("unit_rate") in (None, ""):
             raise HTTPException(status_code=400, detail=f"Line {number} needs a rate.")
         uom = text(raw.get("uom"), 30) or "Nos"
@@ -1690,9 +1727,11 @@ def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrd
 
 
 def _finish_direct(payload: dict, pr: PurchaseRequisition, quotation: VendorQuotation, item_ids: list[int],
-                   expected: date, ship_to: str, current_user: dict, db: Session) -> PurchaseOrder:
+                   expected: date, ship_to: str, current_user: dict, db: Session,
+                   added: tuple[PurchaseOrderItem, ...] | list[PurchaseOrderItem] = ()) -> PurchaseOrder:
     """The PO from the quotation, with the form's addresses, terms and
-    delivery date, all committed together."""
+    delivery date, and any products ``added`` beyond the requisition, all
+    committed together."""
 
     terms = payload.get("terms")
     po = create({
@@ -1714,13 +1753,20 @@ def _finish_direct(payload: dict, pr: PurchaseRequisition, quotation: VendorQuot
         value = text(payload.get(key), 300)
         if value:
             setattr(po, key, value)
+    for line in added:
+        po.items.append(line)
+        po.subtotal = money(po.subtotal + line.quantity * line.unit_rate)
+        po.taxable_total = money(po.taxable_total + line.taxable_amount)
+        po.gst_total = money(po.gst_total + line.gst_amount)
+        po.grand_total = money(po.grand_total + line.total)
     # The date the buyer agreed with the vendor, and the schedule from it.
     po.expected_delivery = expected
     _rebuild_schedule(po, db)
 
     log(db, current_user, entity_type="purchase_order", entity_id=po.id, requisition_id=pr.id,
         action="Purchase Order Raised Directly",
-        new={"po": po.po_number, "requisition": pr.pr_number, "quotation": quotation.quotation_number})
+        new={"po": po.po_number, "requisition": pr.pr_number, "quotation": quotation.quotation_number,
+             **({"added_products": [line.product_name for line in added], "total": po.grand_total} if added else {})})
     db.commit()
     db.refresh(po)
     return po
@@ -1875,7 +1921,10 @@ def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str,
                                 ship_to: str, current_user: dict, db: Session) -> PurchaseOrder:
     """The PO for lines of a chosen desk requisition. A vendor who has
     already quoted on it is held to that quotation, as on the desk's
-    comparison; otherwise the form's prices are recorded as their quote."""
+    comparison; otherwise the form's prices are recorded as their quote.
+
+    A line sent without a ``requisition_item_id`` is a product added on the
+    order; at least one line must still be the requisition's."""
 
     from app.services.procurement import quotations
 
@@ -1888,8 +1937,11 @@ def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str,
     items = {i.id: i for i in pr.items}
     taken = ordered_items(pr.id, db)
     open_quantities = {item.id: quantity for item, quantity in _still_to_order(pr, db)}
-    chosen, priced = [], []
+    chosen, priced, added = [], [], []
     for number, raw in enumerate(raw_lines, start=1):
+        if raw.get("requisition_item_id") in (None, ""):
+            added.append(_added_line(number, raw, company_id))
+            continue
         try:
             item = items.get(int(raw.get("requisition_item_id")))
         except (TypeError, ValueError):
@@ -1901,7 +1953,9 @@ def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str,
         if item.id in chosen:
             raise HTTPException(status_code=400, detail=f"{item.product_name} is on the form twice.")
         chosen.append(item.id)
-        priced.append((item, raw))
+        priced.append((number, item, raw))
+    if not chosen:
+        raise HTTPException(status_code=400, detail=f"Keep at least one line of {pr.pr_number} on the order.")
 
     quotation = _latest_quotation(pr.id, vendor.id, db)
     # An expired quotation cannot become a PO: the form's prices are taken as
@@ -1909,7 +1963,7 @@ def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str,
     expired = quotation if quotation is not None and quotation.valid_until and quotation.valid_until < today() else None
     if quotation is None or expired is not None:
         lines = []
-        for number, (item, raw) in enumerate(priced, start=1):
+        for number, item, raw in priced:
             limit = open_quantities.get(item.id, 0.0)
             try:
                 quantity = float(raw.get("quantity"))
@@ -1921,12 +1975,7 @@ def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str,
                     detail=f"Line {number}: {pr.pr_number} has {limit:g} {item.uom or ''} still to order, not {quantity:g}.")
             if raw.get("unit_rate") in (None, ""):
                 raise HTTPException(status_code=400, detail=f"Line {number} needs a rate.")
-            try:
-                gst = float(raw.get("gst_rate") if raw.get("gst_rate") not in (None, "") else 18)
-            except (TypeError, ValueError):
-                gst = -1
-            if gst not in GST_RATES:
-                raise HTTPException(status_code=400, detail=f"Line {number} GST is one of {', '.join(map(str, GST_RATES))}%.")
+            gst = _gst_rate(number, raw)
             lines.append({"requisition_item_id": item.id, "quantity": quantity, "unit_rate": raw.get("unit_rate"),
                           "gst_rate": gst, "discount_type": "PERCENT", "discount_value": raw.get("discount_percent") or 0,
                           "hsn": text(raw.get("hsn"), 20), "uom": item.uom})
@@ -1948,7 +1997,7 @@ def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str,
             else quotations.create(offer, current_user, db, commit=False, require_document=False)
         )
 
-    return _finish_direct(payload, pr, quotation, chosen, expected, ship_to, current_user, db)
+    return _finish_direct(payload, pr, quotation, chosen, expected, ship_to, current_user, db, added)
 
 
 #: Approved onward and not cancelled: money the business has committed.

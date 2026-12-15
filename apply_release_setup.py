@@ -286,6 +286,64 @@ def coordinator_pending_approvals(db) -> str:
     return "given to Business Coordinator" if granted else "Business Coordinator already has it"
 
 
+def master_access(db) -> str:
+    """Projects and Vendors get ticks of their own on Roles & Access.
+
+    Projects shared procurement_masters.manage with Departments, Product
+    Categories and the PR approval matrix; it now has project.read (open the
+    page) and project.manage (add, edit, remove). Vendors gain
+    vendor.bulk_upload (Add From Excel) and vendor.export (Export Data).
+
+    Once, on the first deploy with this release: the permission rows are made
+    and given to the roles that already could do the same - project ticks to
+    those holding procurement_masters.manage, the vendor ticks to those
+    holding vendor.manage - so nobody loses a page or an action. A marker
+    setting stops a later run from handing them back to a role a super admin
+    has since unticked.
+    """
+
+    from app.models.permission import Permission
+    from app.models.role_permission import RolePermission
+
+    marker = "master_access_granted"
+    wanted = {
+        "project.read": ("project", "Open the Projects master", "procurement_masters.manage"),
+        "project.manage": ("project", "Add, edit and remove projects", "procurement_masters.manage"),
+        "vendor.bulk_upload": ("vendor", "Add vendors from an Excel sheet", "vendor.manage"),
+        "vendor.export": ("vendor", "Download the whole vendor list as Excel", "vendor.manage"),
+    }
+
+    rows, made = {}, 0
+    for name, (module, description, _) in wanted.items():
+        row = db.query(Permission).filter(Permission.permission_name == name).first()
+        if row is None:
+            row = Permission(permission_name=name, module=module, description=description)
+            db.add(row)
+            made += 1
+        rows[name] = row
+    db.flush()
+
+    if db.query(AppSetting).filter(AppSetting.key == marker).first():
+        db.commit()
+        return f"{made} permission(s) added" if made else "already set up"
+
+    granted = 0
+    for name, (_, _, held) in wanted.items():
+        holder = db.query(Permission).filter(Permission.permission_name == held).first()
+        if holder is None:
+            continue
+        for (role_id,) in db.query(RolePermission.role_id).filter(RolePermission.permission_id == holder.id).all():
+            if not db.query(RolePermission).filter(
+                RolePermission.role_id == role_id, RolePermission.permission_id == rows[name].id
+            ).first():
+                db.add(RolePermission(role_id=role_id, permission_id=rows[name].id))
+                granted += 1
+
+    db.add(AppSetting(key=marker, value="1"))
+    db.commit()
+    return f"{made} permission(s) added, {granted} grant(s) made to roles that already could"
+
+
 def product_categories(db) -> str:
     """The Product Categories master, filled from the stock item list.
     Only names it does not have yet are added, so edits made under
@@ -343,6 +401,7 @@ STEPS = [
     ("Orphan approvals", orphan_approvals),
     ("Product categories", product_categories),
     ("Pending approvals", coordinator_pending_approvals),
+    ("Master access", master_access),
     ("Warehouses", warehouses),
 ]
 

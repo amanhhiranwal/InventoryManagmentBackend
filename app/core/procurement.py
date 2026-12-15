@@ -190,7 +190,7 @@ class VendorStatus:
     USABLE = (APPROVED, ACTIVE)
 
 
-VENDOR_TYPES = ("Manufacturer", "Distributor", "Dealer", "Service Provider", "Contractor", "Other")
+VENDOR_TYPES = ("Distributor", "Manufacturer", "Supplier", "Service Provider", "Contractor", "Dealer", "Other")
 
 
 class QuotationStatus:
@@ -276,8 +276,12 @@ PERMISSIONS = {
     "vendor.read": "See the vendor master",
     "vendor.manage": "Add and edit vendors",
     "vendor.approve": "Verify, approve, block or deactivate a vendor",
+    "vendor.bulk_upload": "Add vendors from an Excel sheet (Vendors > Add New Vendor > Add From Excel)",
+    "vendor.export": "Download the whole vendor list as Excel (Export Data)",
     "purchase_order.read": "See purchase orders",
     "purchase_order.manage": "Create purchase orders, set their payment terms and move them on",
     "purchase_order.pay": "Record payments against approved purchase orders (the accounts team)",
-    "procurement_masters.manage": "Keep departments, cost centres and the PR approval matrix",
+    "procurement_masters.manage": "Keep departments, product categories and the PR approval matrix",
+    "project.read": "Open the Projects master",
+    "project.manage": "Add, edit and remove projects",
 }

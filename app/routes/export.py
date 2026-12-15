@@ -49,6 +49,11 @@ def export_pre_requisitions(db: Session = Depends(get_db), current_user=Depends(
     return _file("pre-requisitions", export_service.pre_requisitions(current_user, db))
 
 
+@router.get("/vendors")
+def export_vendors(db: Session = Depends(get_db), current_user=Depends(require_granted("vendor.export"))):
+    return _file("vendors", export_service.vendors(db))
+
+
 @router.get("/purchase-orders")
 def export_purchase_orders(db: Session = Depends(get_db), current_user=Depends(require_granted("purchase_order.export"))):
     return _file("purchase-orders", export_service.purchase_orders(current_user, db))

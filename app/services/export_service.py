@@ -415,3 +415,44 @@ def purchase_orders(current_user: dict, db: Session) -> bytes:
                 po.created_by_name or "",
             ])
     return workbook("Purchase Orders", headers, out)
+
+
+def vendors(db: Session) -> bytes:
+    """Every vendor, as the Vendor list reads them: that list shows all of
+    them to whoever may open it, so the file does too. No bank details."""
+
+    from app.models.procurement import Vendor
+    from app.services.procurement.common import full_name, user_row
+    from app.services.procurement.vendors import STATUS_WORDS
+
+    headers = ["Vendor ID", "Vendor Name", "Vendor Type", "Trade Name", "Constitution", "City", "State", "Country",
+               "Contact Person", "Contact Email", "Contact Mobile", "GSTIN", "PAN", "Added By", "Created On",
+               "Documents", "Status"]
+    out = []
+    names: dict = {}
+    query = db.query(Vendor).order_by(Vendor.name)
+    # In pages of 500, each page's names looked up once.
+    for start in range(0, query.count(), 500):
+        for vendor in query.offset(start).limit(500).all():
+            if vendor.created_by and vendor.created_by not in names:
+                names[vendor.created_by] = full_name(user_row(vendor.created_by, db))
+            out.append([
+                vendor.vendor_code,
+                vendor.name,
+                (vendor.vendor_type_other or "Others") if vendor.vendor_type == "Other" else vendor.vendor_type or "",
+                vendor.trade_name or "",
+                vendor.constitution or "",
+                vendor.city or "",
+                vendor.state or "",
+                vendor.country or "",
+                vendor.contact_person or "",
+                vendor.email or "",
+                vendor.mobile or "",
+                vendor.gstin or "",
+                vendor.pan or "",
+                names.get(vendor.created_by, ""),
+                _date(vendor.created_at),
+                "Verified" if vendor.documents_verified else "Not verified",
+                STATUS_WORDS.get(vendor.status, vendor.status or ""),
+            ])
+    return workbook("Vendors", headers, out)
