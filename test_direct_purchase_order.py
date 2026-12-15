@@ -332,6 +332,14 @@ try:
         ("a different company from the requisition's",
          against(company_id=next((c["id"] for c in meta["companies"] if c["id"] != company["id"]), str(uuid.uuid4())),
                  items=[{"requisition_item_id": line_a, "quantity": 1, "unit_rate": 5}]), 400),
+        ("only added products, no line of the requisition",
+         against(items=[{"product_name": "Patch panel", "quantity": 1, "unit_rate": 5}]), 400),
+        *((f"an added product {why}",
+           against(items=[{"requisition_item_id": line_a, "quantity": 1, "unit_rate": 5},
+                          {"product_name": "Patch panel", "quantity": 1, "unit_rate": 5, **wrong}]), 400)
+          for why, wrong in [("without a name", {"product_name": ""}), ("with no rate", {"unit_rate": ""}),
+                             ("with no quantity", {"quantity": 0}), ("with a GST that is no slab", {"gst_rate": 7}),
+                             ("not in the catalogue", {"sku": "NO-SUCH-SKU"})]),
     ]:
         r = api("post", "/purchase-orders/direct", buyer, json=payload)
         check(f"refused: {name}", r.status_code == code, f"{r.status_code} {r.text[:160]}")
@@ -352,11 +360,23 @@ try:
     check("the requisition now shows 2 open lines", mine and mine[0]["open_lines"] == 2, str(mine))
 
     r = api("post", "/purchase-orders/direct", buyer, json=against(vendor_id=quoting_vendor, items=[
-        {"requisition_item_id": line_b, "quantity": 3, "unit_rate": 1, "gst_rate": 0}]))
+        {"requisition_item_id": line_b, "quantity": 3, "unit_rate": 1, "gst_rate": 0},
+        {"product_name": "Patch panel", "quantity": 2, "uom": "Nos", "unit_rate": 100, "gst_rate": 18,
+         "description": "24 port"}]))
     po_b = data(r)
     pos.append(po_b.get("id") if r.status_code == 200 else None)
     check("a vendor who quoted is held to the quotation, not the form's prices",
-          r.status_code == 200 and po_b["items"][0]["unit_rate"] == 700 and po_b["grand_total"] == 2478, r.text[:200])
+          r.status_code == 200 and po_b["items"][0]["unit_rate"] == 700, r.text[:200])
+    lines = po_b.get("items") or []
+    check("a product added beyond the requisition is on the order, linked to no requisition line",
+          [(i["product_name"], i["requisition_item_id"], i["total"]) for i in lines[1:]] == [("Patch panel", None, 236)],
+          str(lines)[:300])
+    check("and is in the totals and the payment schedule",
+          (po_b.get("subtotal"), po_b.get("gst_total"), po_b.get("grand_total")) == (2300, 414, 2714)
+          and round(sum(p["amount"] for p in po_b.get("payments") or []), 2) == 2714,
+          str({k: po_b.get(k) for k in ("subtotal", "gst_total", "grand_total", "payments")})[:300])
+    check("the requisition keeps its own three lines",
+          scalar("select count(*) from purchase_requisition_item where requisition_id = :r", r=desk_pr["id"]) == 3)
 
     r = api("post", "/purchase-orders/direct", buyer, json=against(vendor_id=late_vendor, items=[
         {"requisition_item_id": line_c, "quantity": 2, "unit_rate": 950, "gst_rate": 18}]))

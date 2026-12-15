@@ -145,6 +145,19 @@ class Vendor(Base):
     #: The PIN code of the bank branch.
     bank_pin = Column(String(10), nullable=True)
 
+    #: "Vendor Details", as the Create Vendor design asks for them.
+    #: What the vendor's type is, when it is "Other".
+    vendor_type_other = Column(String(100), nullable=True)
+    #: Proprietorship, Partnership, LLP, Pvt Ltd or Public Ltd.
+    constitution = Column(String(30), nullable=True)
+    trade_name = Column(String(200), nullable=True)
+    established_on = Column(Date, nullable=True)
+    #: Registered or Un-registered (for tax).
+    registration_type = Column(String(20), nullable=True)
+    country = Column(String(100), nullable=True)
+    #: The number on the cancelled cheque given as bank proof.
+    cheque_number = Column(String(20), nullable=True)
+
     #: As the Purchase Order shows them.
     website = Column(String(255), nullable=True)
     coi_number = Column(String(60), nullable=True)

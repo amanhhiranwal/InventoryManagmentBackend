@@ -664,9 +664,11 @@ def comparison(pr_id: int, quotation_ids: str | None = Query(None), db: Session 
 @router.get("/vendors")
 def list_vendors(search: str | None = None, status: str | None = None, usable: bool = False,
                  category: str | None = None, page: int = 1, size: int = 20,
+                 sort: str | None = None, direction: str | None = None,
                  db: Session = Depends(get_db), current_user=Depends(require_permission("vendor.read"))):
     return {"success": True, **vendors.list_vendors(db, search=search, status=status, usable=usable,
-                                                    category=category, page=page, size=size),
+                                                    category=category, page=page, size=size,
+                                                    sort=sort, direction=direction),
             "vendor_types": list(VENDOR_TYPES), "statuses": list(VendorStatus.ALL)}
 
 
@@ -674,6 +676,15 @@ def list_vendors(search: str | None = None, status: str | None = None, usable: b
 def create_vendor(payload: Body, db: Session = Depends(get_db),
                   current_user=Depends(require_permission("vendor.manage"))):
     return _ok(vendors.serialize(vendors.create(payload, current_user, db), db, full=True), "Vendor added.")
+
+
+@router.post("/vendors/bulk")
+def import_vendors(payload: Body, db: Session = Depends(get_db),
+                   current_user=Depends(require_permission("vendor.manage"))):
+    """Add From Excel: the sheet's rows, read in the browser, each checked here."""
+
+    result = vendors.import_many(payload.get("vendors"), current_user, db)
+    return _ok(result, f"{result['created']} vendor(s) imported, {len(result['skipped'])} skipped.")
 
 
 @router.get("/vendors/{vendor_id}")

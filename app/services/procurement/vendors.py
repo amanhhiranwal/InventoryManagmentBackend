@@ -6,30 +6,50 @@ vendor before quotations are recorded against it or orders placed with it.
 """
 
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
-from app.core.field_checks import check_email, check_gstin, check_mobile, check_pan, check_pin
+from app.core.field_checks import check_email, check_gstin, check_mobile, check_pan, check_pin, check_pin_for
 from app.core.procurement import VENDOR_TYPES, VendorStatus
 from app.core.timezone import iso
 from app.models.procurement import PurchaseOrder, Vendor, VendorQuotation
+from app.models.user import User
 from app.services.procurement.common import (
     activity_rows,
     actor,
     attachments,
+    full_name,
     log,
     money,
     next_reference,
     text,
+    today,
+    user_row,
 )
 
 IFSC = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
 MICR = re.compile(r"^\d{9}$")
 #: What a vendor's bank account can be: current, cash credit or overdraft.
 ACCOUNT_TYPES = ("Current", "CC", "OD")
+CONSTITUTIONS = ("Proprietorship", "Partnership", "LLP", "Pvt Ltd", "Public Ltd")
+REGISTRATION_TYPES = ("Registered", "Un-registered")
+#: What the design marks as required, asked for when a new vendor is created
+#: (sent for verification). A draft needs only the name.
+REQUIRED_TO_CREATE = (
+    ("vendor_type", "vendor type"), ("constitution", "constitution"), ("established_on", "year of establishment"),
+    ("registration_type", "registration"), ("address", "street address"), ("state", "state"), ("city", "city"),
+    ("country", "country"), ("pin_code", "PIN code"), ("contact_person", "contact's full name"),
+    ("designation", "designation"), ("mobile", "mobile number"), ("email", "email address"),
+    ("account_holder", "beneficiary account name"), ("bank_name", "bank name"), ("branch", "branch name"),
+    ("account_number", "account number"), ("account_type", "account type"), ("ifsc", "IFSC code"),
+    ("bank_pin", "bank PIN code"), ("cheque_number", "cancelled cheque number"),
+)
+#: The columns the vendor list can be sorted on.
+SORTS = {"code": Vendor.vendor_code, "name": Vendor.name, "contact": Vendor.contact_person,
+         "status": Vendor.status, "created": Vendor.created_at}
 
 
 def get(vendor_id: int, db: Session) -> Vendor:
@@ -56,6 +76,39 @@ def _list_of(value) -> list[str]:
     if isinstance(value, str):
         value = value.split(",")
     return [str(v).strip() for v in value or [] if str(v).strip()]
+
+
+def _mobile(payload: dict) -> str | None:
+    """The contact's mobile. An Indian number is checked and kept as typed; one
+    from another country code is kept as "+code digits"."""
+
+    number = text(payload.get("mobile"), 30)
+    code = text(payload.get("mobile_dial_code"), 6) or "+91"
+    if code == "+91" or not number:
+        return check_mobile(number) or None
+    typed = re.sub(r"\D", "", number)
+    if not re.fullmatch(r"\+\d{1,4}", code) or not 6 <= len(typed) <= 15:
+        raise HTTPException(status_code=400, detail="Enter the mobile number and choose its country code.")
+    return f"{code} {typed}"
+
+
+def _established(value) -> date | None:
+    if value in (None, ""):
+        return None
+    try:
+        day = date.fromisoformat(str(value)[:10])
+    except ValueError:
+        raise HTTPException(status_code=400, detail="The year of establishment is not a date.")
+    if day > today() or day.year < 1800:
+        raise HTTPException(status_code=400, detail="The year of establishment cannot be in the future or before 1800.")
+    return day
+
+
+def _one_of(payload: dict, field: str, choices: tuple, label: str) -> str | None:
+    value = text(payload.get(field), 30)
+    if value and value not in choices:
+        raise HTTPException(status_code=400, detail=f"{label} is one of: {', '.join(choices)}.")
+    return value
 
 
 def _apply(vendor: Vendor, payload: dict) -> None:
@@ -94,12 +147,25 @@ def _apply(vendor: Vendor, payload: dict) -> None:
     vendor.vendor_type = vendor_type
     vendor.contact_person = text(payload.get("contact_person"), 150)
     vendor.designation = text(payload.get("designation"), 100)
-    vendor.mobile = check_mobile(payload.get("mobile")) or None
+    vendor.mobile = _mobile(payload)
     vendor.email = check_email(payload.get("email")) or None
     vendor.address = text(payload.get("address"), 500)
     vendor.city = text(payload.get("city"), 100)
     vendor.state = text(payload.get("state"), 100)
-    vendor.pin_code = check_pin(payload.get("pin_code")) or None
+    vendor.country = text(payload.get("country"), 100)
+    pin_code = check_pin_for(vendor.country, payload.get("pin_code"))
+    if len(pin_code) > 10:
+        raise HTTPException(status_code=400, detail="The ZIP code is longer than 10 characters.")
+    vendor.pin_code = pin_code or None
+    vendor.vendor_type_other = text(payload.get("vendor_type_other"), 100) if vendor_type == "Other" else None
+    vendor.constitution = _one_of(payload, "constitution", CONSTITUTIONS, "Constitution")
+    vendor.registration_type = _one_of(payload, "registration_type", REGISTRATION_TYPES, "Registration")
+    vendor.trade_name = text(payload.get("trade_name"), 200)
+    vendor.established_on = _established(payload.get("established_on"))
+    cheque = (text(payload.get("cheque_number"), 30) or "").replace(" ", "") or None
+    if cheque and not (cheque.isdigit() and len(cheque) <= 20):
+        raise HTTPException(status_code=400, detail="The cheque number is digits only.")
+    vendor.cheque_number = cheque
     vendor.gstin = check_gstin(payload.get("gstin")) or None
     vendor.pan = check_pan(payload.get("pan")) or None
     vendor.bank_name = text(payload.get("bank_name"), 150)
@@ -152,6 +218,13 @@ def create(payload: dict, current_user: dict, db: Session) -> Vendor:
         if str(payload.get("status") or "").upper() == VendorStatus.PENDING_VERIFICATION
         else VendorStatus.DRAFT
     )
+    if vendor.status == VendorStatus.PENDING_VERIFICATION:
+        missing = [label for field, label in REQUIRED_TO_CREATE if not getattr(vendor, field)]
+        if vendor.vendor_type == "Other" and not vendor.vendor_type_other:
+            missing.insert(0, "vendor type you mean by Others")
+        if missing:
+            raise HTTPException(status_code=400,
+                                detail=f"Enter the {', '.join(missing)} to create the vendor, or save it as a draft.")
     vendor.created_by, _ = actor(current_user, db)
     db.add(vendor)
     db.flush()
@@ -221,6 +294,121 @@ def update_bank(vendor_id: int, payload: dict, current_user: dict, db: Session) 
     db.commit()
     db.refresh(vendor)
     return vendor
+
+
+#: Rows accepted in one upload; larger sheets should be split.
+MAX_IMPORT_ROWS = 500
+#: What the sheet may call a value, as it is stored.
+_SYNONYMS = {"others": "Other", "unregistered": "Un-registered", "un registered": "Un-registered",
+             "cash credit": "CC", "overdraft": "OD", "cc (cash credit)": "CC", "od (overdraft)": "OD",
+             "pvt. ltd.": "Pvt Ltd", "private limited": "Pvt Ltd", "public limited": "Public Ltd"}
+#: The sheet's columns, as the vendor form's fields.
+IMPORT_FIELDS = (
+    "name", "vendor_type", "constitution", "trade_name", "established_on", "registration_type", "website",
+    "contact_person", "designation", "mobile", "email", "address", "city", "state", "country", "pin_code",
+    "gstin", "pan", "account_holder", "bank_name", "branch", "account_number", "account_type", "ifsc",
+    "bank_pin", "cheque_number",
+)
+
+
+def _as_choice(value, choices: tuple) -> str:
+    """A sheet's word for a choice, matched ignoring case; one that matches
+    nothing is left as typed, for the usual check to refuse."""
+
+    word = str(value or "").strip()
+    wanted = _SYNONYMS.get(word.lower(), word)
+    return next((c for c in choices if c.lower() == wanted.lower()), wanted)
+
+
+def _sheet_date(value) -> str | None:
+    """A year of establishment as the sheet may write it: 2014, 2014-04-01 or
+    01/04/2014 (day first, as it is read in India)."""
+
+    word = str(value or "").strip()
+    if not word:
+        return None
+    if re.fullmatch(r"\d{4}", word):
+        return f"{word}-01-01"
+    day = re.fullmatch(r"(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})", word)
+    if day:
+        return f"{day.group(3)}-{int(day.group(2)):02d}-{int(day.group(1)):02d}"
+    return word
+
+
+def import_many(rows, current_user: dict, db: Session) -> dict:
+    """Vendors from an uploaded sheet, each saved as a draft.
+
+    Every row is checked on its own, by the same rules as the form: good rows
+    are created, and each rejected one comes back with its sheet row number
+    and the reason, so just those can be fixed and uploaded again. A name or
+    GSTIN already on record, or repeated in the file, is skipped, so
+    uploading a file twice adds nothing the second time.
+    """
+
+    if not isinstance(rows, list) or not rows:
+        raise HTTPException(status_code=400, detail="The file has no vendor rows.")
+    if len(rows) > MAX_IMPORT_ROWS:
+        raise HTTPException(status_code=400,
+                            detail=f"Upload at most {MAX_IMPORT_ROWS} vendors at a time; this file has {len(rows)}.")
+
+    names = {n.lower() for (n,) in db.query(Vendor.name).all() if n}
+    gstins = {g for (g,) in db.query(Vendor.gstin).filter(Vendor.gstin.isnot(None)).all()}
+    who, _ = actor(current_user, db)
+    created, skipped = 0, []
+
+    for index, raw in enumerate(rows):
+        # Row 1 of the sheet is the header, so data starts on row 2.
+        number = index + 2
+        raw = raw if isinstance(raw, dict) else {}
+        row = {key: str(raw.get(key) or "").strip() for key in IMPORT_FIELDS}
+        label = row["name"] or "-"
+
+        def skip(reason: str):
+            skipped.append({"row": number, "name": label, "reason": reason})
+
+        if not row["name"]:
+            skip("The vendor's name is missing.")
+            continue
+        if row["name"].lower() in names:
+            skip("A vendor with this name already exists, or is listed twice in this file.")
+            continue
+        if re.search(r"\d[eE]\+\d", row["account_number"]):
+            skip("The account number has been turned into a power of ten by Excel. Format the column as text.")
+            continue
+
+        row["vendor_type"] = _as_choice(row["vendor_type"], VENDOR_TYPES)
+        row["constitution"] = _as_choice(row["constitution"], CONSTITUTIONS)
+        row["registration_type"] = _as_choice(row["registration_type"], REGISTRATION_TYPES)
+        row["account_type"] = _as_choice(row["account_type"], ACCOUNT_TYPES)
+        row["established_on"] = _sheet_date(row["established_on"])
+        row["gstin"] = row["gstin"].upper()
+        if row["gstin"] in gstins:
+            skip("A vendor with this GSTIN already exists, or is listed twice in this file.")
+            continue
+
+        try:
+            # A row that fails leaves nothing behind, and no number taken.
+            with db.begin_nested():
+                vendor = Vendor()
+                _apply(vendor, row)
+                vendor.vendor_code = next_reference(db, Vendor, "vendor_code", "VEN", yearly=False)
+                vendor.status = VendorStatus.DRAFT
+                vendor.created_by = who
+                db.add(vendor)
+                db.flush()
+        except HTTPException as refusal:
+            skip(str(refusal.detail))
+            continue
+
+        names.add(vendor.name.lower())
+        if vendor.gstin:
+            gstins.add(vendor.gstin)
+        log(db, current_user, entity_type="vendor", entity_id=vendor.id, action="Vendor Created",
+            new={"vendor_code": vendor.vendor_code, "name": vendor.name, "status": vendor.status, "source": "excel"})
+        created += 1
+
+    db.commit()
+    return {"created": created, "total": len(rows), "skipped": skipped}
 
 
 #: action -> (status it sets, who may - "manage" or "approve")
@@ -322,12 +510,24 @@ def performance(vendor: Vendor, db: Session) -> dict:
     }
 
 
-def serialize(vendor: Vendor, db: Session, *, full: bool = False) -> dict:
+def serialize(vendor: Vendor, db: Session, *, full: bool = False, names: dict | None = None) -> dict:
+    """``names`` ({user id: full name}) spares a list one query per row."""
+
+    if names is None:
+        names = {vendor.created_by: full_name(user_row(vendor.created_by, db))} if vendor.created_by else {}
     data = {
         "id": vendor.id,
         "vendor_code": vendor.vendor_code,
         "name": vendor.name,
         "vendor_type": vendor.vendor_type,
+        "vendor_type_other": vendor.vendor_type_other,
+        "constitution": vendor.constitution,
+        "trade_name": vendor.trade_name,
+        "established_on": vendor.established_on.isoformat() if vendor.established_on else None,
+        "registration_type": vendor.registration_type,
+        "country": vendor.country,
+        "cheque_number": vendor.cheque_number,
+        "created_by_name": names.get(vendor.created_by) or None,
         "contact_person": vendor.contact_person,
         "designation": vendor.designation,
         "mobile": vendor.mobile,
@@ -392,7 +592,8 @@ def serialize(vendor: Vendor, db: Session, *, full: bool = False) -> dict:
 
 
 def list_vendors(db: Session, *, search: str | None = None, status: str | None = None,
-                 usable: bool = False, category: str | None = None, page: int = 1, size: int = 20) -> dict:
+                 usable: bool = False, category: str | None = None, page: int = 1, size: int = 20,
+                 sort: str | None = None, direction: str | None = None) -> dict:
     query = db.query(Vendor)
 
     counts = dict(db.query(Vendor.status, func.count(Vendor.id)).group_by(Vendor.status).all())
@@ -406,10 +607,12 @@ def list_vendors(db: Session, *, search: str | None = None, status: str | None =
         like = f"%{search.strip()}%"
         query = query.filter(or_(
             Vendor.name.ilike(like), Vendor.vendor_code.ilike(like), Vendor.gstin.ilike(like),
-            Vendor.contact_person.ilike(like), Vendor.city.ilike(like),
+            Vendor.contact_person.ilike(like), Vendor.city.ilike(like), Vendor.trade_name.ilike(like),
         ))
 
-    rows = query.order_by(Vendor.name).all()
+    column = SORTS.get(sort or "")
+    order = [] if column is None else [(column.desc() if direction == "desc" else column.asc()).nulls_last()]
+    rows = query.order_by(*order, Vendor.name).all()
     if category:
         wanted = category.strip().lower()
         rows = [v for v in rows if any(wanted == str(c).lower() for c in v.product_categories or [])]
@@ -418,8 +621,12 @@ def list_vendors(db: Session, *, search: str | None = None, status: str | None =
     size = min(max(size, 1), 500)
     start = max(0, (page - 1) * size)
 
+    shown = rows[start:start + size]
+    ids = {v.created_by for v in shown if v.created_by}
+    names = {u.id: full_name(u) for u in db.query(User).filter(User.id.in_(ids)).all()} if ids else {}
+
     return {
-        "data": [serialize(v, db) for v in rows[start:start + size]],
+        "data": [serialize(v, db, names=names) for v in shown],
         "total": total,
         "counts": counts,
         "summary": summary(db),
@@ -427,32 +634,12 @@ def list_vendors(db: Session, *, search: str | None = None, status: str | None =
 
 
 def summary(db: Session) -> dict:
-    """The KPI row over Vendors, across every vendor (not the page on
-    screen): how many can be bought from, what waits on verification, what
-    is stopped, whose papers are missing, and what is being bought."""
+    """The KPI row over Vendors, across every vendor (not the page on screen):
+    how many there are and how many have had their documents verified. How
+    many are new or waiting come from the status counts."""
 
-    from app.core.procurement import POStatus
-    from app.models.procurement import PurchaseOrder
-
-    vendors = db.query(Vendor.status, Vendor.documents).all()
-    usable = sum(1 for status, _ in vendors if status in VendorStatus.USABLE)
-    waiting = sum(1 for status, _ in vendors if status in (VendorStatus.DRAFT, VendorStatus.PENDING_VERIFICATION))
-    stopped = sum(1 for status, _ in vendors if status in (VendorStatus.ON_HOLD, VendorStatus.BLOCKED))
-    # GST, PAN and bank proof are what verification needs.
-    missing = sum(1 for _, docs in vendors if not all((docs or {}).get(k) for k in ("gst", "pan", "bank")))
-    live = (POStatus.APPROVED, POStatus.SENT, POStatus.ACKNOWLEDGED, POStatus.PARTIALLY_RECEIVED,
-            POStatus.FULLY_RECEIVED, POStatus.CLOSED)
-    spend, buying_from = (
-        db.query(func.coalesce(func.sum(PurchaseOrder.grand_total), 0), func.count(func.distinct(PurchaseOrder.vendor_id)))
-        .filter(PurchaseOrder.status.in_(live))
-        .one()
-    )
-    return {
-        "total": len(vendors),
-        "usable": usable,
-        "waiting": waiting,
-        "stopped": stopped,
-        "documents_missing": missing,
-        "spend": float(spend),
-        "buying_from": int(buying_from),
-    }
+    total, verified = db.query(
+        func.count(Vendor.id),
+        func.coalesce(func.sum(case((Vendor.documents_verified.is_(True), 1), else_=0)), 0),
+    ).one()
+    return {"total": int(total), "verified": int(verified)}

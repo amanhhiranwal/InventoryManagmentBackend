@@ -190,7 +190,7 @@ class VendorStatus:
     USABLE = (APPROVED, ACTIVE)
 
 
-VENDOR_TYPES = ("Manufacturer", "Distributor", "Dealer", "Service Provider", "Contractor", "Other")
+VENDOR_TYPES = ("Distributor", "Manufacturer", "Supplier", "Service Provider", "Contractor", "Dealer", "Other")
 
 
 class QuotationStatus:
