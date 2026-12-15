@@ -296,6 +296,9 @@ def update_bank(vendor_id: int, payload: dict, current_user: dict, db: Session) 
     return vendor
 
 
+#: The words the Vendor list uses for each stored status.
+STATUS_WORDS = {status: status.replace("_", " ").title() for status in VendorStatus.ALL}
+
 #: Rows accepted in one upload; larger sheets should be split.
 MAX_IMPORT_ROWS = 500
 #: What the sheet may call a value, as it is stored.

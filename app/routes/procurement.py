@@ -50,6 +50,7 @@ from app.services.procurement.common import (
     has_permission,
     may_raise_requisition,
     peek_reference,
+    require,
     user_row,
 )
 
@@ -75,19 +76,19 @@ def list_projects(active: bool = False, db: Session = Depends(get_db), current_u
 
 @router.post("/projects")
 def create_project(payload: Body, db: Session = Depends(get_db),
-                   current_user=Depends(require_permission("procurement_masters.manage"))):
+                   current_user=Depends(require_permission("project.manage"))):
     return _ok(masters.save_project(payload, current_user, db), "Project added.")
 
 
 @router.put("/projects/{project_id}")
 def update_project(project_id: int, payload: Body, db: Session = Depends(get_db),
-                   current_user=Depends(require_permission("procurement_masters.manage"))):
+                   current_user=Depends(require_permission("project.manage"))):
     return _ok(masters.save_project(payload, current_user, db, project_id), "Project updated.")
 
 
 @router.delete("/projects/{project_id}")
 def delete_project(project_id: int, db: Session = Depends(get_db),
-                   current_user=Depends(require_permission("procurement_masters.manage"))):
+                   current_user=Depends(require_permission("project.manage"))):
     masters.delete_project(project_id, current_user, db)
     return _ok(None, "Project removed.")
 
@@ -481,7 +482,7 @@ def procurement_meta(db: Session = Depends(get_db), current_user=Depends(require
             key: has_permission(current_user, key, db)
             for key in ("procurement.manage", "vendor.read", "vendor.manage",
                         "vendor.approve", "purchase_order.read", "purchase_order.manage",
-                        "procurement_masters.manage")
+                        "procurement_masters.manage", "project.manage", "vendor.bulk_upload", "vendor.export")
         },
     })
 
@@ -681,8 +682,10 @@ def create_vendor(payload: Body, db: Session = Depends(get_db),
 @router.post("/vendors/bulk")
 def import_vendors(payload: Body, db: Session = Depends(get_db),
                    current_user=Depends(require_permission("vendor.manage"))):
-    """Add From Excel: the sheet's rows, read in the browser, each checked here."""
+    """Add From Excel: the sheet's rows, read in the browser, each checked here.
+    Its own tick on Roles & Access, as well as adding vendors."""
 
+    require(current_user, "vendor.bulk_upload", db)
     result = vendors.import_many(payload.get("vendors"), current_user, db)
     return _ok(result, f"{result['created']} vendor(s) imported, {len(result['skipped'])} skipped.")
 

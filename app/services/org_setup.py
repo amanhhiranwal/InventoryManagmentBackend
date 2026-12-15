@@ -59,17 +59,19 @@ NEW_ROLES = {
     "Procurement": (
         "Works the procurement desk: quotations, vendors and purchase orders.",
         ["procurement.read", "procurement.manage", "vendor.read", "vendor.manage",
-         "purchase_order.read", "purchase_order.manage"],
+         "purchase_order.read", "purchase_order.manage", "vendor.bulk_upload", "vendor.export"],
     ),
     "Procurement Head": (
         "Runs procurement: everything Procurement does, approves vendors, keeps departments and the PR approval matrix.",
         ["procurement.read", "procurement.manage", "vendor.read", "vendor.manage", "vendor.approve",
-         "purchase_order.read", "purchase_order.manage", "masters.menu", "procurement_masters.manage"],
+         "purchase_order.read", "purchase_order.manage", "masters.menu", "procurement_masters.manage",
+         "project.read", "project.manage", "vendor.bulk_upload", "vendor.export"],
     ),
     "HR & Admin": (
         "People and lists: users, the reporting chart and the Masters lists.",
         ["user.read", "masters.menu", "company.read", "location.read", "customer_type.read",
-         "product_type.read", "category_group.read", "unit.read", "procurement_masters.manage"],
+         "product_type.read", "category_group.read", "unit.read", "procurement_masters.manage",
+         "project.read", "project.manage"],
     ),
     "Marketing": (
         "Marketing and brand: leads from campaigns, and purchase requisitions.",
