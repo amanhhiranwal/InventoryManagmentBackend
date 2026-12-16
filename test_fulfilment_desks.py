@@ -44,6 +44,8 @@ TAG = uuid.uuid4().hex[:6]
 #: Units of our own, so production have real serials to issue when the
 #: order is marked ready.
 UNITS = [f"DESK-{TAG.upper()}-{n}" for n in (1, 2)]
+#: A second pair, for the order that also carries software and a warranty.
+SOFTWARE_ORDER_UNITS = [f"DESK-{TAG.upper()}-{n}" for n in (3, 4)]
 
 passed, failed = [], []
 
@@ -103,7 +105,7 @@ try:
         if serial not in stock_before_run:
             stock_before_run[serial] = shelf(serial)
 
-    def raise_order(label, sku="SG-IFP-75-SPX-3576", qty=2, invoiced=True):
+    def raise_order(label, sku="SG-IFP-75-SPX-3576", qty=2, invoiced=True, panel=None, extra=()):
         remember_stock(sku)
 
         created = api("post", "/orders", owner, json={
@@ -117,7 +119,8 @@ try:
                 "qty": qty,
                 "rate": 185000,
                 "tax_rate": 18,
-            }],
+                **(panel or {}),
+            }, *extra],
         })
 
         order = created.json()["data"]
@@ -616,6 +619,69 @@ try:
     })
     check("accounts close it", closed.status_code == 200 and status_of(order["id"]) == "COMPLETED", status_of(order["id"]))
 
+    # ======================== software and a warranty take no serial
+    banner("6b. Software and a warranty take no serial")
+
+    for serial in SOFTWARE_ORDER_UNITS:
+        api("post", "/inventory/items", admin, json={
+            "name": f"Desk Panel {TAG}",
+            "serial_number": serial,
+            "product_type_code": "DISPLAY",
+            "category": "Interactive Panels",
+            "attributes": {
+                "rate": 185000, "unit": "Nos", "instock": 1, "case_size": 1,
+                "model_number": "SG-IFP-75-SPX-3576", "specification": "Test unit",
+            },
+        })
+
+    software = raise_order("Software Order", panel={"ai": True, "warranty_term": "4 Years"}, extra=[
+        {"product": "AI", "sku": "ADDON:AI", "qty": 2, "rate": 0, "tax_rate": 18},
+        {"product": "4 Years Warranty", "sku": "WARRANTY:4 Years", "qty": 2, "rate": 1000, "tax_rate": 18},
+    ])
+    decide = f"/fulfilment/orders/{software['id']}/decide"
+
+    api("put", decide, token["accounts"], json={"approve": True, "remarks": "Advance in.", "received_date": TODAY})
+    api("put", decide, token["production"], json={"approve": True, "remarks": "Stock confirmed."})
+    check("it reaches production", status_of(software["id"]) == "PROCUREMENT", status_of(software["id"]))
+
+    queue = api("get", "/fulfilment/production", token["production"]).json()["data"]["orders"]
+    lines = next((r["lines"] for r in queue if r["id"] == software["id"]), [])
+    check(
+        "only the panel asks for serials",
+        [(line["sku"], line.get("needs_serial")) for line in lines]
+        == [("SG-IFP-75-SPX-3576", True), ("ADDON:AI", False), ("WARRANTY:4 Years", False)],
+        str(lines),
+    )
+
+    panels = [{"line": 0, "serial": s} for s in SOFTWARE_ORDER_UNITS]
+
+    refused = api("put", decide, token["production"], json={
+        "approve": True, "remarks": "Ready.", "serials": panels + [{"line": 1, "serial": "ANY-1"}],
+    })
+    check(
+        "a serial typed against the AI line is refused",
+        refused.status_code == 400 and "takes no serial" in refused.text,
+        f"{refused.status_code} {refused.text[:160]}",
+    )
+
+    short = api("put", decide, token["production"], json={
+        "approve": True, "remarks": "Ready.", "serials": panels[:1],
+    })
+    check(
+        "the panel still needs one for every unit",
+        short.status_code == 400 and "needs 2 serials; 1 entered" in short.text,
+        f"{short.status_code} {short.text[:160]}",
+    )
+
+    ready = api("put", decide, token["production"], json={
+        "approve": True, "remarks": "Ready.", "serials": panels,
+    })
+    check(
+        "it is marked ready with the panel serials alone",
+        ready.status_code == 200 and status_of(software["id"]) == "READY",
+        f"{ready.status_code} {ready.text[:200]}",
+    )
+
     # ==================================================== a rejection
     banner("7. A rejection holds the order")
 
@@ -730,7 +796,7 @@ finally:
 
         from app.services.inventory_service import InventoryService
 
-        InventoryService.items_col.delete_many({"serial_number": {"$in": UNITS}})
+        InventoryService.items_col.delete_many({"serial_number": {"$in": UNITS + SOFTWARE_ORDER_UNITS}})
 
         session = SessionLocal()
 

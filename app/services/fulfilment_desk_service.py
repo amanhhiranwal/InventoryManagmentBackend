@@ -29,6 +29,7 @@ from app.core.fulfilment import (
     desk_for,
     holds_desk,
 )
+from app.core.stock import is_non_stock_sku
 from app.core.timezone import iso, now_ist
 from app.core.workflow_status import ProformaInvoiceStatus, SalesOrderStatus
 from app.models.proforma_invoice import ProformaInvoice
@@ -356,13 +357,15 @@ class FulfilmentDeskService:
             "advance_settled": paid + 0.5 >= expected and expected > 0,
             "payment_terms": order.payment_terms,
             # What each line is for, so production can name a serial per
-            # unit against the right one.
+            # unit against the right one. A warranty or the AI add-on has
+            # no unit, so it asks for none.
             "lines": [
                 {
                     "index": index,
                     "product": line.get("product") or line.get("name") or "Unnamed line",
                     "sku": line.get("sku"),
                     "quantity": _line_qty(line),
+                    "needs_serial": not is_non_stock_sku(line.get("sku")),
                 }
                 for index, line in enumerate(order.items or [])
             ],
@@ -871,8 +874,9 @@ class FulfilmentDeskService:
     def take_serials(order: SalesOrder, serials: list | None, db: Session | None = None) -> list[dict]:
         """Check every serial production named, line by line.
 
-        One serial per unit, none twice, every one on the shelf. All the
-        problems are reported together so the desk fixes them in one go.
+        One serial per unit of goods, none twice, every one on the shelf. A
+        warranty or the AI add-on takes none. All the problems are reported
+        together so the desk fixes them in one go.
         """
 
         from app.services.stock_movement_service import check_serial
@@ -897,6 +901,11 @@ class FulfilmentDeskService:
                 problems.append(f"{serial} is not against a line on this order.")
                 continue
 
+            if is_non_stock_sku(lines[index].get("sku")):
+                name = lines[index].get("product") or lines[index].get("name") or "a line"
+                problems.append(f"{serial} is against {name}, which takes no serial number.")
+                continue
+
             if serial.upper() in seen:
                 problems.append(f"{serial} is entered more than once.")
                 continue
@@ -905,7 +914,7 @@ class FulfilmentDeskService:
             picks.append({"line": index, "serial": serial})
 
         for index, line in enumerate(lines):
-            wanted = _line_qty(line)
+            wanted = 0 if is_non_stock_sku(line.get("sku")) else _line_qty(line)
             named = sum(1 for pick in picks if pick["line"] == index)
 
             if named != wanted:
