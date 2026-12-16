@@ -147,6 +147,14 @@ DO_STATUSES = (DO_DRAFT, DO_PICKED, DO_PACKED, DO_DISPATCHED, DO_DELIVERED, DO_C
 #: Lines on a sales order that are not goods: warranty terms and the AI add-on.
 NON_STOCK_SKU_PREFIXES = ("WARRANTY:", "ADDON:")
 
+
+def is_non_stock_sku(sku) -> bool:
+    """A warranty term or a software add-on: sold on the order, with no unit
+    to pick and so no serial number."""
+
+    return str(sku or "").strip().upper().startswith(NON_STOCK_SKU_PREFIXES)
+
+
 #: An e-way bill is needed above this consignment value unless a company
 #: setting says otherwise (AppSetting "eway_bill_threshold").
 EWAY_BILL_SETTING = "eway_bill_threshold"
