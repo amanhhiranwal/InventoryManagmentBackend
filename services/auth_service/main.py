@@ -2,9 +2,9 @@ import os
 
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 
 from app.core.config import settings
+from app.core.public_uploads import PublicUploads
 from app.routes.auth import router as auth_router
 from app.routes.company import router as company_router
 from app.routes.menu import router as menu_router
@@ -33,7 +33,7 @@ register_exception_handlers(app)
 
 # Static Media Mount for Profile Avatars
 os.makedirs("uploads/avatars", exist_ok=True)
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+app.mount("/uploads", PublicUploads(directory="uploads"), name="uploads")
 
 # Include Auth & User Routes under /api/v1
 api_router = APIRouter(prefix="/api/v1")
