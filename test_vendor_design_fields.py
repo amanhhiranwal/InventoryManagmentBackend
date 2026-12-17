@@ -20,11 +20,13 @@ a file twice adds nothing the second time.
     docker exec -w /app -e SMTP_HOST= backend_app python test_vendor_design_fields.py
 """
 
+import itertools
 import sys
 from datetime import date, timedelta
 
 from sqlalchemy import text
 
+from app.core.field_checks import gstin_check_digit
 from app.database.postgres import SessionLocal
 from seed_sales_team import TEAM_PASSWORD, api, email_for, login
 
@@ -43,8 +45,18 @@ admin = login(*ADMIN)
 salesperson = login(email_for("am_north_1"), TEAM_PASSWORD)
 
 
+#: A registered vendor's GSTIN has to be its own, so each body gets a new one.
+serials = itertools.count(1)
+
+
+def gstin():
+    first = f"09ZZZCV{next(serials):04d}F1Z"  # state, a made-up PAN, entity, Z
+    return first + gstin_check_digit(first)
+
+
 def full(**changes):
     body = {
+        "gstin": gstin(), "pan": "ABCDE1234F",
         "name": f"Design Vendor {TAG}", "vendor_type": "Manufacturer", "constitution": "Pvt Ltd",
         "trade_name": "Design Co", "established_on": "2014-04-01", "registration_type": "Registered",
         "contact_person": "Rahul Verma", "designation": "Sales Head", "mobile": "9876500011",
@@ -93,6 +105,41 @@ try:
     check("Supplier is a type", r.status_code == 200, f"{r.status_code} {r.text[:160]}")
     r = create(who=salesperson)
     check("someone without vendor access cannot", r.status_code == 403, str(r.status_code))
+
+    print("\nRegistered and un-registered")
+    r = create(gstin="", pan="")
+    check("a registered vendor needs a GSTIN and a PAN", r.status_code == 400 and "GSTIN, PAN" in r.text, f"{r.status_code} {r.text[:200]}")
+    r = create(registration_type="Un-registered", gstin="")
+    check("an un-registered one needs an Aadhaar", r.status_code == 400 and "Aadhaar" in r.text, f"{r.status_code} {r.text[:200]}")
+    r = create(registration_type="Un-registered", aadhaar="999999999999")
+    check("an un-registered vendor with a GSTIN is refused", r.status_code == 400 and "has no GSTIN" in r.text, f"{r.status_code} {r.text[:200]}")
+    r = create(registration_type="Un-registered", gstin="", aadhaar="123456789012")
+    check("a badly formed Aadhaar is refused", r.status_code == 400 and "12 digits" in r.text, f"{r.status_code} {r.text[:200]}")
+    check("without repeating the number", "123456789012" not in r.text, r.text[:200])
+
+    # Not anyone's number: a made-up one for this run.
+    fake = "999999994321"
+    r = create(registration_type="Un-registered", gstin="", aadhaar="9999 9999 4321",
+               documents={"aadhaar": {"key": "a" * 32 + ".pdf", "name": "aadhaar.pdf"}})
+    plain = r.json().get("data", {}) if r.status_code == 200 else {}
+    check("an un-registered vendor is created with its Aadhaar", r.status_code == 200, f"{r.status_code} {r.text[:200]}")
+    check("only the last four digits come back", plain.get("aadhaar_last4") == "4321" and fake not in r.text, r.text[:200])
+    uid = plain.get("id")
+    if uid:
+        again = api("put", f"/vendors/{uid}", admin, json=full(registration_type="Un-registered", gstin="", aadhaar="", status=None))
+        check("an edit with the box left blank keeps it", again.status_code == 200 and again.json()["data"].get("aadhaar_last4") == "4321", f"{again.status_code} {again.text[:200]}")
+        with SessionLocal() as session:
+            logged = session.execute(text("select coalesce(string_agg(cast(previous_value as text) || cast(new_value as text), ''), '') "
+                                          "from procurement_activity where entity_type = 'vendor' and entity_id = :i"), {"i": uid}).scalar()
+        check("the number is not written to the history", fake not in (logged or ""), str(logged)[:200])
+        api("put", f"/vendors/{uid}", admin, json=full(registration_type="Un-registered", gstin="", status=None,
+                                                       documents={"pan": {"key": "b" * 32 + ".pdf", "name": "pan.pdf"},
+                                                                  "bank": {"key": "c" * 32 + ".pdf", "name": "bank.pdf"}}))
+        short = api("post", f"/vendors/{uid}/action", admin, json={"action": "VERIFY"})
+        check("verifying asks for the Aadhaar card, not a GST certificate",
+              short.status_code == 400 and "Aadhaar card" in short.text and "GST" not in short.text, f"{short.status_code} {short.text[:200]}")
+        moved = api("put", f"/vendors/{uid}", admin, json=full(status=None))
+        check("registering the vendor drops the Aadhaar", moved.status_code == 200 and moved.json()["data"].get("aadhaar_last4") is None, f"{moved.status_code} {moved.text[:200]}")
 
     print("\nValues that are refused")
     for name, changes, word in [

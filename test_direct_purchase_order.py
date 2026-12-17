@@ -52,14 +52,14 @@ in_week = (date.today() + timedelta(days=7)).isoformat()
 vendors, pos, extra_prs = [], [], []
 
 with SessionLocal() as session:
-    for status in ("APPROVED", "DRAFT", "APPROVED", "APPROVED"):
+    for status in ("APPROVED", "DRAFT", "APPROVED", "APPROVED", "APPROVED"):
         v = Vendor(vendor_code=f"VD{status[0]}{len(vendors)}{TAG}", name=f"Direct PO Vendor {status} {len(vendors)} {TAG}",
                    address="Okhla Phase 2", city="New Delhi", state="Delhi", pin_code="110020", status=status)
         session.add(v)
         session.flush()
         vendors.append(v.id)
     session.commit()
-good_vendor, draft_vendor, quoting_vendor, late_vendor = vendors
+good_vendor, draft_vendor, quoting_vendor, late_vendor, other_vendor = vendors
 
 
 def attachment(token):
@@ -390,6 +390,120 @@ try:
     check("and the expired one is kept as revised", statuses == ["REVISED", "SELECTED"], str(statuses))
     mine = [o for o in data(api("get", "/purchase-orders/requisitions", buyer)) if o["id"] == desk_pr["id"]]
     check("with every line on a PO, it is no longer offered", mine == [], str(mine))
+
+    print("\nEditing a draft on the order form")
+    a_id, b_id = po_a["id"], po_b["id"]
+
+    def total(po_id):
+        return float(scalar("select grand_total from purchase_order where id = :i", i=po_id))
+
+    def lines_of(po_id):
+        return scalar("select count(*) from purchase_order_item where purchase_order_id = :i", i=po_id)
+
+    def edit(po_id, token=None, **changes):
+        return api("put", f"/purchase-orders/{po_id}/direct", token or buyer, json=against(**changes))
+
+    r = api("get", f"/purchase-orders/{a_id}/form", buyer)
+    form = data(r)
+    check("a draft opens on the form", r.status_code == 200 and form["order"]["po_number"] == po_a["po_number"], r.text[:200])
+    offered = {i["id"]: i["quantity"] for i in form.get("prefill", {}).get("items", [])}
+    check("its own lines count as still to order", offered.get(line_a) == 6 and line_b not in offered, str(offered))
+    check("and it is not held to the prices the form recorded",
+          all(q["vendor_id"] != good_vendor for q in form["prefill"]["quotations"]), str(form["prefill"]["quotations"])[:200])
+    check("no procurement permission, no form", api("get", f"/purchase-orders/{a_id}/form", salesperson).status_code == 403)
+    one = [{"requisition_item_id": line_a, "quantity": 5, "unit_rate": 1800, "gst_rate": 18}]
+    check("nor may they save it", edit(a_id, salesperson, items=one).status_code == 403)
+
+    quote_before = scalar("select quotation_id from purchase_order where id = :i", i=a_id)
+    r = edit(a_id, items=one, contact_name="Meera Nair")
+    saved = data(r)
+    check("saving changes the quantity and the price", r.status_code == 200 and saved["grand_total"] == 10620
+          and saved["items"][0]["quantity"] == 5 and saved["contact_name"] == "Meera Nair", r.text[:200])
+    check("it stays the same order, with the same number", saved.get("id") == a_id and saved.get("po_number") == po_a["po_number"])
+    check("the schedule adds up to the new total", round(sum(p["amount"] for p in saved.get("payments") or []), 2) == 10620,
+          str(saved.get("payments"))[:200])
+    check("the form's own quotation is corrected, not doubled",
+          scalar("select quotation_id from purchase_order where id = :i", i=a_id) == quote_before
+          and scalar("select count(*) from vendor_quotation where requisition_id = :r and vendor_id = :v",
+                     r=desk_pr["id"], v=good_vendor) == 1)
+    check("the history says it was updated",
+          any(row.get("action") == "Purchase Order Updated" for row in saved.get("activity") or []), str(saved.get("activity"))[:200])
+
+    for name, changes, code in [
+        ("more than the requisition asks for", {"items": [{**one[0], "quantity": 7}]}, 400),
+        ("no line of the requisition", {"items": [{"product_name": "Patch panel", "quantity": 1, "unit_rate": 5}]}, 400),
+        ("a vendor who is not approved", {"items": one, "vendor_id": draft_vendor}, 409),
+        ("a delivery date gone by", {"items": one, "expected_delivery": "2020-01-01"}, 400),
+    ]:
+        r = edit(a_id, **changes)
+        check(f"refused: {name}", r.status_code in (400, 409) if code == 409 else r.status_code == code, f"{r.status_code} {r.text[:160]}")
+    check("a refused save leaves the order as it was", total(a_id) == 10620 and lines_of(a_id) == 1,
+          f"{total(a_id)} / {lines_of(a_id)}")
+
+    r = edit(a_id, items=one, vendor_id=other_vendor)
+    check("the vendor can be changed", r.status_code == 200 and data(r)["vendor_id"] == other_vendor, r.text[:200])
+    check("and the first vendor's quotation is free again",
+          scalar("select status from vendor_quotation where id = :i", i=quote_before) == "RECEIVED")
+    r = edit(a_id, items=[{**one[0], "unit_rate": 1900}])
+    check("changing back takes the new price", r.status_code == 200 and data(r)["items"][0]["unit_rate"] == 1900, r.text[:200])
+
+    r = edit(b_id, vendor_id=quoting_vendor, items=[
+        {"requisition_item_id": line_b, "quantity": 1, "unit_rate": 1, "gst_rate": 0},
+        {"product_name": "Patch panel", "quantity": 3, "uom": "Nos", "unit_rate": 100, "gst_rate": 18}])
+    saved = data(r)
+    check("a quoted line keeps the quotation's price and quantity",
+          r.status_code == 200 and (saved["items"][0]["unit_rate"], saved["items"][0]["quantity"]) == (700, 3), r.text[:200])
+    check("an added product can be changed with it", saved.get("grand_total") == 2832, str(saved.get("grand_total")))
+
+    r = edit(a_id, items=one, ship_to="", ship_parts={"line1": "Plot 7", "city": "Noida", "state": "Uttar Pradesh",
+                                                     "pincode": "201301", "country": "India"})
+    check("the order can go to another address", r.status_code == 200 and data(r)["ship_to"].startswith("Plot 7"), r.text[:200])
+
+    api("post", f"/purchase-orders/{a_id}/action", buyer, json={"action": "SUBMIT"})
+    r = edit(a_id, items=one)
+    check("once sent for approval it cannot be edited", r.status_code == 409 and "draft" in r.text, f"{r.status_code} {r.text[:160]}")
+    check("nor opened on the form", api("get", f"/purchase-orders/{a_id}/form", buyer).status_code == 409)
+
+    print("\nEditing part of a quotation, with transport paid separately")
+    r = api("post", "/procurement/requisitions", buyer, json={
+        "purchase_type": "STOCK", "priority": "NORMAL", "required_by": in_week, "company_id": company["id"],
+        "department_id": department, "delivery_location": "Noida Store", "delivery_address": "Noida 201301",
+        "purpose": f"Split PR {TAG}",
+        "items": [{"product_name": "Wall mount", "uom": "Nos", "quantity": 10}]})
+    split_pr = data(r)
+    extra_prs.append(split_pr.get("id"))
+    mount = split_pr["items"][0]["id"]
+    quote = data(api("post", "/vendor-quotations", buyer, json={
+        "requisition_id": split_pr["id"], "vendor_id": quoting_vendor, "quotation_date": date.today().isoformat(),
+        "valid_until": in_week, "attachments": [attachment(buyer)],
+        "items": [{"requisition_item_id": mount, "quantity": 10, "unit_rate": 100, "gst_rate": 18}]}))
+    r = api("post", "/purchase-orders", buyer, json={
+        "quotation_id": quote["id"], "quantities": {str(mount): 4}, "transport_included": False, "transport_charge": 500,
+        "payment_term_type": "ADVANCE_100", "payment_mode": "BANK_TRANSFER"})
+    split = data(r)
+    pos.append(split.get("id") if r.status_code == 200 else None)
+    check("an order for 4 of the 10 quoted, transport extra", r.status_code == 200 and split["grand_total"] == 972, r.text[:200])
+    held = data(api("get", f"/purchase-orders/{split['id']}/form", buyer))["prefill"]["quotations"]
+    check("the form shows this order's share", held and held[0]["lines"][str(mount)]["quantity"] == 4, str(held)[:200])
+    extra_file = attachment(buyer)
+    r = edit(split["id"], vendor_id=quoting_vendor, attachments=[extra_file],
+             items=[{"requisition_item_id": mount, "quantity": 10, "unit_rate": 100, "gst_rate": 18}])
+    saved = data(r)
+    check("a file added to it is kept beside the vendor's quotation",
+          [f["key"] for f in saved.get("attachments") or []] == [quote["attachments"][0]["key"], extra_file["key"]],
+          str(saved.get("attachments"))[:200])
+    check("saving it keeps the share and the transport charge", r.status_code == 200
+          and (saved["items"][0]["quantity"], saved["grand_total"], saved["transport_charge"]) == (4, 972, 500), r.text[:200])
+
+    api("post", "/vendor-quotations", buyer, json={
+        "requisition_id": split_pr["id"], "vendor_id": other_vendor, "quotation_date": date.today().isoformat(),
+        "valid_until": in_week, "attachments": [attachment(buyer)],
+        "items": [{"requisition_item_id": mount, "quantity": 8, "unit_rate": 90, "gst_rate": 18}]})
+    r = edit(split["id"], vendor_id=other_vendor,
+             items=[{"requisition_item_id": mount, "quantity": 8, "unit_rate": 90, "gst_rate": 18}])
+    saved = data(r)
+    check("another vendor's quotation brings its own quantity, not the old one", r.status_code == 200
+          and (saved["items"][0]["quantity"], saved["items"][0]["unit_rate"]) == (8, 90), r.text[:200])
 finally:
     with SessionLocal() as session:
         prs = [r[0] for r in session.execute(text("select requisition_id from purchase_order where id = any(:p)"),

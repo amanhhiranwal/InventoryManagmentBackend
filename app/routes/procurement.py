@@ -408,7 +408,8 @@ def purchase_requisition_pdf(pr_id: int, db: Session = Depends(get_db), current_
 def purchase_requisition_list(stage: str | None = None, search: str | None = None, priority: str | None = None,
                               purchase_type: str | None = None, page: int = 1, size: int = 20,
                               db: Session = Depends(get_db),
-                              current_user=Depends(require_permission("procurement.read"))):
+                              current_user=Depends(get_current_user)):
+    """Procurement see them all; a head or manager the ones put to them."""
     result = purchase_request.list_purchases(current_user, db, stage=stage, search=search, priority=priority,
                                              purchase_type=purchase_type, page=page, size=size)
     return {"success": True, **result}
@@ -831,6 +832,23 @@ def get_purchase_order(po_id: int, db: Session = Depends(get_db), current_user=D
     po = purchase_orders.get(po_id, db)
     purchase_orders.assert_can_view(po, current_user, db)
     return _ok(purchase_orders.serialize(po, db, current_user=current_user))
+
+
+@router.get("/purchase-orders/{po_id}/form")
+def purchase_order_edit_form(po_id: int, db: Session = Depends(get_db),
+                             current_user=Depends(require_permission("purchase_order.manage"))):
+    """A draft and its requisition, to open it on the order form again
+    (procurement.manage too)."""
+    return _ok(purchase_orders.edit_form(po_id, current_user, db))
+
+
+@router.put("/purchase-orders/{po_id}/direct")
+def update_direct_purchase_order(po_id: int, payload: Body, db: Session = Depends(get_db),
+                                 current_user=Depends(require_permission("purchase_order.manage"))):
+    """A draft saved again from the order form: vendor, products, prices,
+    schedule, addresses and terms (procurement.manage too)."""
+    po = purchase_orders.update_direct(po_id, payload, current_user, db)
+    return _ok(purchase_orders.serialize(po, db, current_user=current_user), f"{po.po_number} saved.")
 
 
 @router.put("/purchase-orders/{po_id}")

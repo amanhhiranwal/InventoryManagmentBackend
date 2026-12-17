@@ -12,7 +12,15 @@ from fastapi import HTTPException
 from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
-from app.core.field_checks import check_email, check_gstin, check_mobile, check_pan, check_pin, check_pin_for
+from app.core.field_checks import (
+    check_aadhaar,
+    check_email,
+    check_gstin,
+    check_mobile,
+    check_pan,
+    check_pin,
+    check_pin_for,
+)
 from app.core.procurement import VENDOR_TYPES, VendorStatus
 from app.core.timezone import iso
 from app.models.procurement import PurchaseOrder, Vendor, VendorQuotation
@@ -36,6 +44,12 @@ MICR = re.compile(r"^\d{9}$")
 ACCOUNT_TYPES = ("Current", "CC", "OD")
 CONSTITUTIONS = ("Proprietorship", "Partnership", "LLP", "Pvt Ltd", "Public Ltd")
 REGISTRATION_TYPES = ("Registered", "Un-registered")
+UNREGISTERED = "Un-registered"
+#: The tax identity each registration is created with.
+TAX_REQUIRED = {
+    "Registered": (("gstin", "GSTIN"), ("pan", "PAN")),
+    UNREGISTERED: (("aadhaar", "Aadhaar"), ("pan", "PAN")),
+}
 #: What the design marks as required, asked for when a new vendor is created
 #: (sent for verification). A draft needs only the name.
 REQUIRED_TO_CREATE = (
@@ -62,7 +76,7 @@ def get(vendor_id: int, db: Session) -> Vendor:
 def _documents(value) -> dict:
     docs = value if isinstance(value, dict) else {}
     kept = {}
-    for slot in ("gst", "pan", "bank", "msme"):
+    for slot in ("gst", "pan", "aadhaar", "bank", "msme"):
         files = attachments(docs.get(slot) if isinstance(docs.get(slot), list) else [docs.get(slot)] if docs.get(slot) else [])
         if files:
             kept[slot] = files[0]
@@ -166,7 +180,15 @@ def _apply(vendor: Vendor, payload: dict) -> None:
     if cheque and not (cheque.isdigit() and len(cheque) <= 20):
         raise HTTPException(status_code=400, detail="The cheque number is digits only.")
     vendor.cheque_number = cheque
-    vendor.gstin = check_gstin(payload.get("gstin")) or None
+    gstin = check_gstin(payload.get("gstin")) or None
+    unregistered = vendor.registration_type == UNREGISTERED
+    if unregistered and gstin:
+        raise HTTPException(status_code=400,
+                            detail="An un-registered vendor has no GSTIN. Remove it, or set Registration to Registered.")
+    vendor.gstin = gstin
+    # A blank box on an edit keeps the number on record: the whole number is
+    # never sent back to the screen to be sent in again.
+    vendor.aadhaar = (check_aadhaar(payload.get("aadhaar")) or vendor.aadhaar) if unregistered else None
     vendor.pan = check_pan(payload.get("pan")) or None
     vendor.bank_name = text(payload.get("bank_name"), 150)
     vendor.account_holder = text(payload.get("account_holder"), 150)
@@ -199,7 +221,9 @@ def _apply(vendor: Vendor, payload: dict) -> None:
     vendor.freight_terms = text(payload.get("freight_terms"), 300)
     vendor.lead_time_days = whole(payload.get("lead_time_days"), "Delivery lead time")
     vendor.warranty_terms = text(payload.get("warranty_terms"), 300)
-    vendor.documents = _documents(payload.get("documents"))
+    documents = _documents(payload.get("documents"))
+    documents.pop("gst" if unregistered else "aadhaar", None)
+    vendor.documents = documents
     vendor.remarks = text(payload.get("remarks"))
 
 
@@ -219,7 +243,8 @@ def create(payload: dict, current_user: dict, db: Session) -> Vendor:
         else VendorStatus.DRAFT
     )
     if vendor.status == VendorStatus.PENDING_VERIFICATION:
-        missing = [label for field, label in REQUIRED_TO_CREATE if not getattr(vendor, field)]
+        required = REQUIRED_TO_CREATE + TAX_REQUIRED.get(vendor.registration_type, ())
+        missing = [label for field, label in required if not getattr(vendor, field)]
         if vendor.vendor_type == "Other" and not vendor.vendor_type_other:
             missing.insert(0, "vendor type you mean by Others")
         if missing:
@@ -240,6 +265,7 @@ def update(vendor_id: int, payload: dict, current_user: dict, db: Session) -> Ve
     vendor = get(vendor_id, db)
     before = {"name": vendor.name, "gstin": vendor.gstin, "account_number": vendor.account_number, "ifsc": vendor.ifsc}
 
+    aadhaar_before = vendor.aadhaar
     _apply(vendor, payload)
 
     if vendor.gstin:
@@ -248,7 +274,7 @@ def update(vendor_id: int, payload: dict, current_user: dict, db: Session) -> Ve
             raise HTTPException(status_code=409, detail=f"{duplicate.name} ({duplicate.vendor_code}) already has that GSTIN.")
 
     after = {"name": vendor.name, "gstin": vendor.gstin, "account_number": vendor.account_number, "ifsc": vendor.ifsc}
-    _recheck_if_changed(vendor, before, after)
+    _recheck_if_changed(vendor, {**before, "aadhaar": aadhaar_before}, {**after, "aadhaar": vendor.aadhaar})
 
     log(db, current_user, entity_type="vendor", entity_id=vendor.id, action="Vendor Updated",
         previous=before, new=after)
@@ -258,10 +284,10 @@ def update(vendor_id: int, payload: dict, current_user: dict, db: Session) -> Ve
 
 
 def _recheck_if_changed(vendor: Vendor, before: dict, after: dict) -> None:
-    """A changed GSTIN, account number or IFSC has to be checked again: the
-    account number and IFSC together are where the money goes."""
+    """A changed GSTIN, Aadhaar, account number or IFSC has to be checked
+    again: the account number and IFSC together are where the money goes."""
 
-    if vendor.documents_verified and any(before.get(key) != after.get(key) for key in ("gstin", "account_number", "ifsc")):
+    if vendor.documents_verified and any(before.get(key) != after.get(key) for key in ("gstin", "aadhaar", "account_number", "ifsc")):
         vendor.documents_verified = False
         vendor.verified_by = None
         vendor.verified_at = None
@@ -443,7 +469,8 @@ def act(vendor_id: int, action: str, remarks: str | None, current_user: dict, db
 
     if action == "VERIFY":
         docs = vendor.documents or {}
-        missing = [label for slot, label in (("gst", "GST certificate"), ("pan", "PAN"), ("bank", "bank proof")) if not docs.get(slot)]
+        identity = ("aadhaar", "Aadhaar card") if vendor.registration_type == UNREGISTERED else ("gst", "GST certificate")
+        missing = [label for slot, label in (identity, ("pan", "PAN"), ("bank", "bank proof")) if not docs.get(slot)]
         if missing:
             raise HTTPException(status_code=400, detail=f"Upload the {', '.join(missing)} before verifying.")
         vendor.documents_verified = True
@@ -541,6 +568,7 @@ def serialize(vendor: Vendor, db: Session, *, full: bool = False, names: dict | 
         "pin_code": vendor.pin_code,
         "gstin": vendor.gstin,
         "pan": vendor.pan,
+        "aadhaar_last4": vendor.aadhaar[-4:] if vendor.aadhaar else None,
         "bank_name": vendor.bank_name,
         "account_holder": vendor.account_holder,
         "account_number": vendor.account_number,

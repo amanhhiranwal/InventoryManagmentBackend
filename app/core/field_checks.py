@@ -169,6 +169,21 @@ def check_pan(value: str | None, *, field: str = "PAN") -> str:
     return text
 
 
+def check_aadhaar(value: str | None, *, field: str = "Aadhaar") -> str:
+    """Twelve digits, not starting with 0 or 1. The message never repeats the
+    number: it is personal data."""
+
+    text = re.sub(r"[\s-]", "", str(value or ""))
+
+    if not text:
+        return ""
+
+    if not re.fullmatch(r"[2-9][0-9]{11}", text):
+        _fail(f"{field} is 12 digits and does not start with 0 or 1.")
+
+    return text
+
+
 def check_pin(value: str | None, *, field: str = "PIN code") -> str:
     text = str(value or "").strip()
 

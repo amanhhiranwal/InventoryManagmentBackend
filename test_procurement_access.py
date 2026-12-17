@@ -21,6 +21,7 @@ exactly as it was found.
 
 import sys
 import uuid
+from datetime import date, timedelta
 
 from seed_sales_team import TEAM_PASSWORD, api, email_for, login, rows
 
@@ -144,11 +145,11 @@ try:
 
     company = rows(api("get", "/companies/", admin, params={"size": 5}))[0]["id"]
 
-    def make_user(label, manager_id=None):
+    def make_user(label, manager_id=None, role_id=None):
         r = api("post", "/users/", admin, json={
             "first_name": label, "last_name": TAG, "email": f"pra.{label.lower()}.{TAG}@mailinator.com",
             "password": PASSWORD, "phone_number": "9000000003", "employee_id": f"EMP-PRA-{label.upper()}-{TAG}",
-            "role_ids": [created_role], "company_ids": [company], "reports_to_id": manager_id,
+            "role_ids": [role_id or created_role], "company_ids": [company], "reports_to_id": manager_id,
         })
         if r.status_code >= 400:
             raise RuntimeError(f"user {label}: {r.status_code} {r.text[:200]}")
@@ -218,6 +219,52 @@ try:
         created_prs.append(attempt.json()["data"]["id"])
     check("and they save a draft", attempt.status_code == 200, f"{attempt.status_code} {attempt.text[:160]}")
 
+    print("\n3. Heads and managers see the purchase requisitions put to them")
+    api("put", "/procurement/approval-matrix", admin, json={"bands": [{"upto": None, "steps": ["REPORTING_MANAGER"]}]})
+    with _Session() as db:
+        from sqlalchemy import text as sql
+
+        buying = db.execute(sql("select cast(id as text) from roles where role_name = 'Procurement'")).scalar()
+    boss_id, boss_email = make_user("Boss")
+    _, buyer_email = make_user("Buyer", boss_id, buying)
+    _, stranger_email = make_user("Stranger")
+    boss, buyer, stranger = (login(email, PASSWORD) for email in (boss_email, buyer_email, stranger_email))
+
+    meta = api("get", "/purchase-requisitions/meta", buyer).json()["data"]
+    body = {
+        "required_by": (date.today() + timedelta(days=7)).isoformat(), "company_id": company, "purchase_type": "STOCK",
+        "department_id": (meta.get("departments") or [{"id": None}])[0]["id"],
+        "items": [{"product_name": f"Access panel {TAG}", "quantity": 1, "uom": "Nos", "est_unit_price": 100,
+                   "tax_percent": 18, "delivery_parts": {"line1": "Plot 7", "city": "Noida", "state": "Uttar Pradesh",
+                                                         "pincode": "201301", "country": "India"}}],
+    }
+    made = []
+    for submit in (True, False):
+        r = api("post", "/procurement/purchase-requisitions", buyer, json={**body, "submit": submit})
+        check(f"the buyer {'sends one for approval' if submit else 'saves a draft'}", r.status_code == 200,
+              f"{r.status_code} {r.text[:200]}")
+        if r.status_code == 200:
+            made.append(r.json()["data"]["id"])
+    created_prs.extend(made)
+
+    def listed(who):
+        return api("get", "/procurement/purchase-requisitions", who, params={"size": 100, "search": TAG})
+
+    r = listed(boss)
+    answer = r.json() if r.status_code == 200 else {}
+    check("their manager, without procurement access, opens the page", r.status_code == 200, f"{r.status_code} {r.text[:200]}")
+    check("and sees the one put to them, not the draft",
+          [row["id"] for row in answer.get("data", [])] == made[:1] and answer.get("scope") == "approver",
+          str([row["id"] for row in answer.get("data", [])]))
+    every = api("get", "/procurement/purchase-requisitions", boss).json()
+    check("the counts cover only what is theirs", every.get("counts", {}).get("ALL") == 1, str(every.get("counts")))
+    check("Purchase Requisition is in their sidebar", "Purchase Requisition" in titles(boss), str(titles(boss)))
+    check("someone who approves nothing is refused", listed(stranger).status_code == 403, str(listed(stranger).status_code))
+    check("and has no such page", "Purchase Requisition" not in titles(stranger), str(titles(stranger)))
+    r = listed(buyer)
+    check("procurement still see every one", r.status_code == 200 and r.json()["scope"] == "all"
+          and set(made) <= {row["id"] for row in r.json()["data"]}, f"{r.status_code} {r.text[:200]}")
+
     check("a super admin is never stopped",
           api("get", "/purchase-requisitions/meta", admin).json()["data"]["me"]["can_raise"] is True)
 
@@ -238,9 +285,11 @@ finally:
         with SessionLocal() as db:
             prs = created_prs or [-1]
             db.execute(text("delete from procurement_activity where requisition_id = any(:p)"), {"p": prs})
+            db.execute(text("delete from notifications where module = 'purchase_requisition' and entity_id = any(:p)"), {"p": prs})
             db.execute(text("delete from purchase_requisition where id = any(:p)"), {"p": prs})
             ids = created_users or ["00000000-0000-0000-0000-000000000000"]
             for sql in (
+                "delete from notifications where user_id = any(cast(:ids as uuid[]))",
                 "update users set reports_to_id = null where reports_to_id = any(cast(:ids as uuid[]))",
                 "delete from user_roles where user_id = any(cast(:ids as uuid[]))",
                 "delete from user_companies where user_id = any(cast(:ids as uuid[]))",

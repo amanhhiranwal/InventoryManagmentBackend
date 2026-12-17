@@ -179,8 +179,12 @@ class Vendor(Base):
     lead_time_days = Column(Integer, nullable=True)
     warranty_terms = Column(String(300), nullable=True)
 
-    #: {"gst": key, "pan": key, "bank": key, "msme": key, "other": [ ... ]},
-    #: each an uploaded attachment {key, name, size, type}.
+    #: An un-registered vendor's Aadhaar. Only the last four digits are ever
+    #: sent out.
+    aadhaar = Column(String(12), nullable=True)
+
+    #: {"gst": key, "pan": key, "aadhaar": key, "bank": key, "msme": key,
+    #: "other": [ ... ]}, each an uploaded attachment {key, name, size, type}.
     documents = Column(JSON, nullable=True)
 
     status = Column(String(30), nullable=False, default="DRAFT", index=True)

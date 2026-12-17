@@ -2,9 +2,9 @@ import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 
 from app.core.config import settings
+from app.core.public_uploads import PublicUploads
 from app.routes.api import api_router
 from app.utils.exception_handler import register_exception_handlers
 
@@ -46,7 +46,7 @@ register_exception_handlers(app)
 # Static Media Mount
 # -----------------------------
 os.makedirs("uploads/avatars", exist_ok=True)
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+app.mount("/uploads", PublicUploads(directory="uploads"), name="uploads")
 
 # -----------------------------
 # API Routes
