@@ -142,6 +142,10 @@ REKEYED_DEFAULT_CHILDREN = {
     ("Projects", "/projects"): ("procurement_masters.manage", "project.read"),
 }
 
+#: Not a permission: routes/menu.py adds it for someone who approves, so the
+#: sidebar shows them Purchase Requisition.
+APPROVES_PURCHASES = "menu.approves_purchases"
+
 #: Pages shown in the sidebar for more than their own permission: path ->
 #: other permissions that also open it. Stock Out holds both dispatch
 #: orders (dispatch.read) and the earlier issued-units record
@@ -150,6 +154,9 @@ SIDEBAR_ALSO_FOR = {
     "/inventory/stock-out": ("stock_out.read",),
     # Procurement works from this list too, whether or not it raises requests.
     "/procurement/requisitions": ("procurement.read",),
+    # Heads and managers approve purchase requisitions from this page; the
+    # list itself holds them to what was put to them (routes/menu.py).
+    "/procurement/purchase-requisitions": (APPROVES_PURCHASES,),
 }
 
 #: Default pages under a heading that moved: (title, path) -> (olds, new).

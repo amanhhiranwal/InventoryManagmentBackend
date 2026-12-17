@@ -124,15 +124,17 @@ def needed(item: PurchaseRequisitionItem) -> float:
     return float(item.approved_quantity if item.approved_quantity is not None else item.quantity or 0)
 
 
-def ordered_quantities(requisition_id: int, db: Session) -> dict[int, float]:
+def ordered_quantities(requisition_id: int, db: Session, *, excluding_po: int | None = None) -> dict[int, float]:
     """How much of each requisition line is on live (not cancelled) POs. A
-    line can be split across vendors, so it may be on several."""
+    line can be split across vendors, so it may be on several.
+    ``excluding_po`` leaves one order out, as when it is being edited."""
 
     rows = (
         db.query(PurchaseOrderItem.requisition_item_id, func.sum(PurchaseOrderItem.quantity))
         .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.purchase_order_id)
         .filter(PurchaseOrder.requisition_id == requisition_id, PurchaseOrder.status.in_(LIVE),
-                PurchaseOrderItem.requisition_item_id.isnot(None))
+                PurchaseOrderItem.requisition_item_id.isnot(None),
+                *([] if excluding_po is None else [PurchaseOrder.id != excluding_po]))
         .group_by(PurchaseOrderItem.requisition_item_id)
         .all()
     )
@@ -494,8 +496,12 @@ def create_many(pr_id: int, payload: dict, current_user: dict, db: Session) -> l
     return created
 
 
-def create(payload: dict, current_user: dict, db: Session, *, commit: bool = True) -> PurchaseOrder:
+def create(payload: dict, current_user: dict, db: Session, *, commit: bool = True,
+           into: PurchaseOrder | None = None) -> PurchaseOrder:
     """A draft PO to the vendor of ``quotation_id``, for the chosen lines.
+
+    ``into`` is a draft being edited, its lines already taken off: it is
+    filled again and keeps its number, creator and history.
 
     The requisition row is locked first, so two people creating POs for
     the same lines at once cannot both succeed.
@@ -553,8 +559,7 @@ def create(payload: dict, current_user: dict, db: Session, *, commit: bool = Tru
 
     vendor_address = ", ".join(p for p in (vendor.address, vendor.city, vendor.state, vendor.pin_code) if p)
 
-    po = PurchaseOrder(
-        po_number=next_reference(db, PurchaseOrder, "po_number", "PO"),
+    fields = dict(
         requisition_id=pr.id,
         sales_order_id=pr.sales_order_id,
         vendor_id=vendor.id,
@@ -581,11 +586,15 @@ def create(payload: dict, current_user: dict, db: Session, *, commit: bool = Tru
         terms=[t for t in (payload.get("terms") or DEFAULT_TERMS) if str(t).strip()],
         expected_delivery=expected,
         currency=quotation.currency,
-        status=POStatus.DRAFT,
         remarks=text(payload.get("remarks")),
-        created_by=who,
-        created_by_name=name,
     )
+    if into is None:
+        po = PurchaseOrder(po_number=next_reference(db, PurchaseOrder, "po_number", "PO"), status=POStatus.DRAFT,
+                           created_by=who, created_by_name=name, **fields)
+    else:
+        po = into
+        for key, value in fields.items():
+            setattr(po, key, value)
     if terms:
         for key in ("payment_term_type", "advance_percent", "credit_days", "payment_mode"):
             setattr(po, key, terms[key])
@@ -646,11 +655,12 @@ def create(payload: dict, current_user: dict, db: Session, *, commit: bool = Tru
     previous = pr.procurement_status
     _sync_requisition(pr, db)
 
-    log(db, current_user, entity_type="purchase_order", entity_id=po.id, requisition_id=pr.id,
-        action="Purchase Order Created", previous={"procurement_status": previous},
-        new={"po": po.po_number, "vendor": vendor.name, "total": po.grand_total,
-             "quotation": quotation.quotation_number, "lines": len(lines),
-             "procurement_status": pr.procurement_status})
+    if into is None:
+        log(db, current_user, entity_type="purchase_order", entity_id=po.id, requisition_id=pr.id,
+            action="Purchase Order Created", previous={"procurement_status": previous},
+            new={"po": po.po_number, "vendor": vendor.name, "total": po.grand_total,
+                 "quotation": quotation.quotation_number, "lines": len(lines),
+                 "procurement_status": pr.procurement_status})
     if not commit:
         db.flush()
         return po
@@ -909,6 +919,20 @@ def _assert_goods_in(po: PurchaseOrder, db: Session) -> None:
         )
 
 
+def _release_quotation(quotation_id: int, po_id: int, db: Session) -> None:
+    """The quotation is free again unless another live PO still uses it: it
+    can be revised, or a new PO raised from it."""
+
+    still_used = db.query(PurchaseOrder.id).filter(
+        PurchaseOrder.quotation_id == quotation_id, PurchaseOrder.status.in_(LIVE), PurchaseOrder.id != po_id
+    ).first()
+    quotation = db.query(VendorQuotation).filter(VendorQuotation.id == quotation_id).first()
+    if quotation is not None and not still_used and quotation.status == QuotationStatus.SELECTED:
+        quotation.status = (
+            QuotationStatus.FINAL if quotation.version_label == "Final Negotiated" else QuotationStatus.RECEIVED
+        )
+
+
 def act(po_id: int, action: str, remarks: str | None, current_user: dict, db: Session) -> PurchaseOrder:
     from app.services.procurement.common import require
 
@@ -956,17 +980,8 @@ def act(po_id: int, action: str, remarks: str | None, current_user: dict, db: Se
     po.status = target
 
     if action == "CANCEL":
-        # The quotation is free again unless another live PO still uses it:
-        # it can be revised, or a new PO raised from it.
         db.flush()
-        still_used = db.query(PurchaseOrder.id).filter(
-            PurchaseOrder.quotation_id == po.quotation_id, PurchaseOrder.status.in_(LIVE)
-        ).first()
-        quotation = db.query(VendorQuotation).filter(VendorQuotation.id == po.quotation_id).first()
-        if quotation is not None and not still_used and quotation.status == QuotationStatus.SELECTED:
-            quotation.status = (
-                QuotationStatus.FINAL if quotation.version_label == "Final Negotiated" else QuotationStatus.RECEIVED
-            )
+        _release_quotation(po.quotation_id, po.id, db)
 
     pr = requisitions.get(po.requisition_id, db, lock=True)
     _sync_requisition(pr, db)
@@ -1617,21 +1632,9 @@ def _typed_ship_to(parts) -> str:
     return _address_text(checked)[:600]
 
 
-def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrder:
-    """A PO raised straight from the New Purchase Order form.
-
-    Under the hood it is the same chain the desk builds - a requisition
-    raised by procurement (no manager approval, as on New Procurement), the
-    vendor's prices recorded as their quotation, then the PO - all in one
-    transaction, so a refusal at any step saves nothing. Approvals by
-    amount, payments, goods receipt and the PDF then work as for any PO.
-    """
-
-    from app.services.procurement import quotations
-    from app.services.stock.documents import catalogue_product
-
-    require(current_user, "purchase_order.manage", db)
-    require(current_user, "procurement.manage", db)
+def _checked_form(payload: dict, current_user: dict, db: Session) -> tuple[str, int, date, str, list]:
+    """The order form's own checks: (company, vendor, delivery date, ship to,
+    lines). A new order and an edited one pass the same."""
 
     company_id = text(payload.get("company_id"), 60)
     if company_id not in {c["id"] for c in masters.company_options(current_user, db)}:
@@ -1659,6 +1662,26 @@ def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrd
         raise HTTPException(status_code=400, detail=f"A PO takes up to {MAX_DIRECT_LINES} lines.")
     if any(not isinstance(raw, dict) for raw in raw_lines):
         raise HTTPException(status_code=400, detail="Each product line must be an object.")
+
+    return company_id, vendor_id, expected, ship_to, raw_lines
+
+
+def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrder:
+    """A PO raised straight from the New Purchase Order form.
+
+    Under the hood it is the same chain the desk builds - a requisition
+    raised by procurement (no manager approval, as on New Procurement), the
+    vendor's prices recorded as their quotation, then the PO - all in one
+    transaction, so a refusal at any step saves nothing. Approvals by
+    amount, payments, goods receipt and the PDF then work as for any PO.
+    """
+
+    from app.services.procurement import quotations
+    from app.services.stock.documents import catalogue_product
+
+    require(current_user, "purchase_order.manage", db)
+    require(current_user, "procurement.manage", db)
+    company_id, vendor_id, expected, ship_to, raw_lines = _checked_form(payload, current_user, db)
 
     if payload.get("requisition_id") not in (None, ""):
         return _direct_against_requisition(payload, raw_lines, company_id, vendor_id, expected, ship_to,
@@ -1728,7 +1751,9 @@ def create_direct(payload: dict, current_user: dict, db: Session) -> PurchaseOrd
 
 def _finish_direct(payload: dict, pr: PurchaseRequisition, quotation: VendorQuotation, item_ids: list[int],
                    expected: date, ship_to: str, current_user: dict, db: Session,
-                   added: tuple[PurchaseOrderItem, ...] | list[PurchaseOrderItem] = ()) -> PurchaseOrder:
+                   added: tuple[PurchaseOrderItem, ...] | list[PurchaseOrderItem] = (), *,
+                   into: PurchaseOrder | None = None, extra: dict | None = None,
+                   before: dict | None = None) -> PurchaseOrder:
     """The PO from the quotation, with the form's addresses, terms and
     delivery date, and any products ``added`` beyond the requisition, all
     committed together."""
@@ -1745,7 +1770,8 @@ def _finish_direct(payload: dict, pr: PurchaseRequisition, quotation: VendorQuot
         "ship_to": ship_to,
         "terms": terms if isinstance(terms, list) and any(str(t).strip() for t in terms) else None,
         "remarks": payload.get("remarks"),
-    }, current_user, db, commit=False)
+        **(extra or {}),
+    }, current_user, db, commit=False, into=into)
     for key, value in _direct_contact(payload).items():
         setattr(po, key, value)
     # What the buyer typed wins over the quotation's own wording.
@@ -1763,10 +1789,12 @@ def _finish_direct(payload: dict, pr: PurchaseRequisition, quotation: VendorQuot
     po.expected_delivery = expected
     _rebuild_schedule(po, db)
 
+    named = {"po": po.po_number, "requisition": pr.pr_number, "quotation": quotation.quotation_number,
+             **({"added_products": [line.product_name for line in added], "total": po.grand_total} if added else {})}
     log(db, current_user, entity_type="purchase_order", entity_id=po.id, requisition_id=pr.id,
-        action="Purchase Order Raised Directly",
-        new={"po": po.po_number, "requisition": pr.pr_number, "quotation": quotation.quotation_number,
-             **({"added_products": [line.product_name for line in added], "total": po.grand_total} if added else {})})
+        action="Purchase Order Raised Directly" if into is None else "Purchase Order Updated",
+        previous=before,
+        new=named if into is None else {**named, **_told(po)})
     db.commit()
     db.refresh(po)
     return po
@@ -1807,10 +1835,10 @@ def _latest_quotation(pr_id: int, vendor_id: int, db: Session) -> VendorQuotatio
     )
 
 
-def _still_to_order(pr: PurchaseRequisition, db: Session) -> list[tuple]:
+def _still_to_order(pr: PurchaseRequisition, db: Session, *, excluding_po: int | None = None) -> list[tuple]:
     """(line, quantity) for what neither a live PO nor the stores cover."""
 
-    ordered = ordered_quantities(pr.id, db)
+    ordered = ordered_quantities(pr.id, db, excluding_po=excluding_po)
     issued = issued_quantities(pr.id, db)
     open_items = ((i, round(needed(i) - ordered.get(i.id, 0.0) - issued.get(i.id, 0.0), 3)) for i in pr.items)
     return [(item, quantity) for item, quantity in open_items if quantity > 0]
@@ -1854,12 +1882,18 @@ def requisition_prefill(pr_id, current_user: dict, db: Session) -> dict:
     department, type, date, delivery place and open lines, and each
     vendor's latest quotation on it."""
 
-    from app.services.sales_order_service import _hsn_for_sku
-
     require(current_user, "purchase_order.manage", db)
     require(current_user, "procurement.manage", db)
     pr = _my_requisition(pr_id, current_user, db)
-    open_items = _still_to_order(pr, db)
+    return _prefill(pr, _still_to_order(pr, db), db)
+
+
+def _prefill(pr: PurchaseRequisition, open_items: list[tuple], db: Session) -> dict:
+    """A requisition's details, these lines of it and the vendors' quotations,
+    as the order form reads them."""
+
+    from app.services.sales_order_service import _hsn_for_sku
+
     # A purchase requisition gives each line its delivery address.
     places = {(i.delivery_location, i.delivery_address) for i, _ in open_items if i.delivery_address}
     location, address = pr.delivery_location, pr.delivery_address
@@ -1917,14 +1951,39 @@ def requisition_prefill(pr_id, current_user: dict, db: Session) -> dict:
     }
 
 
+def _told(po: PurchaseOrder) -> dict:
+    """What an edit of a draft can change, for its history."""
+
+    return {"vendor": po.vendor_name, "total": po.grand_total, "ship_to": po.ship_to,
+            "expected_delivery": iso(po.expected_delivery), "payment_terms": po.payment_terms}
+
+
+#: The remark on a quotation the order form recorded itself.
+FORM_QUOTE_REMARK = "Prices agreed on New Purchase Order."
+
+
+def _made_by_the_form(quotation: VendorQuotation, po: PurchaseOrder, db: Session) -> bool:
+    """A quotation the order form recorded for this order's own prices, as
+    against one the vendor sent: the buyer may correct it with the order."""
+
+    if quotation.remarks != FORM_QUOTE_REMARK:
+        return False
+    return db.query(PurchaseOrder.id).filter(
+        PurchaseOrder.quotation_id == quotation.id, PurchaseOrder.id != po.id).first() is None
+
+
 def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str, vendor_id: int, expected: date,
-                                ship_to: str, current_user: dict, db: Session) -> PurchaseOrder:
+                                ship_to: str, current_user: dict, db: Session,
+                                into: PurchaseOrder | None = None) -> PurchaseOrder:
     """The PO for lines of a chosen desk requisition. A vendor who has
     already quoted on it is held to that quotation, as on the desk's
     comparison; otherwise the form's prices are recorded as their quote.
 
     A line sent without a ``requisition_item_id`` is a product added on the
-    order; at least one line must still be the requisition's."""
+    order; at least one line must still be the requisition's.
+
+    ``into`` is a draft being edited: its lines come off first, so they count
+    as open again, and everything is rebuilt by the same rules."""
 
     from app.services.procurement import quotations
 
@@ -1933,6 +1992,16 @@ def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str,
         raise HTTPException(status_code=400, detail=f"{pr.pr_number} is for another company.")
     vendor = vendor_service.get(vendor_id, db)
     vendor_service.assert_usable(vendor)
+
+    before, kept, previous_quotation = None, {}, None
+    if into is not None:
+        before = _told(into)
+        previous_quotation = into.quotation_id
+        # A line still held to the same quotation keeps this order's share of it.
+        kept = {line.requisition_item_id: line.quantity for line in into.items if line.requisition_item_id}
+        into.items = []
+        db.flush()
+        _release_quotation(previous_quotation, into.id, db)
 
     items = {i.id: i for i in pr.items}
     taken = ordered_items(pr.id, db)
@@ -1961,7 +2030,8 @@ def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str,
     # An expired quotation cannot become a PO: the form's prices are taken as
     # the vendor's revised offer, recorded as a revision of it.
     expired = quotation if quotation is not None and quotation.valid_until and quotation.valid_until < today() else None
-    if quotation is None or expired is not None:
+    ours = quotation is not None and into is not None and _made_by_the_form(quotation, into, db)
+    if quotation is None or expired is not None or ours:
         lines = []
         for number, item, raw in priced:
             limit = open_quantities.get(item.id, 0.0)
@@ -1988,16 +2058,88 @@ def _direct_against_requisition(payload: dict, raw_lines: list, company_id: str,
             "freight_terms": text(payload.get("freight_terms"), 300),
             "warranty_terms": text(payload.get("warranty_terms"), 300),
             "attachments": payload.get("attachments") or [],
-            "remarks": "Prices agreed on New Purchase Order.",
+            "remarks": FORM_QUOTE_REMARK,
             "items": lines,
         }
-        quotation = (
-            quotations.revise(expired.id, offer, current_user, db, commit=False, require_document=False)
-            if expired is not None
-            else quotations.create(offer, current_user, db, commit=False, require_document=False)
-        )
+        if ours:
+            quotations.restate(quotation, pr, offer, db)
+        else:
+            quotation = (
+                quotations.revise(expired.id, offer, current_user, db, commit=False, require_document=False)
+                if expired is not None
+                else quotations.create(offer, current_user, db, commit=False, require_document=False)
+            )
+        kept = {}
+    else:
+        # Held to the quotation: files added with the order join it, and
+        # none of the vendor's are taken off.
+        on_record = {file.get("key") for file in quotation.attachments or []}
+        added_files = [file for file in attachments(payload.get("attachments")) if file["key"] not in on_record]
+        if added_files:
+            quotation.attachments = [*(quotation.attachments or []), *added_files]
 
-    return _finish_direct(payload, pr, quotation, chosen, expected, ship_to, current_user, db, added)
+    extra = None
+    if into is not None:
+        # The order's share belongs to the quotation it was taken from: another
+        # vendor's brings its own quantities, as the form shows them.
+        if quotation.id != previous_quotation:
+            kept = {}
+        extra = {
+            "quantities": {str(item_id): kept[item_id] for item_id in chosen if item_id in kept},
+            # The form has no transport choice: keep what the order had.
+            "transport_included": into.transport_included,
+            "transport_charge": into.transport_charge,
+        }
+    return _finish_direct(payload, pr, quotation, chosen, expected, ship_to, current_user, db, added,
+                          into=into, extra=extra, before=before)
+
+
+def _editable(po_id: int, current_user: dict, db: Session, *, lock: bool = False) -> PurchaseOrder:
+    """A draft the caller may rewrite on the order form: it sets prices, so
+    it asks what raising one does."""
+
+    require(current_user, "purchase_order.manage", db)
+    require(current_user, "procurement.manage", db)
+    po = get(po_id, db, lock=lock)
+    if po.status != POStatus.DRAFT:
+        raise HTTPException(status_code=409, detail="Only a draft PO can be changed.")
+    return po
+
+
+def update_direct(po_id: int, payload: dict, current_user: dict, db: Session) -> PurchaseOrder:
+    """A draft saved again from the order form, by the rules of a new one. Its
+    number, requisition, creator and history stay; nothing is saved unless
+    all of it passes."""
+
+    po = _editable(po_id, current_user, db, lock=True)
+    company_id, vendor_id, expected, ship_to, raw_lines = _checked_form(payload, current_user, db)
+    return _direct_against_requisition({**payload, "requisition_id": po.requisition_id}, raw_lines, company_id,
+                                       vendor_id, expected, ship_to, current_user, db, into=po)
+
+
+def edit_form(po_id: int, current_user: dict, db: Session) -> dict:
+    """A draft and its requisition, to fill the order form for editing it."""
+
+    po = _editable(po_id, current_user, db)
+    pr = _my_requisition(po.requisition_id, current_user, db)
+    prefill = _prefill(pr, _still_to_order(pr, db, excluding_po=po.id), db)
+
+    own = next((q for q in prefill["quotations"] if q["id"] == po.quotation_id), None)
+    if own is not None:
+        quotation = db.query(VendorQuotation).filter(VendorQuotation.id == po.quotation_id).first()
+        if _made_by_the_form(quotation, po, db):
+            # The buyer's own prices: not held to them.
+            prefill["quotations"] = [q for q in prefill["quotations"] if q is not own]
+        else:
+            # This order's share of the quotation, which may be part of it.
+            for line in po.items:
+                if str(line.requisition_item_id) in own["lines"]:
+                    own["lines"][str(line.requisition_item_id)] = {
+                        "quantity": line.quantity, "unit_rate": line.unit_rate, "gst_rate": line.gst_rate,
+                        "discount_amount": line.discount_amount, "total": line.total,
+                    }
+
+    return {"prefill": prefill, "order": serialize(po, db, current_user=current_user)}
 
 
 #: Approved onward and not cancelled: money the business has committed.

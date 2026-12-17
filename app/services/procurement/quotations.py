@@ -240,6 +240,14 @@ def _apply(quotation: VendorQuotation, pr: PurchaseRequisition, payload: dict, d
     quotation.grand_total = money(sums["total"])
 
 
+def restate(quotation: VendorQuotation, pr: PurchaseRequisition, payload: dict, db: Session) -> None:
+    """Write new prices over a quotation the purchase order form recorded for
+    its own draft; a vendor's quotation is revised instead, never rewritten."""
+
+    _apply(quotation, pr, payload, db)
+    db.flush()
+
+
 def _assert_open(pr: PurchaseRequisition) -> None:
     if pr.status != PRStatus.APPROVED:
         raise HTTPException(status_code=409, detail="Quotations are recorded against an approved requisition only.")

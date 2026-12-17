@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import func
+from sqlalchemy import String, and_, cast, func, or_
 from sqlalchemy.orm import Session
 
 from app.core.procurement import (
@@ -38,6 +38,7 @@ from app.services.company_scope_service import CompanyScopeService
 from app.services.procurement import approval_chain, masters, requisitions
 from app.services.procurement.common import (
     actor,
+    as_uuid,
     full_name,
     has_permission,
     log,
@@ -102,14 +103,36 @@ def _stage_filters() -> dict:
     }
 
 
+def _list_scope(current_user: dict, db: Session) -> tuple[str, list]:
+    """("all", []) for procurement; ("approver", conditions) for someone who
+    approves, holding the list to what has been put to them. Anyone else is
+    refused."""
+
+    if any(has_permission(current_user, key, db) for key in ("procurement.read", "procurement.manage")):
+        return "all", []
+
+    me = str(current_user.get("user_id") or "")
+    if not approval_chain.is_approver(me, db):
+        raise HTTPException(status_code=403, detail="Permission denied. Required: procurement.read")
+
+    step = PurchaseRequisitionApproval
+    mine = db.query(step.requisition_id).filter(
+        step.stage == PURCHASE_STAGE,
+        or_(cast(step.approver_ids, String).like(f'%"{me}"%'), step.decided_by == as_uuid(me)),
+    )
+    return "approver", [PurchaseRequisition.id.in_(mine)]
+
+
 def list_purchases(current_user: dict, db: Session, *, stage: str | None = None, search: str | None = None,
                    priority: str | None = None, purchase_type: str | None = None,
                    page: int = 1, size: int = 20) -> dict:
-    """Every purchase requisition, with the tab counts and the figures across
-    the top. For the procurement team: the route asks for procurement.read."""
+    """The Purchase Requisition page: every one for procurement, and for a
+    head or manager the ones that have come to them, with the tab counts and
+    the figures across the top taken over the same ones."""
 
     P = PurchaseRequisition
-    raised = P.purchase_number.isnot(None)
+    scope, seen = _list_scope(current_user, db)
+    raised = and_(P.purchase_number.isnot(None), *seen)
 
     def count(*where) -> int:
         return db.query(func.count(P.id)).filter(raised, *where).scalar() or 0
@@ -135,6 +158,7 @@ def list_purchases(current_user: dict, db: Session, *, stage: str | None = None,
         "data": requisitions.serialize_many(rows, db, current_user),
         "total": total,
         "counts": counts,
+        "scope": scope,
         "summary": {
             "total": count(live),
             "this_month": count(live, P.purchase_raised_at >= month),
