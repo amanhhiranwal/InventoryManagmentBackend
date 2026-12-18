@@ -95,17 +95,21 @@ class UserController:
                     seen_perms.add(name)
                     permissions.append(name)
 
-        reports_to_name = None
+        also_reports_to_ids = sorted(co_managers.get(str(user.id), ()))
 
-        if user.reports_to_id:
-            if managers is None:
-                managers = (
-                    UserController._manager_names(session, [user.reports_to_id])
-                    if session
-                    else {}
+        if managers is None:
+            managers = (
+                UserController._manager_names(
+                    session,
+                    [m for m in (user.reports_to_id, *also_reports_to_ids) if m],
                 )
+                if session
+                else {}
+            )
 
-            reports_to_name = managers.get(str(user.reports_to_id))
+        reports_to_name = (
+            managers.get(str(user.reports_to_id)) if user.reports_to_id else None
+        )
 
         return {
             "id": str(user.id),
@@ -131,8 +135,12 @@ class UserController:
             "reports_to_name": reports_to_name,
             "department_id": getattr(user, "department_id", None),
             "designation": getattr(user, "designation", None),
-            # Managers they report to beside reports_to_id.
-            "also_reports_to_ids": sorted(co_managers.get(str(user.id), ())),
+            # Managers they report to beside reports_to_id, with their
+            # names so the Users list can show both without a second lookup.
+            "also_reports_to_ids": also_reports_to_ids,
+            "also_reports_to_names": [
+                managers[m] for m in also_reports_to_ids if m in managers
+            ],
             # When the account was opened. Asked for on the list, where it
             # answers "is this someone we added last week or last year".
             "created_at": iso(user.created_at) if user.created_at else None,
@@ -162,13 +170,17 @@ class UserController:
             db, {str(r.id) for u in people for r in u.roles}
         )
 
-        managers = UserController._manager_names(
-            db, {u.reports_to_id for u in people}
-        )
-
         from app.services.hierarchy_service import HierarchyService
 
         co_managers = HierarchyService.co_managers(db)
+
+        # Main and "also reports to" managers together, so a row can name
+        # both of them.
+        managers = UserController._manager_names(
+            db,
+            {u.reports_to_id for u in people}
+            | {m for u in people for m in co_managers.get(str(u.id), ())},
+        )
 
         return {
             "success": True,
