@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from fastapi import HTTPException
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.category_group import CategoryGroup
@@ -20,8 +21,25 @@ class CategoryGroupService:
         if exists:
             raise HTTPException(status_code=400, detail=f"Category group code '{request.code}' already exists.")
 
+        # Check duplicate name. A product type names its group by name, and
+        # the Inventory form's "serial/ECP not needed" ticks are found that
+        # way, so two groups with one name would give a type whichever
+        # group's tick was read last. Case and stray spaces do not make a
+        # different name.
+        name = request.name.strip()
+        same_name = (
+            db.query(CategoryGroup)
+            .filter(func.lower(func.trim(CategoryGroup.name)) == name.lower())
+            .first()
+        )
+        if same_name:
+            raise HTTPException(
+                status_code=400,
+                detail=f"A category group named '{same_name.name}' already exists.",
+            )
+
         cg = CategoryGroup(
-            name=request.name.strip(),
+            name=name,
             code=code_upper,
             serial_not_required=bool(request.serial_not_required),
             ecp_not_required=bool(request.ecp_not_required),

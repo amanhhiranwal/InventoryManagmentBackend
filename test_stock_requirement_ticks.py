@@ -15,6 +15,8 @@ This checks, over the API:
   * the Excel upload takes a blank ECP rate on a ticked type (as 0), still
     refuses one on a type with no tick, still checks anything typed, and its
     template says which types are ticked
+  * two category groups cannot share a name, whatever the case or spacing,
+    because a type finds its group (and so its ticks) by name
 
 Everything it creates is removed again in the finally block.
 
@@ -273,6 +275,30 @@ try:
     check("its Reference tab says Yes beside the ticked type", marked.get(ticked_code) == "Yes", str({k: v for k, v in marked.items() if TAG in str(k)}))
     check("and nothing beside a type with no tick", not marked.get(strict_code), str({k: v for k, v in marked.items() if TAG in str(k)}))
     check("the column is headed", reference.cell(row=1, column=3).value == "ECP Rate Not Needed")
+
+    # ----------------------------------------------------- one name, one group
+    print("\n8. Two groups cannot share a name (a type finds its group, and its ticks, by name)")
+
+    def try_group(name, code):
+        return api("post", "/category-groups/", admin, json={"name": name, "code": code, "serial_not_required": True})
+
+    r = try_group(plain_group["name"], f"DUPA{TAG}")
+    check("the same name under another code is refused", r.status_code == 400 and "already exists" in r.text, f"{r.status_code} {r.text[:160]}")
+    r = try_group(plain_group["name"].upper(), f"DUPB{TAG}")
+    check("so is the same name in capitals", r.status_code == 400, f"{r.status_code} {r.text[:160]}")
+    r = try_group(f"   {plain_group['name']}   ", f"DUPC{TAG}")
+    check("and with spaces round it", r.status_code == 400, f"{r.status_code} {r.text[:160]}")
+    r = api("post", "/category-groups/", admin, json={"name": plain_group["name"], "code": plain_group["code"]})
+    check("the same code is still refused as before", r.status_code == 400 and "code" in r.text.lower(), f"{r.status_code} {r.text[:160]}")
+
+    groups_now = data(api("get", "/category-groups/", admin))
+    same = [g for g in groups_now if g["name"].strip().lower() == plain_group["name"].lower()]
+    check("only the original group carries the name", len(same) == 1 and same[0]["id"] == plain_group["id"], str(same))
+
+    r = try_group(f"Ticks Distinct {TAG}", f"DUPD{TAG}")
+    check("a different name is accepted", r.status_code == 200, f"{r.status_code} {r.text[:160]}")
+    if r.status_code == 200:
+        made["groups"].append(data(r)["id"])
 
 finally:
     print("\n7. Clearing the test data")
