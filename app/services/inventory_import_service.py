@@ -37,6 +37,7 @@ from app.database.mongodb import sync_mongo_db
 from app.models.product_type import ProductType
 from app.services.company_scope_service import CompanyScopeService
 from app.services.inventory_service import InventoryService
+from app.services.product_type_service import ProductTypeService
 
 #: The columns, in the order they appear on the sheet. ``key`` is what the
 #: product record calls the field; ``aliases`` are the headings that have
@@ -116,7 +117,12 @@ COLUMNS: list[dict] = [
         "header": "ECP Rate",
         "required": True,
         "aliases": ["ecp rate", "rate", "price", "mrp", "end customer price"],
-        "help": "The end customer price, per unit, in rupees.",
+        "help": (
+            "The end customer price, per unit, in rupees. Required, except "
+            "for a product type marked Yes under ECP Rate Not Needed on the "
+            "Reference tab (ticked in Masters): there it can be left blank "
+            "and is loaded as 0."
+        ),
     },
     {
         "key": "dtp_rate",
@@ -638,6 +644,12 @@ def plan(
         for t in db.query(ProductType).all()
     }
 
+    # Product types whose ECP Rate may be left blank: ticked on the type or
+    # on its category group in Masters. The same answer the Add Product
+    # form acts on.
+    flags = ProductTypeService.flags_of(list(types.values()), db)
+    rate_optional = {code: flags[t.id]["ecp_optional"] for code, t in types.items()}
+
     units = {
         str(u.get("name", "")).strip().lower(): str(u.get("name", "")).strip()
         for u in sync_mongo_db["inventory_units"].find()
@@ -739,7 +751,12 @@ def plan(
                 f"The units in Masters are: {', '.join(sorted(units.values()))}."
             )
 
-        rate, problem = _number(values.get("rate"), "ECP Rate", row, 0)
+        # A blank ECP Rate is nothing, not a mistake, for a product type
+        # that does not need one. Anything typed there is still checked.
+        if rate_optional.get(code) and not str(values.get("rate", "")).strip():
+            rate, problem = 0.0, None
+        else:
+            rate, problem = _number(values.get("rate"), "ECP Rate", row, 0)
         if problem:
             errors.append(problem)
 
@@ -1254,15 +1271,19 @@ def template_workbook(db: Session, current_user: dict) -> bytes:
     # product types and units that do not exist.
     reference = book.create_sheet("Reference")
     reference.append(
-        ["Product Type Code", "Product Type", "", "Unit", "", "Company", "", "Warehouse", "Of Company"]
+        ["Product Type Code", "Product Type", "ECP Rate Not Needed", "Unit", "", "Company", "", "Warehouse", "Of Company"]
     )
 
-    for index in (1, 2, 4, 6, 8, 9):
+    for index in (1, 2, 3, 4, 6, 8, 9):
         cell = reference.cell(row=1, column=index)
         cell.font = white_bold
         cell.fill = heading_fill
 
     product_types = sorted(db.query(ProductType).all(), key=lambda t: str(t.code))
+
+    # Which types may leave ECP Rate blank - ticked in Masters, on the type
+    # or on its category group.
+    ecp_flags = ProductTypeService.flags_of(product_types, db)
 
     units = sorted(
         str(u.get("name", ""))
@@ -1292,6 +1313,9 @@ def template_workbook(db: Session, current_user: dict) -> bytes:
             reference.cell(row=row, column=1, value=str(product_types[offset].code))
             reference.cell(row=row, column=2, value=str(product_types[offset].name))
 
+            if ecp_flags[product_types[offset].id]["ecp_optional"]:
+                reference.cell(row=row, column=3, value="Yes")
+
         if offset < len(units):
             reference.cell(row=row, column=4, value=units[offset])
 
@@ -1302,7 +1326,7 @@ def template_workbook(db: Session, current_user: dict) -> bytes:
             reference.cell(row=row, column=8, value=warehouses[offset][0])
             reference.cell(row=row, column=9, value=warehouses[offset][1])
 
-    for letter, width in (("A", 22), ("B", 28), ("D", 16), ("F", 34), ("H", 28), ("I", 34)):
+    for letter, width in (("A", 22), ("B", 28), ("C", 22), ("D", 16), ("F", 34), ("H", 28), ("I", 34)):
         reference.column_dimensions[letter].width = width
 
     buffer = io.BytesIO()

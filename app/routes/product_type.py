@@ -20,6 +20,12 @@ def _companies(pt, db) -> dict:
     return {"company_ids": [cid for cid, _ in links], "company_names": [name for _, name in links]}
 
 
+def _flags(pt, db) -> dict:
+    """The type's own ticks and what the Inventory form acts on."""
+
+    return ProductTypeService.flags_of([pt], db)[pt.id]
+
+
 @router.post("/")
 def create_product_type(
     request: CreateProductTypeRequest,
@@ -37,6 +43,7 @@ def create_product_type(
             "category": pt.category,
             "description": pt.description,
             **_companies(pt, db),
+            **_flags(pt, db),
         }
     }
 
@@ -47,6 +54,7 @@ def get_product_types(
 ):
     pts = ProductTypeService.get_all(db)
     companies = ProductTypeService.companies_of([pt.id for pt in pts], db)
+    flags = ProductTypeService.flags_of(pts, db)
     return {
         "success": True,
         "data": [
@@ -58,6 +66,7 @@ def get_product_types(
                 "description": pt.description,
                 "company_ids": [cid for cid, _ in companies.get(pt.id, [])],
                 "company_names": [name for _, name in companies.get(pt.id, [])],
+                **flags[pt.id],
             }
             for pt in pts
         ]
@@ -81,6 +90,7 @@ def update_product_type(
             "category": pt.category,
             "description": pt.description,
             **_companies(pt, db),
+            **_flags(pt, db),
         }
     }
 

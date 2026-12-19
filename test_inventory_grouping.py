@@ -28,7 +28,7 @@ def run_check():
         res = InventoryService.create_item(
             name=f"Test Product {tag}",
             serial_number=f"{tag}-001 / {tag}-002 / {tag}-003",
-            product_type_code="COMPUTE",
+            product_type_code="IFP",
             category="Hardware Solutions",
             attributes={
                 "model_number": f"MDL-{tag}",
@@ -64,7 +64,7 @@ def run_check():
         non_serial = InventoryService.create_item(
             name=f"NonSerial {tag}",
             serial_number="",
-            product_type_code="COMPUTE",
+            product_type_code="IFP",
             category="Hardware Solutions",
             attributes={
                 "model_number": f"MDL-NS-{tag}",
@@ -83,8 +83,8 @@ def run_check():
         from app.services import inventory_import_service
         csv_without_serial = (
             "Model Number,Product Name,Specification,Product Type Code,Unit,ECP Rate,In-Stock Qty,Case Size\n"
-            f"MDL-CSV1-{tag},CSV Item 1 {tag},No serial column,COMPUTE,Nos,250,50,1\n"
-            f"MDL-CSV2-{tag},CSV Item 2 {tag},Blank serial row,COMPUTE,Nos,300,10,1\n"
+            f"MDL-CSV1-{tag},CSV Item 1 {tag},No serial column,IFP,Nos,250,50,1\n"
+            f"MDL-CSV2-{tag},CSV Item 2 {tag},Blank serial row,IFP,Nos,300,10,1\n"
         ).encode("utf-8")
 
         res_csv = inventory_import_service.load(

@@ -4,7 +4,10 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.models.category_group import CategoryGroup
-from app.schemas.category_group import CreateCategoryGroupRequest
+from app.schemas.category_group import (
+    CreateCategoryGroupRequest,
+    UpdateCategoryGroupRequest,
+)
 
 
 class CategoryGroupService:
@@ -19,9 +22,30 @@ class CategoryGroupService:
 
         cg = CategoryGroup(
             name=request.name.strip(),
-            code=code_upper
+            code=code_upper,
+            serial_not_required=bool(request.serial_not_required),
+            ecp_not_required=bool(request.ecp_not_required),
         )
         db.add(cg)
+        db.commit()
+        db.refresh(cg)
+        return cg
+
+    @staticmethod
+    def update_flags(cg_id: str, request: UpdateCategoryGroupRequest, db: Session) -> CategoryGroup:
+        """Set the two ticks on a group. Nothing else about a group is editable."""
+
+        try:
+            uuid_obj = UUID(cg_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid Category Group UUID format.")
+
+        cg = db.query(CategoryGroup).filter(CategoryGroup.id == uuid_obj).first()
+        if not cg:
+            raise HTTPException(status_code=404, detail="Category Group not found.")
+
+        cg.serial_not_required = request.serial_not_required
+        cg.ecp_not_required = request.ecp_not_required
         db.commit()
         db.refresh(cg)
         return cg

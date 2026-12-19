@@ -3,6 +3,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from app.models.category_group import CategoryGroup
 from app.models.company import Company
 from app.models.product_type import ProductType, ProductTypeCompany
 from app.schemas.product_type import CreateProductTypeRequest
@@ -22,7 +23,9 @@ class ProductTypeService:
             name=request.name.strip(),
             code=code_upper,
             category=request.category.strip(),
-            description=request.description.strip() if request.description else None
+            description=request.description.strip() if request.description else None,
+            serial_not_required=bool(request.serial_not_required),
+            ecp_not_required=bool(request.ecp_not_required),
         )
         db.add(pt)
         db.flush()
@@ -56,6 +59,33 @@ class ProductTypeService:
                 db.delete(link)
         for cid in wanted - set(current):
             db.add(ProductTypeCompany(product_type_id=pt.id, company_id=cid))
+
+    @staticmethod
+    def flags_of(types: list, db: Session) -> dict:
+        """{type id: the ticks, as the screens need them}.
+
+        ``serial_not_required`` and ``ecp_not_required`` are the type's own
+        ticks, for the Masters form. ``serial_optional`` and ``ecp_optional``
+        are what the Inventory form acts on: the type's tick, or its
+        category group's (matched by name, which is how a type names its
+        group). NULL - a row from before the ticks - reads as not ticked.
+        """
+
+        groups = {
+            str(g.name or "").strip().lower(): g
+            for g in db.query(CategoryGroup).all()
+        }
+
+        out = {}
+        for pt in types:
+            group = groups.get(str(pt.category or "").strip().lower())
+            out[pt.id] = {
+                "serial_not_required": bool(pt.serial_not_required),
+                "ecp_not_required": bool(pt.ecp_not_required),
+                "serial_optional": bool(pt.serial_not_required) or bool(group and group.serial_not_required),
+                "ecp_optional": bool(pt.ecp_not_required) or bool(group and group.ecp_not_required),
+            }
+        return out
 
     @staticmethod
     def companies_of(type_ids: list, db: Session) -> dict:
@@ -99,6 +129,11 @@ class ProductTypeService:
         pt.code = code_upper
         pt.category = request.category.strip()
         pt.description = request.description.strip() if request.description else None
+        # Left out of the request: the ticks stay as they are.
+        if request.serial_not_required is not None:
+            pt.serial_not_required = request.serial_not_required
+        if request.ecp_not_required is not None:
+            pt.ecp_not_required = request.ecp_not_required
         ProductTypeService._set_companies(pt, request.company_ids, db)
 
         db.commit()
