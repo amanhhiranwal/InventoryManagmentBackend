@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import Column, DateTime, ForeignKey, String, UniqueConstraint, func
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.database.base import Base
@@ -14,6 +14,12 @@ class ProductType(Base):
     code = Column(String(50), unique=True, nullable=False, index=True)
     category = Column(String(100), nullable=False)
     description = Column(String(255), nullable=True)
+    #: Ticks on the Masters screen: products of this type can be added
+    #: without a serial number, or without an ECP rate. The type's group
+    #: can say the same for all its types (see CategoryGroup). NULL, as an
+    #: added column starts, means required.
+    serial_not_required = Column(Boolean, nullable=True, default=False)
+    ecp_not_required = Column(Boolean, nullable=True, default=False)
     created_at = Column(DateTime, default=func.now(), nullable=False)
     updated_at = Column(DateTime, default=func.now(), onupdate=func.now(), nullable=False)
 
