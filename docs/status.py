@@ -184,8 +184,9 @@ JOURNEY = [
      "QT-3250</span>."),
     ("Send the discount up, if there is one", "Area Manager",
      "The system works out the chain from the discount itself and emails "
-     "everyone in the reporting line, so it cannot stall quietly in one "
-     "inbox. An undiscounted price skips this entirely.",
+     "the person whose turn it is - then the next, as each one signs - so "
+     "it cannot stall quietly in one inbox. An undiscounted price skips "
+     "this entirely.",
      "proposal at <b>Pending Approval</b>, and a request waiting on the "
      "first role in the chain."),
     ("The signatures, in order", "AVP, then CEO, then Founder",

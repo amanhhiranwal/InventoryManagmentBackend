@@ -1,11 +1,16 @@
-"""Telling the reporting line where an order has got to.
+"""Telling people where an order has got to.
 
-The discount chain writes to everyone while an order is being approved,
-and then went quiet - once confirmed, an order could travel all the way
-from payment to installation without anybody outside the CRM hearing about
-it. This carries the same letter through the rest of the journey: every
-stage move emails the salesperson and every manager above them, and rings
-the bell for the same people.
+The discount chain goes quiet once an order is confirmed - without this, an
+order could travel all the way from payment to installation with nobody
+outside the CRM hearing about it. This carries the letter through the rest
+of the journey. Every stage move rings the bell for the salesperson and
+every manager above them, so the whole line can follow it in the CRM.
+
+The email is another matter: it goes only to the person whose turn it is.
+An order that has landed on a desk is mailed to the people staffing that
+desk; one that is nobody's desk - delivered, on hold, cancelled, closed -
+goes to its owner. The managers and the founder are not written to at every
+stage; they have the bell.
 
 Never allowed to break the move it is reporting. A mail server that is
 down must not stop an order being dispatched.
@@ -115,6 +120,62 @@ def desk_holders(role: str, db: Session) -> list[User]:
         .filter(User.is_super_admin.is_(True), User.is_active.is_(True))
         .all()
     )
+
+
+def _has_address(user: User | None) -> bool:
+    return user is not None and bool((user.email or "").strip())
+
+
+def _addresses(users: list[User]) -> list[str]:
+    """Each person's address once, in order, skipping anyone without one."""
+
+    return list(dict.fromkeys(u.email.strip() for u in users if _has_address(u)))
+
+
+def desk_recipients(role: str, db: Session) -> list[User]:
+    """The people to email when an order lands on this desk.
+
+    Whoever staffs it, and nobody else. A desk is a shared queue, so every
+    holder who can be written to is told. Where none of them has an address
+    - or nobody holds the role - it goes to the super admins who can be
+    written to, who stand in for any desk, rather than to nobody.
+    """
+
+    holders = [user for user in desk_holders(role, db) if _has_address(user)]
+
+    if holders:
+        return holders
+
+    admins = [
+        user
+        for user in db.query(User)
+        .filter(User.is_super_admin.is_(True), User.is_active.is_(True))
+        .all()
+        if _has_address(user)
+    ]
+
+    if not admins:
+        logger.warning(
+            "Nobody on the %s desk, and no super admin, has an email address: "
+            "the mail for this order cannot go anywhere.",
+            role,
+        )
+
+    return admins
+
+
+def _owner_recipients(owner: User | None, managers: list[User]) -> list[User]:
+    """Who to write to when an order is nobody's desk: its owner.
+
+    If the owner has gone or has no address, their nearest manager who has
+    one - somebody still has to hear that an order is on hold.
+    """
+
+    for person in (owner, *managers):
+        if _has_address(person):
+            return [person]
+
+    return []
 
 
 def _line(owner_id: str | None, db: Session) -> tuple[User | None, list[User]]:
@@ -232,6 +293,17 @@ def announce_stage(
         # along the order is.
         facts.append(("Fulfilment", _strip(stage)))
 
+        # Whose turn it is decides who is written to. An order that has
+        # landed on a desk is the desk's to act on; anything else - the
+        # salesperson's own delivered stage, on hold, cancelled, closed - is
+        # its owner's. The bell below still goes to the whole line.
+        next_desk = desk_for(stage)
+
+        if next_desk is not None:
+            mail_to = desk_recipients(next_desk.role, db)
+        else:
+            mail_to = _owner_recipients(owner, managers)
+
         letter = EmailLetter(
             db,
             heading=heading,
@@ -266,8 +338,6 @@ def announce_stage(
 
         # And whoever the order has just landed on, with a link to their own
         # desk rather than to the order's page: it is a job, not news.
-        next_desk = desk_for(stage)
-
         if next_desk is not None:
             holders = desk_holders(next_desk.role, db)
 
@@ -284,9 +354,7 @@ def announce_stage(
                 commit=True,
             )
 
-            recipients += [u for u in holders if u not in recipients]
-
-        addresses = [u.email for u in recipients if u.email]
+        addresses = _addresses(mail_to)
 
         # Confirmed is the mail Accounts acts on - collect the advance -
         # so it carries the sales order itself.
@@ -308,6 +376,15 @@ def announce_stage(
                 html_body=letter.html(),
                 cc=addresses[1:],
                 attachments=attachments,
+            )
+        else:
+            # The bell above still rang; say in the log that no letter could
+            # go, rather than letting it vanish.
+            logger.warning(
+                "No email sent for sales order %s reaching %s: nobody to "
+                "write to has an address on file.",
+                reference,
+                stage,
             )
     except Exception:  # noqa: BLE001 - never block the move being reported
         logger.exception(
@@ -414,9 +491,16 @@ def announce_processing(order, invoice, db: Session, actor_name: str | None) -> 
             actor_name=actor_name,
         )
 
-        addresses = [u.email for u in recipients if u.email]
+        # The bell above goes to the whole line; the letter goes to the
+        # accounts desk alone, whose job it is to collect the advance.
+        addresses = _addresses(desk_recipients(ACCOUNTS, db))
 
         if not addresses:
+            logger.warning(
+                "No email sent for sales order %s ready to process: nobody "
+                "on the accounts desk has an address on file.",
+                reference,
+            )
             return
 
         letter = EmailLetter(

@@ -2,8 +2,10 @@
 
 A salesperson applies a discount and sends it up; the chain from
 app/core/approvals decides who has to sign, and each approval moves it one
-step. Everyone in the requester's reporting line is emailed at every step,
-so a deal never stalls quietly in somebody's inbox.
+step. Each step's email goes only to the person that step is waiting on -
+the founder is written to when it is the founder's step and not before -
+and the outcome goes back to whoever raised it. The rest of the reporting
+line is told through the in-app bell.
 
 The document is only released once the last step approves.
 """
@@ -1126,11 +1128,45 @@ class ApprovalService:
         to = [
             approver.email.strip()
             for approver in approvers[:1]
-            if approver.email
+            if (approver.email or "").strip()
         ]
+
+        if not to:
+            # The one person this step waits on has no address on file, or
+            # nobody holds the role at all. A super admin can decide any
+            # step (see can_decide), so the ask goes to the first of them
+            # who can be written to rather than to nobody. Never to the
+            # rest of the line: that is the broadcast this exists to avoid.
+            to = ApprovalService._super_admin_address(approval, db)
 
         # No CC on pending asks: we only write to the one person who needs to act.
         return list(dict.fromkeys(to)), []
+
+    @staticmethod
+    def _super_admin_address(approval: SalesApproval, db: Session) -> list[str]:
+        """The first active super admin with an address, as a one-item list.
+
+        The last resort for an ask whose approver cannot be written to. The
+        requester is left out, as in approvers_for_step: nobody is asked to
+        sign what they raised themselves.
+        """
+
+        admins = (
+            db.query(User)
+            .filter(
+                User.is_super_admin.is_(True),
+                User.is_active.is_(True),
+                User.id != approval.requested_by,
+            )
+            .order_by(User.created_at, User.id)
+            .all()
+        )
+
+        for admin in admins:
+            if (admin.email or "").strip():
+                return [admin.email.strip()]
+
+        return []
 
     @staticmethod
     def _announce(
@@ -1139,7 +1175,8 @@ class ApprovalService:
         event: str,
         actor: str | None = None,
     ) -> None:
-        """Email the step's approver and the reporting line.
+        """Email the person this step is waiting on, or tell the requester
+        how it was decided.
 
         Never allowed to break the decision it is reporting - a mail
         server that is down must not stop a deal being approved.
@@ -1155,6 +1192,19 @@ class ApprovalService:
             to, cc = ApprovalService._chain_emails(approval, db, event=event)
 
             if not to and not cc:
+                # Nobody who should read this has an address, so nothing goes
+                # - mail or bell - exactly as it always did. Said in the log,
+                # not skipped quietly: an approval waiting on a person who is
+                # never told is the thing to find out about.
+                logger.warning(
+                    "No email or in-app notification sent for approval %s "
+                    "(%s %s, event %s): nobody to write to has an address on "
+                    "file.",
+                    approval.id,
+                    approval.document_type,
+                    approval.document_id,
+                    event,
+                )
                 return
 
             if event == "raised":
