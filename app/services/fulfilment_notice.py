@@ -301,15 +301,13 @@ def announce_stage(
 
         if next_desk is not None:
             mail_to = desk_recipients(next_desk.role, db)
-            greeting = f"Dear {next_desk.role},"
         else:
             mail_to = _owner_recipients(owner, managers)
-            greeting = f"Dear {_name(mail_to[0])}," if mail_to else None
 
         letter = EmailLetter(
             db,
             heading=heading,
-            greeting=greeting,
+            greeting=f"Dear {_name(owner)}," if owner else None,
             paragraphs=[
                 STAGE_NOTE[stage],
                 (

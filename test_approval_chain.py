@@ -567,8 +567,14 @@ try:
     r = api("post", "/orders", token["am_north_1"], json={
         "customer_name": f"Fulfilment Test {TAG}",
         "order_date": datetime.now(timezone.utc).isoformat(),
-        "items": [{"product": "Panel", "model": "IFP-75", "qty": 4,
-                   "rate": 100000, "tax_rate": 18}],
+        # A line typed by hand: a SKU the catalogue does not hold, so the
+        # rate sent is the rate kept. With no SKU at all the line is priced
+        # from the catalogue's blank-SKU entry, at nothing, and the
+        # coordinator cannot accept an advance on an order worth nothing.
+        # The name is one no inventory item carries, so going past Ready
+        # still counts nothing off the shelf.
+        "items": [{"sku": f"HAND-{TAG}", "product": f"Fulfilment Test Item {TAG}",
+                   "model": "IFP-75", "qty": 4, "rate": 100000, "tax_rate": 18}],
     })
     check("an order is raised", r.status_code == 200, f"{r.status_code} {r.text[:150]}")
 
@@ -636,12 +642,13 @@ try:
         final = api("get", f"/orders/{order['id']}", token["am_north_1"]).json()["data"]
         check("it finishes Completed", final["status"] == "COMPLETED", final["status"])
 
-        # Its one line has no SKU, so nothing in inventory is its product:
-        # going past Ready must not count down a product that has no serial.
+        # Its one line is typed by hand, so nothing in inventory is its
+        # product: going past Ready must not count down a product that has
+        # no serial.
         from app.database.mongodb import sync_mongo_db
 
         moved = sync_mongo_db["inventory_movements"].count_documents({"order_id": int(order["id"])})
-        check("a line with no SKU takes nothing off the shelf", moved == 0, f"{moved} movements")
+        check("a hand-typed line takes nothing off the shelf", moved == 0, f"{moved} movements")
 
         history = [a["action"] for a in rows(api("get", f"/orders/{order['id']}/activities", token["am_north_1"]))]
         check(
@@ -1159,10 +1166,29 @@ try:
             after.current_step == 1,
             f"current step {after.current_step}",
         )
+        # The AVP's decision was made by the server, in its own process, so
+        # the mailer replaced above never saw the letter it sent on to the
+        # CEO. Build that same letter here, from the approval as it now
+        # stands, with the bell left out so nothing is written twice, and
+        # read who it is addressed to.
+        from unittest.mock import patch
+
+        import app.services.approval_service as _approval_module
+
+        letter.clear()
+
+        with patch.object(_approval_module, "notify_users", lambda *args, **kwargs: None):
+            _Approvals._announce(after, session, event="approved", actor="the AVP")
+
         check(
             "next notification went strictly to the CEO",
             letter.get("to") == [email_for("ceo")],
             str(letter.get("to")),
+        )
+        check(
+            "and nobody was CC'd on it either - the founder waits for the CEO to sign",
+            letter.get("cc") in (None, []),
+            str(letter.get("cc")),
         )
 
         # Every link the CRM emails has to agree on where the CRM is. The

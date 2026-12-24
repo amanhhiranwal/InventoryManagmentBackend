@@ -1175,7 +1175,8 @@ class ApprovalService:
         event: str,
         actor: str | None = None,
     ) -> None:
-        """Email the step's approver and the reporting line.
+        """Email the person this step is waiting on, or tell the requester
+        how it was decided.
 
         Never allowed to break the decision it is reporting - a mail
         server that is down must not stop a deal being approved.
@@ -1189,6 +1190,22 @@ class ApprovalService:
             )
 
             to, cc = ApprovalService._chain_emails(approval, db, event=event)
+
+            if not to and not cc:
+                # Nobody who should read this has an address, so nothing goes
+                # - mail or bell - exactly as it always did. Said in the log,
+                # not skipped quietly: an approval waiting on a person who is
+                # never told is the thing to find out about.
+                logger.warning(
+                    "No email or in-app notification sent for approval %s "
+                    "(%s %s, event %s): nobody to write to has an address on "
+                    "file.",
+                    approval.id,
+                    approval.document_type,
+                    approval.document_id,
+                    event,
+                )
+                return
 
             if event == "raised":
                 waiting_on = approval.steps[approval.current_step]["role"]
@@ -1313,22 +1330,6 @@ class ApprovalService:
             ApprovalService._notify_in_app(
                 approval, db, heading=heading, link=link, actor=signed_by
             )
-
-            if not to and not cc:
-                # Nobody who should read this has an address, so the bell
-                # above is all they will get. Said in the log, not skipped
-                # quietly: an approval waiting on a person who is never
-                # told is the thing to find out about.
-                logger.warning(
-                    "No email sent for approval %s (%s %s, event %s): nobody "
-                    "to write to has an address on file. The in-app "
-                    "notification was still sent.",
-                    approval.id,
-                    approval.document_type,
-                    approval.document_id,
-                    event,
-                )
-                return
 
             EmailService.send(
                 to=to or cc,

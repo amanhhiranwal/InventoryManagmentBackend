@@ -348,14 +348,14 @@ def approval_fallbacks() -> None:
         check("AVP inactive: the ask goes to the super admin alone", world.keys_for_addresses(tap.addressed()) == {"admin"}, str(tap.addressed()))
         check("AVP inactive: the founder is not written to", mail("founder") not in tap.addressed())
 
-    # 3d. The AVP cannot be written to and neither can any super admin: no letter, said in the log, bell rung.
+    # 3d. The AVP cannot be written to and neither can any super admin: no letter and no bell, said in the log.
     world = World(no_address=("avp", "admin"))
     approval = world.approval(["AVP", "CEO", "Founder"])
     with tapped() as tap:
         ApprovalService._announce(approval, world.db, event="raised")
         check("nobody can be written to: no letter goes - and certainly not to the founder", tap.mails == [], str(tap.mails))
-        check("nobody can be written to: it is said in the log, not skipped quietly", any("No email sent for approval" in w for w in tap.warnings()), str(tap.warnings()))
-        check("nobody can be written to: the bell still rings for the AVP", world.keys_of(tap.bells[-1]["ids"]) == {"avp"}, str(tap.bells))
+        check("nobody can be written to: it is said in the log, not skipped quietly", any("No email or in-app notification sent for approval" in w for w in tap.warnings()), str(tap.warnings()))
+        check("nobody can be written to: no bell either, exactly as before", tap.bells == [], str(tap.bells))
         check("nobody can be written to: nothing blew up", tap.errors() == [], str(tap.errors()))
 
     # 3e. The raiser has no address when it is fully approved: nobody to tell, said in the log, line not mailed.
@@ -364,8 +364,8 @@ def approval_fallbacks() -> None:
     with tapped() as tap:
         ApprovalService.decide(approval.id, True, None, as_user(world, "founder"), world.db)
         check("raiser has no address: the founder and line are not mailed instead", tap.mails == [], str(tap.mails))
-        check("raiser has no address: said in the log", any("No email sent for approval" in w for w in tap.warnings()), str(tap.warnings()))
-        check("raiser has no address: the bell still tells the line", "founder" in world.keys_of(tap.bells[-1]["ids"]), str(tap.bells))
+        check("raiser has no address: said in the log", any("No email or in-app notification sent for approval" in w for w in tap.warnings()), str(tap.warnings()))
+        check("raiser has no address: no bell either, exactly as before", tap.bells == [], str(tap.bells))
 
     # 3f. A founder step with the founder reachable goes to the founder, not to the super admin.
     world = World()
@@ -385,22 +385,26 @@ def approval_fallbacks() -> None:
 # ----------------------------------------------------------------------
 # Fulfilment letters
 # ----------------------------------------------------------------------
+#: Every fulfilment letter opens as it always has, with the salesperson's name,
+#: whoever it is now addressed to.
+OWNER_GREETING = "Dear Amit Verma,"
+
 #: stage the order has just reached -> who is written to.
 EXPECTED_STAGE_RECIPIENTS = {
-    SalesOrderStatus.CONFIRMED: ({"coordinator"}, "Dear Business Coordinator,"),
-    SalesOrderStatus.ADVANCE_ACCEPTED: ({"coordinator"}, "Dear Business Coordinator,"),
-    SalesOrderStatus.PAYMENT_VERIFIED: ({"production"}, "Dear Production Tech Head,"),
-    SalesOrderStatus.PROCUREMENT: ({"production"}, "Dear Production Tech Head,"),
-    SalesOrderStatus.READY: ({"logistics"}, "Dear Logistics,"),
-    SalesOrderStatus.DISPATCHED: ({"logistics"}, "Dear Logistics,"),
-    SalesOrderStatus.OUT_FOR_DELIVERY: ({"logistics"}, "Dear Logistics,"),
+    SalesOrderStatus.CONFIRMED: ({"coordinator"}, OWNER_GREETING),
+    SalesOrderStatus.ADVANCE_ACCEPTED: ({"coordinator"}, OWNER_GREETING),
+    SalesOrderStatus.PAYMENT_VERIFIED: ({"production"}, OWNER_GREETING),
+    SalesOrderStatus.PROCUREMENT: ({"production"}, OWNER_GREETING),
+    SalesOrderStatus.READY: ({"logistics"}, OWNER_GREETING),
+    SalesOrderStatus.DISPATCHED: ({"logistics"}, OWNER_GREETING),
+    SalesOrderStatus.OUT_FOR_DELIVERY: ({"logistics"}, OWNER_GREETING),
     # Accounts has two people; both can act, both are told.
-    SalesOrderStatus.INSTALLED: ({"accounts", "accounts2"}, "Dear Accounts,"),
+    SalesOrderStatus.INSTALLED: ({"accounts", "accounts2"}, OWNER_GREETING),
     # Nobody's desk: the salesperson's own.
-    SalesOrderStatus.DELIVERED: ({"am"}, "Dear Amit Verma,"),
-    SalesOrderStatus.COMPLETED: ({"am"}, "Dear Amit Verma,"),
-    SalesOrderStatus.ON_HOLD: ({"am"}, "Dear Amit Verma,"),
-    SalesOrderStatus.CANCELLED: ({"am"}, "Dear Amit Verma,"),
+    SalesOrderStatus.DELIVERED: ({"am"}, OWNER_GREETING),
+    SalesOrderStatus.COMPLETED: ({"am"}, OWNER_GREETING),
+    SalesOrderStatus.ON_HOLD: ({"am"}, OWNER_GREETING),
+    SalesOrderStatus.CANCELLED: ({"am"}, OWNER_GREETING),
 }
 
 
@@ -496,7 +500,7 @@ def fulfilment_fallbacks() -> None:
     with tapped() as tap:
         fulfilment_notice.announce_stage(world.order(SalesOrderStatus.ON_HOLD), world.db, previous="X")
         check("on hold, owner has no address: the nearest manager alone", world.keys_for_addresses(tap.addressed()) == {"zonal"}, str(tap.addressed()))
-        check("on hold, owner has no address: opens with the manager's name", "Dear Zoya Khan," in tap.last_mail()["text"])
+        check("on hold, owner has no address: the wording is unchanged, still the owner's name", OWNER_GREETING in tap.last_mail()["text"])
 
     # 5f. Owner and every manager short of the founder have no address: the next up the line, still alone.
     world = World(no_address=("am", "zonal", "avp", "ceo"))
