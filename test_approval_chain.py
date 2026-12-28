@@ -837,15 +837,32 @@ try:
                 f"got {done.status_code} {done.text[:140]}",
             )
 
-    # Dealer orders too: an Area Manager's marked-up dealer order climbs
-    # the whole line, not only to the founder.
-    dealer_marked = make_marked_order("Marked Up Dealer", "am_north_1", customer_type="Dealer")
-    sent = send_up(dealer_marked, 0, price_type="DP")
-    raised = (sent.json() or {}).get("data") if sent.status_code == 200 else None
-    if raised:
-        created_approvals.append(raised["id"])
-    got = [step["role"] for step in (raised or {}).get("steps", [])]
-    check("a marked-up dealer order climbs the whole line", got == ["AVP", "CEO", "Founder"], f"got {got}")
+    # Dealer orders are the founder's alone, marked up or not: the founder
+    # decides whether the business sells through the channel at all, so a
+    # line sold above its list price does not add the rungs below them.
+    for who, customer_type in [("am_north_1", "Dealer"), ("avp", "Dealer"), ("am_north_1", "Corporate")]:
+        dealer_marked = make_marked_order(f"Marked Up {customer_type}", who, customer_type=customer_type)
+        early = api("put", f"/orders/{dealer_marked['id']}/status", token[who], json={"status": "CONFIRMED"})
+        check(
+            f"{who}: a marked-up {customer_type.lower()} order cannot be confirmed unapproved",
+            early.status_code == 409,
+            f"got {early.status_code} {early.text[:140]}",
+        )
+        sent = send_up(dealer_marked, 0, who=who, price_type="DP")
+        raised = (sent.json() or {}).get("data") if sent.status_code == 200 else None
+        if raised:
+            created_approvals.append(raised["id"])
+        got = [step["role"] for step in (raised or {}).get("steps", [])]
+        check(
+            f"{who}: a marked-up {customer_type.lower()} order goes to the founder alone",
+            got == ["Founder"],
+            f"got {got}",
+        )
+        check(
+            f"{who}: and says why - it is the founder's call",
+            "founder's call" in ((raised or {}).get("reason") or ""),
+            str((raised or {}).get("reason")),
+        )
 
     # Walk the Area Manager's all the way up: AVP, CEO, then the founder.
     walk = make_marked_order("Marked Up Walk", "am_north_1")

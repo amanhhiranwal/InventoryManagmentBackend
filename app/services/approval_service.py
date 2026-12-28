@@ -396,7 +396,7 @@ class ApprovalService:
         # discount up to its own ceiling, and anything past that goes to
         # everyone above them, finishing with the founder. A line sold
         # above its list price goes to everyone above them whatever the
-        # discount.
+        # discount - except on a dealer order, which is the founder's alone.
         chain = ApprovalService.chain_for(
             price_type, discount_percent, requester, db, document_type,
             above_list_price=marked_up,
