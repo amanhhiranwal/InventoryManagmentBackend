@@ -8,44 +8,6 @@ from app.database.mongodb import sync_mongo_db
 from app.services.company_scope_service import CompanyScopeService
 
 
-def _clean_warranty_rates(raw) -> dict:
-    """{term name: {"mode": "PERCENT"|"AMOUNT", "rate": float}}, sanitised.
-
-    Whatever the form sends is reduced to the two things that decide a
-    price. A term with no rate is dropped rather than stored as zero: the
-    absence of a figure and a figure of nothing read the same on screen,
-    but only one of them means "not offered on this product".
-    """
-
-    if not isinstance(raw, dict):
-        return {}
-
-    cleaned: dict[str, dict] = {}
-
-    for name, entry in raw.items():
-        label = str(name or "").strip()
-
-        if not label or not isinstance(entry, dict):
-            continue
-
-        try:
-            rate = float(entry.get("rate") or 0)
-        except (TypeError, ValueError):
-            continue
-
-        if rate <= 0:
-            continue
-
-        mode = str(entry.get("mode") or "PERCENT").upper()
-
-        cleaned[label] = {
-            "mode": "AMOUNT" if mode == "AMOUNT" else "PERCENT",
-            "rate": rate,
-        }
-
-    return cleaned
-
-
 class InventoryService:
     """Products, filed under the company that stocks them.
 
@@ -223,24 +185,6 @@ class InventoryService:
                     status_code=400,
                     detail=f"{label} is required.",
                 )
-
-        # What extending the cover costs, per term, for this product. The
-        # lengths themselves are a master - everything is quoted on the same
-        # three - but the price of them is not: five years on a panel and
-        # five years on a camera are different undertakings, so the figure
-        # belongs on the product rather than beside the name.
-        # What cover costs is a commercial decision, not a stock one. The
-        # warehouse maintains products - counts, codes, case sizes - and a
-        # warranty rate sitting on the same form put the price of cover
-        # within reach of anyone who could correct a stock figure. Only a
-        # super admin, who holds Masters, may set it; for anyone else the
-        # field is simply not read.
-        if "warranty_rates" in attributes and (current_user or {}).get(
-            "is_super_admin"
-        ):
-            validated_attrs["warranty_rates"] = _clean_warranty_rates(
-                attributes.get("warranty_rates")
-            )
 
         # 3. Insert to collection
         owner_id = CompanyScopeService.resolve_owner(
@@ -768,25 +712,6 @@ class InventoryService:
                     status_code=400,
                     detail=f"{label} is required.",
                 )
-
-        # What extending the cover costs, per term, for this product. The
-        # lengths themselves are a master - everything is quoted on the same
-        # three - but the price of them is not: five years on a panel and
-        # five years on a camera are different undertakings, so the figure
-        # belongs on the product rather than beside the name.
-        # Only a super admin may move what cover costs - see create_item.
-        # Everyone else's save keeps whatever is already stored, rather than
-        # silently clearing it by sending a form that never had the figures.
-        if (current_user or {}).get("is_super_admin"):
-            if "warranty_rates" in attributes:
-                validated_attrs["warranty_rates"] = _clean_warranty_rates(
-                    attributes.get("warranty_rates")
-                )
-        else:
-            kept = (existing.get("attributes") or {}).get("warranty_rates")
-
-            if kept:
-                validated_attrs["warranty_rates"] = kept
 
         # Moving a product to another company is allowed, but only to one the
         # caller is in; leaving the field out keeps it where it is.

@@ -308,7 +308,6 @@ def _catalogue() -> dict[str, dict]:
                         "attributes.dtp_rate": 1,
                         "attributes.rate": 1,
                         "attributes.rate_per_unit": 1,
-                        "attributes.warranty_rates": 1,
                         "product_type_code": 1,
                     },
                 ).sort("_id", 1)
@@ -323,7 +322,6 @@ def _catalogue() -> dict[str, dict]:
                     "ecp": _as_float(
                         attributes.get("rate") or attributes.get("rate_per_unit")
                     ),
-                    "warranty_rates": attributes.get("warranty_rates") or {},
                     "type": str(row.get("product_type_code") or "").strip().upper(),
                 }
 
@@ -628,62 +626,6 @@ def rate_for_sku(sku: str, price_type: str | None = None) -> float | None:
     return entry.get("ecp", 0.0)
 
 
-def warranty_rates_by_sku() -> dict[str, dict]:
-    """What each product charges for each cover term, keyed by SKU.
-
-    Read from the same catalogue, under the same keys, as
-    ``warranty_uplift_for_sku``: a serial number, and the model number the
-    Add Product pickers use as a line's SKU. The sales screens add up the
-    cover in the browser from this map, so a SKU the server will charge
-    for has to be in it - a map keyed by serial alone left every picked
-    product out, and the screen showed a total without the cover that the
-    saved order then carried.
-    """
-
-    return {
-        sku: entry["warranty_rates"]
-        for sku, entry in _catalogue().items()
-        if sku and entry.get("warranty_rates")
-    }
-
-
-def warranty_uplift_for_sku(
-    sku: str, term_name: str | None, unit_price: float, quantity: float
-) -> float:
-    """What extending to this term costs on this product.
-
-    The lengths are a master, so every document offers the same three. What
-    they cost is not: five years on a panel and five years on a camera are
-    different undertakings, so the rate is held against the product and
-    read from the catalogue the same way the price is.
-
-    A product with no rate for the term adds nothing, which covers both a
-    term that is simply not offered on it and the standard cover that is
-    included in the price. It fails towards not charging rather than
-    charging at a figure nobody set.
-    """
-
-    entry = (
-        _catalogue()
-        .get(str(sku or "").upper(), {})
-        .get("warranty_rates", {})
-        .get(str(term_name or "").strip())
-    )
-
-    if not entry:
-        return 0.0
-
-    rate = _as_float(entry.get("rate"))
-
-    if rate <= 0:
-        return 0.0
-
-    if str(entry.get("mode") or "").upper() == "AMOUNT":
-        return rate * float(quantity or 0.0)
-
-    return float(unit_price or 0.0) * float(quantity or 0.0) * rate / 100.0
-
-
 def _items_to_json(items) -> list | None:
     """Lines as stored, with the two things every document needs settled.
 
@@ -888,23 +830,24 @@ def compute_order_totals(
         row["rate"] = price
         row["price"] = price
 
-        # Extended cover is sold on top of the line, at the rate the
-        # product holds for the chosen term - never at a figure the form
-        # sends.
+        # A product line is priced at its price and nothing more. The
+        # Warranty on it is a label: extended cover is sold as a line of its
+        # own, priced from the Warranty Terms master (see
+        # assert_warranty_lines). Products used to carry a rate per term as
+        # well, charged on top of the line, which charged for the same
+        # cover twice - so pricing an order drops any such figure an earlier
+        # save left on the line.
         #
-        # The proforma invoice passes neither a price type nor rates: it
-        # bills what the order agreed and must not re-price itself because
-        # somebody edited the product afterwards, so it keeps the figure
-        # already on the line. That figure was worked out by the order,
-        # server side, so it is ours rather than the browser's.
+        # The proforma invoice passes no price type: it bills what the
+        # order agreed and must not re-price itself, so it keeps the figure
+        # already on the line. An order priced before this changed carries
+        # one, and its proforma bills what that order's total includes.
         if price_type is None:
             warranty_uplift = _as_float(row.get("warranty_uplift"))
+            row["warranty_uplift"] = round(warranty_uplift, 2)
         else:
-            warranty_uplift = warranty_uplift_for_sku(
-                row.get("sku"), row.get("warranty_term"), price, quantity
-            )
-
-        row["warranty_uplift"] = round(warranty_uplift, 2)
+            row.pop("warranty_uplift", None)
+            warranty_uplift = 0.0
 
         line = quantity * price + warranty_uplift
 

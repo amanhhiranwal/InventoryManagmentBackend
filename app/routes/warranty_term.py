@@ -9,7 +9,6 @@ from app.schemas.warranty_term import (
     CreateWarrantyTermRequest,
     UpdateWarrantyTermRequest,
 )
-from app.services.sales_order_service import warranty_rates_by_sku
 from app.services.warranty_term_service import WarrantyTermService, ai_rate, save_ai_rate
 
 router = APIRouter(
@@ -62,33 +61,13 @@ def update_ai_rate(
     return {"success": True, "message": "AI price saved.", "data": {"price": save_ai_rate(db, request.price)}}
 
 
-@router.get("/rates")
-def get_warranty_rates(
-    db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
-):
-    """What each product charges for each term, keyed by SKU.
-
-    The sales screens work the running total out in the browser so a
-    salesperson sees the figure move as they pick. They cannot do that
-    without the rates, and the rates live on the product - so this hands
-    over the small map of them rather than the whole catalogue.
-
-    It is a statement of the price list, not a way to set it: the server
-    prices every saved document from the same source regardless of what
-    the browser believed.
-    """
-
-    return {"success": True, "data": warranty_rates_by_sku()}
-
-
 @router.post("/")
 def create_warranty_term(
     request: CreateWarrantyTermRequest,
     db: Session = Depends(get_db),
     current_user=Depends(require_super_admin),
 ):
-    """The lengths are company-wide; their price is set on each product."""
+    """The lengths are company-wide, and each carries one price per unit, set here."""
 
     term = WarrantyTermService.create(request, db)
 

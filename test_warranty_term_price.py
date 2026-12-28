@@ -161,9 +161,27 @@ try:
 
     print("\nThe dropdown on a product line is a label")
 
+    def order_total(term):
+        line = {"sku": "PANEL-65", "qty": 2, "rate": 65500, "tax_rate": 18}
+        if term:
+            line["warranty_term"] = term
+        return sos.compute_order_totals([line], price_type="ECP")["grand_total"]
+
+    def proposal_total(term):
+        line = {"sku": "PANEL-65", "quantity": 2, "unit_price": 65500}
+        if term:
+            line["warranty_term"] = term
+        return compute_totals([line], price_type="ECP")["total_payable"]
+
     check(
-        "a priced term picked in the dropdown adds nothing",
-        sos.warranty_uplift_for_sku("ANY-PRODUCT-SKU", TERM, 65500, 2) == 0,
+        "a priced term picked in the dropdown adds nothing to a sales order",
+        order_total(TERM) == order_total(None),
+        f"{order_total(TERM)} vs {order_total(None)}",
+    )
+    check(
+        "nor to a proposal",
+        proposal_total(TERM) == proposal_total(None),
+        f"{proposal_total(TERM)} vs {proposal_total(None)}",
     )
 
 finally:

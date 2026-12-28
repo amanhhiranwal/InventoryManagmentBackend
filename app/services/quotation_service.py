@@ -31,7 +31,6 @@ from app.services.sales_order_service import (
     assert_warranty_lines,
     rate_for_sku,
     settle_line_price,
-    warranty_uplift_for_sku,
 )
 from app.services.notification_service import NotificationService
 
@@ -186,21 +185,14 @@ def compute_totals(
         # document and the totals cannot disagree later.
         item["unit_price"] = unit_price
 
-        # Extended cover is sold on top of the line, at the rate Masters
-        # holds for the chosen term - never at a figure the form sends, for
-        # the same reason the unit price is not taken from it. The standard
-        # term is included in the price and adds nothing.
-        # What the cover costs is held against the product, not beside the
-        # term's name: five years on a panel and five years on a camera are
-        # different undertakings. Priced here from the catalogue, never from
-        # a figure the form sends.
-        warranty_uplift = warranty_uplift_for_sku(
-            item.get("sku"), item.get("warranty_term"), unit_price, quantity
-        )
+        # A product line is priced at its price and nothing more: the
+        # Warranty on it is a label, and extended cover is sold as a line of
+        # its own, priced from the Warranty Terms master. A cover figure an
+        # earlier save left on the line is dropped here, so the stored line
+        # and the total under it cannot disagree.
+        item.pop("warranty_uplift", None)
 
-        item["warranty_uplift"] = round(warranty_uplift, 2)
-
-        line_total = quantity * unit_price + warranty_uplift
+        line_total = quantity * unit_price
 
         subtotal += line_total
         discount_amount += line_total * discount_pct / 100.0
