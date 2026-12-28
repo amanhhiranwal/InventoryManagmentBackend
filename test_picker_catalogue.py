@@ -5,8 +5,11 @@ zonal head reading /inventory/items saw nothing, and their pickers were
 empty. /inventory/catalogue is what the pickers read instead:
 
   * a salesperson with no company on their profile gets the same products
-    as a super admin, one row per model, with stock and rates;
+    as a super admin, one row per model, with rates and no stock;
   * no serial numbers come with it;
+  * stock comes only to the CEO, the Founder and a super admin, and only
+    when they ask for the sales order page (purpose=order) - never to an
+    Area Manager, a Zonal Head, an AVP or the desks, whatever they ask for;
   * an issued unit is not counted;
   * the Inventory page's own list stays narrowed to their companies;
   * signed out, nothing.
@@ -35,6 +38,7 @@ def check(name, condition, detail=""):
 try:
     admin = login(ADMIN_EMAIL, ADMIN_PASSWORD)
     zonal = login("zh.north@mailinator.com", TEAM_PASSWORD)
+    sales_order_page = {"params": {"purpose": "order"}}
 
     from sqlalchemy import text
 
@@ -71,9 +75,10 @@ try:
         len({str(p["model_number"]).lower() for p in products}) == len(products),
     )
     check(
-        "each with its stock and rates, and no serial numbers",
+        "each with its rates, and no stock and no serial numbers",
         all(
-            {"name", "model_number", "rate", "dtp_rate", "instock", "hsn_code"} <= set(p)
+            {"name", "model_number", "rate", "dtp_rate", "hsn_code"} <= set(p)
+            and "instock" not in p
             and "serial_numbers" not in p and "serial_number" not in p
             for p in products
         ),
@@ -87,10 +92,11 @@ try:
         float((d.get("attributes") or {}).get("instock") or 0)
         for d in items.find({"issued": {"$ne": True}})
     )
+    counted = api("get", "/inventory/catalogue", admin, **sales_order_page).json().get("data") or []
     check(
         "issued units are not counted",
-        abs(sum(float(p["instock"]) for p in products) - on_shelf) < 0.001,
-        f"{sum(float(p['instock']) for p in products)} vs {on_shelf}",
+        abs(sum(float(p["instock"]) for p in counted) - on_shelf) < 0.001,
+        f"{sum(float(p['instock']) for p in counted)} vs {on_shelf}",
     )
 
     # A product loaded with its Model Number left blank is still offered,
@@ -105,7 +111,12 @@ try:
         offered = api("get", "/inventory/catalogue", zonal).json().get("data") or []
         check(
             "a product with a blank model number is offered under its name",
-            any(p["name"] == blank_name and float(p["instock"]) == 2 for p in offered),
+            any(p["name"] == blank_name for p in offered),
+        )
+        shown = api("get", "/inventory/catalogue", admin, **sales_order_page).json().get("data") or []
+        check(
+            "and a super admin on the sales order page is told what is on the shelf for it",
+            any(p["name"] == blank_name and float(p["instock"]) == 2 for p in shown),
         )
     finally:
         items.delete_one({"_id": added})
@@ -134,6 +145,54 @@ try:
 
     signed_out = api("get", "/inventory/catalogue", None)
     check("signed out, nothing", signed_out.status_code in (401, 403), str(signed_out.status_code))
+
+    print("\nStock: the CEO, the Founder and a super admin, on the sales order page only")
+
+    logins = {
+        "ceo": login("ceo@mailinator.com", TEAM_PASSWORD),
+        "founder": login("founder@mailinator.com", TEAM_PASSWORD),
+        "admin": admin,
+    }
+    never = {
+        "area manager": login("am.north.1@mailinator.com", TEAM_PASSWORD),
+        "zonal head": zonal,
+        "avp": login("avp@mailinator.com", TEAM_PASSWORD),
+        "inventory desk": inventory_desk,
+    }
+    every_model = [p["model_number"] for p in every]
+
+    def leaks(response) -> bool:
+        return "instock" in response.text or "stock_visible\": true" in response.text.replace(" ", "")
+
+    for who, token in {**logins, **never}.items():
+        plain = api("get", "/inventory/catalogue", token)
+        check(f"{who}: the opportunity and proposal pickers get no stock",
+              plain.status_code == 200 and not leaks(plain) and plain.json().get("stock_visible") is False,
+              plain.text[:160])
+        check(f"{who}: and every product, so any can be picked",
+              [p["model_number"] for p in plain.json().get("data") or []] == every_model)
+
+    for who, token in never.items():
+        asked = api("get", "/inventory/catalogue", token, **sales_order_page)
+        check(f"{who}: asking for the sales order page directly still gets no stock",
+              asked.status_code == 200 and not leaks(asked) and asked.json().get("stock_visible") is False,
+              asked.text[:160])
+        check(f"{who}: ... and every product",
+              [p["model_number"] for p in asked.json().get("data") or []] == every_model)
+
+    for who, token in logins.items():
+        asked = api("get", "/inventory/catalogue", token, **sales_order_page)
+        data = asked.json().get("data") or []
+        check(f"{who}: the sales order page gets stock",
+              asked.status_code == 200 and asked.json().get("stock_visible") is True
+              and data and all("instock" in p for p in data), asked.text[:160])
+        check(f"{who}: and it is the shelf's stock",
+              abs(sum(float(p["instock"]) for p in data) - on_shelf) < 0.001)
+
+    for who, token in {**logins, **never}.items():
+        odd = api("get", "/inventory/catalogue", token, params={"purpose": "everything"})
+        check(f"{who}: a purpose it does not know is refused, not guessed at",
+              odd.status_code == 422 and "instock" not in odd.text, f"{odd.status_code} {odd.text[:100]}")
 
 except Exception as exc:  # noqa: BLE001 - the report below still has to print
     failed.append(f"the run stopped - {exc}")

@@ -10,8 +10,16 @@ An internal document. Unlike the proforma invoice it states the discount
 and the ORC, because those are exactly what the approvers are approving.
 It carries no Approve or Reject: a file travels further than the inbox it
 was sent to, and a decision is made in the email or in the CRM.
+
+The copy that goes to the CEO and the Founder - and the one a super admin
+downloads - also says how many of each product the shelf holds, beside the
+quantity ordered. Nobody else's copy does: the AVP, Accounts, the
+coordinator and the person who raised the order are never sent stock. The
+caller decides (``include_stock``) from the step or the person; the
+default is without.
 """
 
+import logging
 from io import BytesIO
 from xml.sax.saxutils import escape
 
@@ -30,6 +38,8 @@ from reportlab.platypus import (
 
 from app.core.timezone import now_ist, to_ist
 from app.services.email_templates import _money
+
+logger = logging.getLogger(__name__)
 
 #: The roles that may download a sales order, besides a super admin. The
 #: AVP is only the raiser's own - an AVP from another region has no
@@ -120,6 +130,30 @@ def _rs(value) -> str:
     return f"{'-' if amount < 0 else ''}Rs.{_money(abs(amount))[:-3]}"
 
 
+def _stock_cell(item: dict, qty: float, on_shelf: dict[str, float] | None, style):
+    """The In Stock cell of one line.
+
+    A line with no product behind it - a warranty term, the AI add-on, a
+    line typed by hand - has no shelf, and says "-". Short of the quantity
+    ordered, it says by how many.
+    """
+
+    if on_shelf is None:
+        return _p("n/a", style)
+
+    sku = str(item.get("sku") or item.get("model") or "").strip().lower()
+
+    if sku not in on_shelf:
+        return _p("-", style)
+
+    held = on_shelf[sku]
+
+    if held >= qty:
+        return _p(f"{held:g}", style)
+
+    return [_p(f"{held:g}", style), _p(f"short by {qty - held:g}", _style("short", 7, ROSE))]
+
+
 class SalesOrderPDFService:
     """The order laid out as the New Sales Order page is - its sections,
     its labels and its totals - read-only, headed Sales Order, and without
@@ -132,7 +166,7 @@ class SalesOrderPDFService:
         return f"Sales_Order_{reference}.pdf"
 
     @staticmethod
-    def render(order, db=None) -> bytes:
+    def render(order, db=None, include_stock: bool = False) -> bytes:
         reference = order.order_number or f"SO-{order.id}"
 
         label = _style("label", 8.5, SLATE_500)
@@ -306,8 +340,28 @@ class SalesOrderPDFService:
         th_r = _style("thr", 7.5, SLATE_500, align="right")
         td = _style("td", 8, SLATE_900)
         td_r = _style("tdr", 8, SLATE_900, align="right")
-        rows = [[_p(h, th if i < 7 else th_r) for i, h in enumerate(
-            ("Product", "Model / Variant", "HSN / SAC", "Qty", "Discount", "Tax", "Warranty", "Unit Price", "Selling Price"))]]
+        headers = ["Product", "Model / Variant", "HSN / SAC", "Qty"]
+
+        if include_stock:
+            headers.append("In Stock")
+
+        headers += ["Discount", "Tax", "Warranty", "Unit Price", "Selling Price"]
+        rows = [[_p(h, th_r if h in ("Unit Price", "Selling Price") else th) for h in headers]]
+
+        # What the shelf holds right now, read once for the whole order. A
+        # failed read is said on the page rather than drawn as an empty
+        # shelf: "-" would read as nothing in stock.
+        on_shelf: dict[str, float] | None = {}
+        stock_unread = False
+
+        if include_stock:
+            try:
+                from app.services.inventory_service import InventoryService
+
+                on_shelf = InventoryService.instock_by_sku()
+            except Exception:  # noqa: BLE001 - the order still goes; the page says stock was not read
+                logger.exception("Could not read stock for sales order %s", reference)
+                on_shelf, stock_unread = None, True
 
         for item in order.items or []:
             qty = _number(item.get("qty") or item.get("quantity_case"))
@@ -316,23 +370,37 @@ class SalesOrderPDFService:
             product = [Paragraph(f"<b>{escape(str(item.get('product') or item.get('item') or '-'))}</b>", td)]
             if item.get("sku"):
                 product.append(_p(f"SKU: {item['sku']}", small))
-            rows.append([
+            cells = [
                 product,
                 _p(item.get("model") or item.get("description") or "-", td),
                 _p(item.get("hsn") or "-", td),
                 _p(f"{qty:g}", td),
+            ]
+
+            if include_stock:
+                cells.append(_stock_cell(item, qty, on_shelf, td))
+
+            cells += [
                 _p(f"{round(discount, 2):g} %", td),
                 _p(f"{_number(item.get('tax_rate')):g} %", td),
                 _p(item.get("warranty_term") or "-", td),
                 _p(_rs(rate), td_r),
                 _p(_rs(rate * (1 - discount / 100)), td_r),
-            ])
+            ]
+            rows.append(cells)
 
         if len(rows) == 1:
-            rows.append([_p("No products added.", td)] + [""] * 8)
+            rows.append([_p("No products added.", td)] + [""] * (len(headers) - 1))
 
-        fixed = [32 * mm, 34 * mm, 18 * mm, 10 * mm, 16 * mm, 12 * mm, 18 * mm, 0, 23 * mm]
-        fixed[7] = inner - sum(fixed)
+        # The unit price column takes what the others leave. With the extra
+        # In Stock column the text columns give up a little to make room.
+        if include_stock:
+            fixed = [29 * mm, 28 * mm, 16 * mm, 9 * mm, 15 * mm, 14 * mm, 10 * mm, 17 * mm, 0, 21 * mm]
+        else:
+            fixed = [32 * mm, 34 * mm, 18 * mm, 10 * mm, 16 * mm, 12 * mm, 18 * mm, 0, 23 * mm]
+
+        price_column = len(fixed) - 2
+        fixed[price_column] = inner - sum(fixed)
         items = Table(rows, colWidths=fixed, repeatRows=1, hAlign="LEFT")
         items.setStyle(TableStyle([
             ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor(SLATE_200)),
@@ -403,8 +471,18 @@ class SalesOrderPDFService:
         money_column = [totals_table, Spacer(1, 3 * mm), revenue, Spacer(1, 3 * mm), after]
         # Each block is its own table, so a page can break between lines
         # instead of pushing the whole column on and leaving a gap.
-        story += heading("Products & Order Items") + [
-            items,
+        story += heading("Products & Order Items") + [items]
+
+        if include_stock:
+            story.append(Spacer(1, 1.5 * mm))
+            story.append(_p(
+                "Stock could not be read when this was drawn - open the order in the CRM."
+                if stock_unread
+                else "In Stock is what the shelf held when this was drawn; short means fewer than ordered.",
+                small,
+            ))
+
+        story += [
             Spacer(1, 4 * mm),
             *money_column,
             Spacer(1, 6 * mm),
@@ -451,8 +529,12 @@ class SalesOrderPDFService:
         return buffer.getvalue()
 
 
-def sales_order_attachment(order_id: int, db) -> list[dict] | None:
-    """The order as an email attachment, or None when there is no order."""
+def sales_order_attachment(order_id: int, db, include_stock: bool = False) -> list[dict] | None:
+    """The order as an email attachment, or None when there is no order.
+
+    Without stock unless the caller says so: only the mail that asks the
+    CEO or the Founder to decide carries it.
+    """
 
     from app.models.sales_order import SalesOrder
 
@@ -463,6 +545,6 @@ def sales_order_attachment(order_id: int, db) -> list[dict] | None:
 
     return [{
         "filename": SalesOrderPDFService.filename(order),
-        "content": SalesOrderPDFService.render(order, db),
+        "content": SalesOrderPDFService.render(order, db, include_stock=include_stock),
         "mime_type": "application/pdf",
     }]

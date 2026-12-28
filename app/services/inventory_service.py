@@ -257,13 +257,18 @@ class InventoryService:
     }
 
     @classmethod
-    def picker_catalogue(cls) -> list[dict]:
+    def picker_catalogue(cls, include_stock: bool = False) -> list[dict]:
         """Every product on the shelf, one row per model, for the Add Product pickers.
 
         Not scoped to the caller's companies: a salesperson quotes whatever
         the business holds, whichever company it is filed under, and most
         profiles carry no company at all. No serial numbers either - a
-        picker needs the model, its rates and how many there are.
+        picker needs the model and its rates.
+
+        How many there are comes only when asked for (``include_stock``),
+        and is left out of the row altogether otherwise - a zero there
+        would say the shelf is empty. Who may be asked is decided by
+        stock_visibility_service, not here.
         """
 
         def text(field: str) -> dict:
@@ -306,8 +311,13 @@ class InventoryService:
         # means the same record for both.
         pipeline.insert(1, {"$sort": {"_id": 1}})
 
-        return [
-            {
+        products = []
+
+        for row in cls.items_col.aggregate(pipeline):
+            if not row["_id"]:
+                continue
+
+            product = {
                 "name": row.get("name") or "",
                 "model_number": row.get("model_number") or "",
                 "product_type_code": row.get("product_type_code") or "",
@@ -315,11 +325,28 @@ class InventoryService:
                 "rate": row.get("rate") or row.get("rate_per_unit") or 0,
                 "dtp_rate": row.get("dtp_rate") or 0,
                 "hsn_code": row.get("hsn_code") or "",
-                "instock": row.get("instock") or 0,
             }
-            for row in cls.items_col.aggregate(pipeline)
-            if row["_id"]
-        ]
+
+            if include_stock:
+                product["instock"] = row.get("instock") or 0
+
+            products.append(product)
+
+        return products
+
+    @classmethod
+    def instock_by_sku(cls) -> dict[str, float]:
+        """Units on the shelf now, by a line's SKU (lower-cased).
+
+        A line's SKU is its model number, or its name where the product has
+        no model - the same key the picker groups by - so this agrees with
+        what the sales order page shows the CEO and the Founder.
+        """
+
+        return {
+            (row["model_number"].strip() or row["name"].strip()).lower(): float(row["instock"])
+            for row in cls.picker_catalogue(include_stock=True)
+        }
 
     @classmethod
     def _scope(cls, search, company_id, current_user, db) -> dict:

@@ -1366,6 +1366,9 @@ class ApprovalService:
         to the next approver - so each approver has the whole order in
         hand. The decision notices go without it. A PDF that cannot be
         drawn leaves the mail as it was.
+
+        The copy asked of the CEO or of the Founder also says what the shelf
+        holds; every other step's copy goes without stock.
         """
 
         if approval.document_type != ApprovalDocument.SALES_ORDER:
@@ -1376,8 +1379,13 @@ class ApprovalService:
 
         try:
             from app.services.sales_order_pdf_service import sales_order_attachment
+            from app.services.stock_visibility_service import approval_step_sees_stock
 
-            return sales_order_attachment(approval.document_id, db)
+            return sales_order_attachment(
+                approval.document_id,
+                db,
+                include_stock=approval_step_sees_stock(approval),
+            )
         except Exception:  # noqa: BLE001 - the mail still goes without it
             logger.exception("Could not attach the sales order to approval %s", approval.id)
             return None
