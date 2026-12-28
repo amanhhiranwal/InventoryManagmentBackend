@@ -436,8 +436,13 @@ try:
         str(data(refused).get("errors")),
     )
 
-    print("\n4c. What cover costs, a column per term")
+    print("\n4c. A sheet from before still loads, and no longer prices cover on the product")
 
+    # What a warranty costs is the Warranty Terms master's: it is sold as a
+    # line of its own at the master's price. A product used to carry a rate
+    # per term as well, filled in from a pair of columns per term on this
+    # sheet. A sheet saved with those columns must still load - they are
+    # ignored - but nothing is stored from them.
     terms = rows(api("get", "/warranty-terms", admin))
     term_name = str((terms[0] or {}).get("name") or "") if terms else ""
 
@@ -467,7 +472,7 @@ try:
         covered = upload(admin, with_cover, "products.xlsx", commit=True)
 
         check(
-            "the sheet loads with its warranty columns",
+            "a sheet still carrying the warranty rate columns loads",
             covered.status_code == 200 and data(covered).get("created") == 1,
             str(body(covered)),
         )
@@ -475,15 +480,11 @@ try:
         saved = rows(api("get", f"/inventory/items?grouped=false&search=BULK-{TAG}-W1", admin))
         made += [row["_id"] for row in saved]
 
-        priced = ((saved[0].get("attributes") if saved else {}) or {}).get(
-            "warranty_rates"
-        ) or {}
-
         check(
-            f"{term_name} is priced on the product",
-            priced.get(term_name, {}).get("rate") == 7.5
-            and priced.get(term_name, {}).get("mode") == "PERCENT",
-            str(priced),
+            "and no rate is stored on the product from them",
+            bool(saved)
+            and "warranty_rates" not in ((saved[0].get("attributes") or {})),
+            str((saved[0].get("attributes") if saved else None)),
         )
 
     print("\n4d. A product with no model or specification cannot be loaded")

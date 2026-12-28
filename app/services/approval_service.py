@@ -351,6 +351,17 @@ class ApprovalService:
             if order is not None:
                 assert_ready_to_send(order)
 
+                # The order value and discount an approver is shown are the
+                # order's own, as the server priced it - not what the form
+                # added up. The form can only add up what it can see, and a
+                # figure it left out (extended cover) made the approval say
+                # one value while the order it was about said another.
+                if order.grand_total is not None:
+                    document_value = order.grand_total
+
+                if order.discount_amount is not None:
+                    discount_amount = order.discount_amount
+
         # Which price list this is written against follows from who is
         # buying, so it is read off the document rather than taken from
         # the form. It used to be a dropdown beside the discount, which let
@@ -385,7 +396,7 @@ class ApprovalService:
         # discount up to its own ceiling, and anything past that goes to
         # everyone above them, finishing with the founder. A line sold
         # above its list price goes to everyone above them whatever the
-        # discount.
+        # discount - except on a dealer order, which is the founder's alone.
         chain = ApprovalService.chain_for(
             price_type, discount_percent, requester, db, document_type,
             above_list_price=marked_up,

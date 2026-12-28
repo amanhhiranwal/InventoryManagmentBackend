@@ -10,9 +10,9 @@ from app.schemas.warranty_term import (
     UpdateWarrantyTermRequest,
 )
 
-#: The lengths every document offers. What each costs is set per product,
-#: on the product record, because five years on a panel and five years on
-#: a camera are different undertakings.
+#: The lengths every document offers. What each costs is its price per unit
+#: here in Masters, set once the term exists; it is sold as a line of its
+#: own, and the Warranty on a product line is only a label.
 DEFAULT_WARRANTY_TERMS = [
     {
         "name": "3 Years",
@@ -24,13 +24,13 @@ DEFAULT_WARRANTY_TERMS = [
         "name": "4 Years",
         "years": 4,
         "is_default": False,
-        "description": "One extra year. Priced on each product.",
+        "description": "One extra year.",
     },
     {
         "name": "5 Years",
         "years": 5,
         "is_default": False,
-        "description": "Two extra years. Priced on each product.",
+        "description": "Two extra years.",
     },
 ]
 

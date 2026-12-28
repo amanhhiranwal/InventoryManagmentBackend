@@ -36,8 +36,9 @@ class PriceType:
     #: End Customer Price - what a customer is quoted, and what a discount
     #: comes off.
     ECP = "ECP"
-    #: Dealer Transfer Price. A fixed figure, not a negotiation: nobody
-    #: below the CEO may discount it, and the CEO signs the price itself.
+    #: Dealer Transfer Price. A fixed figure, not a negotiation: selling
+    #: through the channel is the founder's call, so every order written
+    #: against it goes to the founder alone.
     DP = "DP"
 
     ALL = [ECP, DP]
@@ -178,8 +179,11 @@ def chain_for_raiser(
     leaving the floor is seen by the line above it on the way up.
 
     Dealer price is the separate question it always was. Selling through
-    the channel is the founder's call, so a dealer order goes to them -
-    unless they raised it themselves, or a super admin did.
+    the channel is the founder's call, so a dealer order goes to them
+    alone - discounted, undiscounted or marked up - unless they raised it
+    themselves, or a super admin did. "Dealer" here is every customer type
+    but an End Customer: distributor, OEM and corporate are bought through
+    at the transfer price too.
 
     A super admin stands outside the sales line entirely and needs
     nobody; they are the people who set the bands.
@@ -188,7 +192,8 @@ def chain_for_raiser(
     a marked-up line takes no discount at all. It goes to everyone above
     the raiser: an Area Manager's or Zonal Head's order to the AVP, the
     CEO and the founder; an AVP's to the CEO and the founder; a CEO's to
-    the founder. This holds on dealer orders too.
+    the founder. That is for an end customer's order: a dealer order is
+    the founder's alone, as above.
     """
 
     from app.models.approval import ApprovalDocument
@@ -201,6 +206,13 @@ def chain_for_raiser(
 
     if is_super_admin:
         return []
+
+    # Dealer price is asked before anything about the lines. Whether the
+    # business sells through the channel at all is the founder's call, so
+    # it is theirs alone - a line sold above its list price on a dealer
+    # order does not add the rungs below them.
+    if price_type == PriceType.DP:
+        return [] if FOUNDER in held else [FOUNDER]
 
     ladder = [role for _, role in bands(db)]
 
@@ -218,9 +230,6 @@ def chain_for_raiser(
         above = ladder[standing + 1:]
 
         return above if FOUNDER in above else above + [FOUNDER]
-
-    if price_type == PriceType.DP:
-        return [] if FOUNDER in held else [FOUNDER]
 
     discount = max(0.0, float(discount_percent or 0))
 
@@ -331,6 +340,20 @@ def describe_chain(
     if chain is None:
         chain = approval_chain(price_type, discount, db, document_type)
 
+    # The reason follows the chain: dealer price is settled before the lines
+    # are looked at, so it is the reason whether or not a line is marked up.
+    # The one exception is a chain raised before that, which still has
+    # rungs below the founder on it and is described as the marked-up
+    # order it was.
+    if price_type == PriceType.DP and (
+        not above_list_price or set(chain) <= {FOUNDER}
+    ):
+        return (
+            "Dealer orders are the founder's call, whatever the discount."
+            if chain
+            else "Dealer price is yours to set, so this needs no approval."
+        )
+
     if above_list_price:
         if not chain:
             return "A line is sold above its list price, and nobody is above you to approve it."
@@ -343,13 +366,6 @@ def describe_chain(
         return (
             "A line is sold above its list price, so it goes to the "
             f"{', then the '.join(senior)}, and then the {FOUNDER} commits the order."
-        )
-
-    if price_type == PriceType.DP:
-        return (
-            "Dealer orders are the founder's call, whatever the discount."
-            if chain
-            else "Dealer price is yours to set, so this needs no approval."
         )
 
     whose = f"{raiser}'s own authority" if raiser else "your own authority"

@@ -234,9 +234,6 @@ class Draft:
             "instock": self.attributes.get("instock", 0),
             "case_size": self.attributes.get("case_size", 1),
             "hsn_code": self.attributes.get("hsn_code", ""),
-            # So the screen can say "5 Years at 10%" before anything is
-            # saved, rather than after somebody opens the product.
-            "warranty_rates": self.attributes.get("warranty_rates") or {},
         }
 
 
@@ -324,22 +321,16 @@ def _rows_from_csv(content: bytes) -> list[list[str]]:
     return [[_cell(cell) for cell in row] for row in csv.reader(io.StringIO(text))]
 
 
-def _find_header(rows: list[list[str]]) -> tuple[int, dict[int, str], dict[int, str]]:
-    """Which row is the headings, which column is which field, and the rest.
+def _find_header(rows: list[list[str]]) -> tuple[int, dict[int, str]]:
+    """Which row is the headings, and which column is which field.
 
     Looked for rather than assumed, because the template carries a title
     and a note above the headings, and a sheet that has been edited has
-    them somewhere else again.
-
-    The columns that are not one of ours come back too, under their own
-    headings. The warranty rates are read from those: what cover costs is
-    a column per term, and the terms are a master, so they cannot be
-    written down here.
+    them somewhere else again. A column that is not one of ours is ignored.
     """
 
     for index, row in enumerate(rows[:25]):
         mapping: dict[int, str] = {}
-        extra: dict[int, str] = {}
 
         for position, heading in enumerate(row):
             label = str(heading or "").strip()
@@ -353,11 +344,9 @@ def _find_header(rows: list[list[str]]) -> tuple[int, dict[int, str], dict[int, 
             # read off the second one.
             if key and key not in mapping.values():
                 mapping[position] = key
-            elif not key:
-                extra[position] = label
 
         if "name" in mapping.values():
-            return index, mapping, extra
+            return index, mapping
 
     raise HTTPException(
         status_code=400,
@@ -392,7 +381,7 @@ def read_sheet(content: bytes, filename: str) -> list[dict]:
             detail="Upload an Excel (.xlsx) or CSV (.csv) file.",
         )
 
-    header_index, mapping, extra = _find_header(rows)
+    header_index, mapping = _find_header(rows)
 
     read: list[dict] = []
 
@@ -408,85 +397,10 @@ def read_sheet(content: bytes, filename: str) -> list[dict]:
             continue
 
         values["_row"] = header_index + offset + 2  # 1-based, as Excel shows it
-        values["_extra"] = {
-            heading: (row[position] if position < len(row) else "")
-            for position, heading in extra.items()
-        }
 
         read.append(values)
 
     return read
-
-
-def _singular(text: str) -> str:
-    """"4 years" and "4 year" are the same length of cover."""
-
-    return " ".join(
-        word[:-1] if len(word) > 2 and word.endswith("s") else word
-        for word in text.split()
-    )
-
-
-def _warranty_from(extra: dict, terms: list[str], row: int) -> tuple[dict, list[str]]:
-    """What this row says cover costs, per term.
-
-    The terms are a master - "3 Years", "4 Years", "5 Years" - so the
-    columns cannot be written down here: they are matched by name against
-    whatever Masters holds, "4 Year Warranty Rate" beside "4 Year Rate
-    Mode". A term with no figure is simply not offered on this product,
-    which is a different thing from being offered at nothing.
-    """
-
-    by_term = {_singular(_normalise(t)): t for t in terms}
-
-    rates: dict[str, str] = {}
-    modes: dict[str, str] = {}
-    problems: list[str] = []
-
-    for heading, value in extra.items():
-        flat = _normalise(heading)
-
-        for suffix, bucket in (("warranty rate", rates), ("rate mode", modes)):
-            if not flat.endswith(suffix):
-                continue
-
-            prefix = _singular(flat[: -len(suffix)].strip())
-
-            if prefix in by_term:
-                bucket[by_term[prefix]] = str(value or "").strip()
-
-            break
-
-    cover: dict[str, dict] = {}
-
-    for term, raw in rates.items():
-        if not raw:
-            continue
-
-        figure, problem = _number(raw, f"{term} warranty rate", row, 0)
-
-        if problem:
-            problems.append(problem)
-            continue
-
-        if not figure:
-            continue
-
-        # "%" survives nothing that strips punctuation, so the mode is read
-        # off the cell as it was typed. Percent unless it plainly says
-        # money - which is the way most of them are quoted.
-        said = str(modes.get(term, "")).strip().lower()
-
-        money = any(
-            token in said for token in ("₹", "rs", "inr", "amount", "flat", "fixed")
-        )
-
-        cover[term] = {
-            "mode": "AMOUNT" if money else "PERCENT",
-            "rate": figure,
-        }
-
-    return cover, problems
 
 
 def _uncalculated(row: int, label: str) -> str:
@@ -666,16 +580,6 @@ def plan(
 
     stores = _stores_by_company(current_user, db)
 
-    # What cover costs is a commercial figure that happens to live on the
-    # product record, so only a super admin may set it - the same rule the
-    # form follows. For anyone else the columns are simply not read.
-    terms: list[str] = []
-
-    if (current_user or {}).get("is_super_admin"):
-        from app.models.warranty_term import WarrantyTerm
-
-        terms = [str(t.name) for t in db.query(WarrantyTerm).all() if t.name]
-
     errors: list[str] = []
     drafts: list[Draft] = []
 
@@ -798,12 +702,6 @@ def plan(
             except HTTPException as refused:
                 errors.append(f"Row {row}: {refused.detail}")
 
-        cover, cover_problems = _warranty_from(
-            values.get("_extra") or {}, terms, row
-        )
-
-        errors.extend(cover_problems)
-
         store, problem = _store_for_row(
             str(values.get("warehouse", "")).strip(),
             company_id,
@@ -853,7 +751,6 @@ def plan(
                         "instock": instock,
                         "stock": instock,
                         "case_size": case_size,
-                        **({"warranty_rates": cover} if cover else {}),
                     },
                 )
             )
@@ -919,7 +816,6 @@ def plan(
                         "instock": each,
                         "stock": each,
                         "case_size": case_size,
-                        **({"warranty_rates": cover} if cover else {}),
                     },
                 )
             )
@@ -1129,23 +1025,6 @@ def template_workbook(db: Session, current_user: dict) -> bytes:
         column["header"] + (" *" if column["required"] else "")
         for column in COLUMNS
     ]
-
-    # A pair of columns per warranty term, because the terms are a master
-    # and what each costs belongs on the product. Only on a super admin's
-    # template: nobody else's upload reads them.
-    cover_headers: list[str] = []
-
-    if (current_user or {}).get("is_super_admin"):
-        from app.models.warranty_term import WarrantyTerm
-
-        for term in db.query(WarrantyTerm).all():
-            if term.name:
-                cover_headers += [
-                    f"{term.name} Warranty Rate",
-                    f"{term.name} Rate Mode",
-                ]
-
-    headers += cover_headers
 
     products.append(headers)
 
