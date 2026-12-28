@@ -351,6 +351,17 @@ class ApprovalService:
             if order is not None:
                 assert_ready_to_send(order)
 
+                # The order value and discount an approver is shown are the
+                # order's own, as the server priced it - not what the form
+                # added up. The form can only add up what it can see, and a
+                # figure it left out (extended cover) made the approval say
+                # one value while the order it was about said another.
+                if order.grand_total is not None:
+                    document_value = order.grand_total
+
+                if order.discount_amount is not None:
+                    discount_amount = order.discount_amount
+
         # Which price list this is written against follows from who is
         # buying, so it is read off the document rather than taken from
         # the form. It used to be a dropdown beside the discount, which let

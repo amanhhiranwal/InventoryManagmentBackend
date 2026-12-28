@@ -628,6 +628,25 @@ def rate_for_sku(sku: str, price_type: str | None = None) -> float | None:
     return entry.get("ecp", 0.0)
 
 
+def warranty_rates_by_sku() -> dict[str, dict]:
+    """What each product charges for each cover term, keyed by SKU.
+
+    Read from the same catalogue, under the same keys, as
+    ``warranty_uplift_for_sku``: a serial number, and the model number the
+    Add Product pickers use as a line's SKU. The sales screens add up the
+    cover in the browser from this map, so a SKU the server will charge
+    for has to be in it - a map keyed by serial alone left every picked
+    product out, and the screen showed a total without the cover that the
+    saved order then carried.
+    """
+
+    return {
+        sku: entry["warranty_rates"]
+        for sku, entry in _catalogue().items()
+        if sku and entry.get("warranty_rates")
+    }
+
+
 def warranty_uplift_for_sku(
     sku: str, term_name: str | None, unit_price: float, quantity: float
 ) -> float:

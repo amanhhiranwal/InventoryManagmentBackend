@@ -9,6 +9,7 @@ from app.schemas.warranty_term import (
     CreateWarrantyTermRequest,
     UpdateWarrantyTermRequest,
 )
+from app.services.sales_order_service import warranty_rates_by_sku
 from app.services.warranty_term_service import WarrantyTermService, ai_rate, save_ai_rate
 
 router = APIRouter(
@@ -78,25 +79,7 @@ def get_warranty_rates(
     the browser believed.
     """
 
-    try:
-        from app.database.mongodb import sync_mongo_db
-
-        rows = sync_mongo_db["inventory_items"].find(
-            {"attributes.warranty_rates": {"$exists": True, "$ne": {}}},
-            {"serial_number": 1, "attributes.warranty_rates": 1},
-        )
-
-        rates = {
-            str(row.get("serial_number") or "").upper(): (
-                row.get("attributes") or {}
-            ).get("warranty_rates")
-            or {}
-            for row in rows
-        }
-    except Exception:  # noqa: BLE001 - the screen works without it
-        rates = {}
-
-    return {"success": True, "data": {k: v for k, v in rates.items() if k and v}}
+    return {"success": True, "data": warranty_rates_by_sku()}
 
 
 @router.post("/")
