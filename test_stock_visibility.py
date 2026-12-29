@@ -427,7 +427,8 @@ def the_approval_asks() -> None:
         ApprovalService._announce(approval, gap.db, event="raised")
         ask = tap.mails[-1]
         check("AVP has no address: the ask goes to the super admin", gap.keys_for_addresses(ask["to"]) == {"admin"}, str(ask["to"]))
-        check("... but it is the AVP's step, so it carries no stock - whoever reads it", "In Stock" not in (attached(ask) or "x"))
+        check("... but it is the AVP's step, so it carries no stock - whoever reads it",
+              attached(ask) is not None and "In Stock" not in attached(ask))
 
     # A dealer order is the Founder's alone.
     dealer = World()

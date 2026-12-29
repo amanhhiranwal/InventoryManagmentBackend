@@ -1,4 +1,5 @@
 import time
+from datetime import datetime
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -711,6 +712,48 @@ def _opportunity_from_quotation(quotation_id: str | None, db: Session) -> int | 
     )
 
     return quotation.opportunity_id if quotation else None
+
+
+#: What an approval is given for. A change to any of these while the approval
+#: is live - the order waiting on its approvers, or approved and not yet
+#: taken up by the business coordinator - sends it back to Draft. Not the
+#: remarks, the attachments or who the order is assigned to: a note, an
+#: annexure or a change of salesperson is not a change to what was agreed.
+#: Once a desk has the order (the advance accepted, goods allocated, on the
+#: road) correcting a field is allowed as it always was; the lines and the
+#: charges, handled beside it where the figures are worked out again, still
+#: send it back at any stage, as they always did.
+APPROVAL_LIVE = (SalesOrderStatus.PENDING_APPROVAL, SalesOrderStatus.CONFIRMED)
+
+COMMITMENT_FIELDS = (
+    "customer_name", "opportunity_id", "company_name", "customer_type", "state",
+    "order_date", "quotation_id", "po_number", "po_date",
+    "customer_information", "billing_address",
+    "shipping_address", "aging_0_30", "aging_31_60", "aging_61_90",
+    "aging_91_120", "aging_121_180", "aging_above_180", "advance_percent",
+    "commercial_terms", "payment_terms", "technical_notes",
+)
+
+
+def _same_value(field: str, before, after) -> bool:
+    """Whether an edit left a field as it was.
+
+    A date is compared as a day: the same date posted back in another
+    format, or with a clock time on it, is not a change. Nothing and an
+    empty value are the same; and an order that does not state its advance
+    is on the standard 30%, so posting 30 to it changes nothing.
+    """
+
+    if field == "advance_percent":
+        return effective_advance(before) == effective_advance(after)
+
+    def plain(value):
+        if isinstance(value, datetime):
+            return value.date()
+
+        return None if value in ("", [], {}) else value
+
+    return plain(before) == plain(after)
 
 
 def _confirmed_onwards(target: str) -> bool:
@@ -1440,21 +1483,28 @@ class SalesOrderService:
             "attachments",
         ]
 
-        advance_before = effective_advance(order.advance_percent)
+        before = {field: getattr(order, field) for field in COMMITMENT_FIELDS}
 
         for field in simple_fields:
             value = getattr(request, field, None)
             if value is not None:
                 setattr(order, field, value)
 
-        # The advance in the payment terms is what decides who signs the
-        # order. An order approved on one advance and then changed to
-        # another has been signed by the wrong people - an AVP and a CEO
-        # cannot stand in for the Founder on an order with no advance - so
-        # a change to it sends the order back up, as a change to its
-        # figures does.
-        if effective_advance(order.advance_percent) != advance_before:
-            SalesOrderService._reopen_for_approval(order, current_user, db)
+        # An order is approved as it stood. Whoever signed, signed for that
+        # customer, those terms and those lines, so a change to any of it -
+        # who it is for, where it goes, the PO, the payment terms and the
+        # advance (an AVP and a CEO cannot stand in for the Founder on an
+        # order that now has no advance), the conditions, the scope - sends
+        # an order that has gone up for approval back to Draft to be sent
+        # again, as a change to its lines or figures does below. A note or an
+        # annexure is not a change to what was agreed and leaves it alone.
+        changed = [
+            field for field in COMMITMENT_FIELDS
+            if not _same_value(field, before[field], getattr(order, field))
+        ]
+
+        if changed and order.status in APPROVAL_LIVE:
+            SalesOrderService._reopen_for_approval(order, current_user, db, changed=changed)
 
         # Checked after the fields are applied, so a change to either
         # date is measured against the other as it now stands.
@@ -1517,8 +1567,8 @@ class SalesOrderService:
         return SalesOrderRepository.save(db, order)
 
     @staticmethod
-    def _reopen_for_approval(order, current_user: dict, db: Session) -> None:
-        """Send a priced-up order back to Draft after its figures change.
+    def _reopen_for_approval(order, current_user: dict, db: Session, changed: list[str] | None = None) -> None:
+        """Send an order that has gone for approval back to Draft after it is changed.
 
         Nothing happens to an order that is still a draft - it has not
         been approved, so there is nothing to withdraw and nothing to
@@ -1549,6 +1599,7 @@ class SalesOrderService:
                     [ApprovalStatus.PENDING, ApprovalStatus.APPROVED]
                 ),
             )
+            .with_for_update()
             .all()
         )
 
@@ -1584,6 +1635,11 @@ class SalesOrderService:
             description=(
                 "The order was changed after approval, so it goes back up "
                 "the chain."
+                + (
+                    " Changed: " + ", ".join(sorted(name.replace("_", " ") for name in changed)) + "."
+                    if changed
+                    else ""
+                )
                 + (
                     f" {len(stale)} proforma invoice(s) cancelled."
                     if stale
@@ -1750,6 +1806,17 @@ class SalesOrderService:
 
             assert_desk_allows(order, target, current_user, db)
 
+            # The same two questions the status endpoint asks. This route is
+            # how the New Sales Order screen confirms an order that needs
+            # nobody; asked of nothing, it confirmed one that did.
+            SalesOrderService._assert_discount_signed_off(order, target, db, current_status)
+
+            if current_status == SalesOrderStatus.DRAFT and target in (
+                SalesOrderStatus.PENDING_APPROVAL,
+                SalesOrderStatus.CONFIRMED,
+            ):
+                assert_ready_to_send(order)
+
             order.status = target
 
             if not action:
@@ -1852,17 +1919,20 @@ class SalesOrderService:
             advance_percent=order.advance_percent,
         )
 
-        if not chain:
+        waiting = ApprovalService.open_for(
+            ApprovalDocument.SALES_ORDER, order.id, db
+        )
+
+        # A request that is still open holds the order whatever the rules say
+        # now: it keeps the steps it was given, and the lists may have been
+        # changed on Masters since.
+        if not chain and waiting is None:
             return
 
         if ApprovalService.is_approved(
             ApprovalDocument.SALES_ORDER, order.id, db
         ):
             return
-
-        waiting = ApprovalService.open_for(
-            ApprovalDocument.SALES_ORDER, order.id, db
-        )
 
         if waiting is not None:
             role = waiting.steps[waiting.current_step]["role"]

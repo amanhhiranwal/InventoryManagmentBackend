@@ -108,15 +108,34 @@ The pipeline runs, in order:
 | `sync_schema.py` | before switchover | tables and columns - `sales_warranty_term`, `users.location` |
 | `apply_crm_workflow_schema.py` | before switchover | the workflow tables |
 | `check_and_seed_db.py` | after | the sales roles and the super admin |
-| `apply_release_setup.py` | after | **menus, warranty terms, the Founder role and its place above the CEO, the discount bands** |
+| `apply_release_setup.py` | after | **menus, warranty terms, the Founder role and its place above the CEO, the `sales_approval.manage` permission, and - once - the sales orders already waiting for approval** |
 
 So the Reporting Chart and Warranty Terms appear in Masters, the Founder
-exists and outranks the CEO, and the bands move to 10 / 20 / Founder -
-all from the push, with nothing to remember.
+exists and outranks the CEO, Sales Order Approval gets its own tick on
+Roles & Access (given to nobody), and every sales order still waiting for
+approval is moved onto the advance payment rule - all from the push, with
+nothing to remember.
 
-`apply_release_setup.py` is idempotent and reports what it did. It will
-not overwrite bands somebody has tuned themselves: it only moves a set
-that still matches a default we shipped.
+`apply_release_setup.py` is idempotent and reports what it did.
+
+**Order matters for the product pickers: deploy the frontend first, then the
+backend.** The backend no longer sends `instock` to anyone who may not see
+it, and a browser tab still running the old frontend reads a missing figure
+as zero and shows every product as out of stock until it is reloaded.
+
+**The "Pending orders" step writes to real people.** It works out again, from
+each order's own advance, who an order waiting for approval is with now; an
+order whose steps change is written to the approver it is now with, and one
+whose every required step is already signed is approved and released. It runs
+once (a marker setting stops a later deploy from doing it again after somebody
+has changed the lists on Masters). To see what it would do first, on the
+database it will run against, change nothing and send nothing:
+
+```bash
+docker exec -w /app backend_app python apply_release_setup.py --preview-pending
+```
+
+If any order fails the step fails, is not marked done, and says which.
 
 ---
 
@@ -180,10 +199,14 @@ the Founder role from Users.
 
 ---
 
-## 3. The discount bands — handled on deploy
+## 3. The discount bands — no longer used
 
-`apply_release_setup.py` moves a database still carrying the old 15% set
-onto 10 / 20 / Founder. Only if you want to set them by hand:
+Who signs a sales order now follows from the advance payment in its payment
+terms (the AVP then the CEO with an advance, the Founder with none), and the
+two lists are set on Masters › Sales Order Approval by whoever holds the
+`sales_approval.manage` tick. The discount bands below are no longer read to
+route an order and nothing seeds them; `GET /approvals/matrix` still shows
+what is stored. Kept for reference in case a database still carries them:
 
 ```bash
 docker exec -w /app backend_app python -c "
@@ -208,7 +231,7 @@ print('now:', json.dumps(bands))
 "
 ```
 
-Or set it from Masters › Proposal Approval, which writes the same thing.
+There is no longer a screen that writes them.
 
 ---
 

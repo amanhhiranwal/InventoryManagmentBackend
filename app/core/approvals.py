@@ -27,9 +27,9 @@ CEO's own order, with an advance, needs nobody above it.
 This replaced a rule that read the customer type (every type but End
 Customer went to the Founder alone) and the discount (the AVP carried the
 first 10%, the CEO the next 10%, the Founder anything past that, and a line
-sold above its list price went up the whole ladder). The discount bands
-setting and its /approvals/matrix endpoints are still there, but nothing
-reads them to route an order and the Masters screen no longer edits them.
+sold above its list price went up the whole ladder). The old discount
+bands setting is still readable (GET /approvals/matrix) but nothing reads it
+to route an order, and there is no longer a way to change it.
 
 Which price list a document is written against still follows from the
 customer type - an End Customer is quoted ECP, and everybody else is bought
@@ -125,15 +125,34 @@ def effective_advance(advance_percent) -> float:
     return float(advance_percent)
 
 
-def approval_rules(db=None) -> dict[str, list[str]]:
-    """The two lists of approvers as they stand: ``with_advance`` and
-    ``without_advance``, each in the order they sign.
+def ladder_order_problem(steps: list[str]) -> str | None:
+    """Why a list of approvers is out of order, or None if it is fine.
+
+    The AVP, the CEO and the Founder are asked in that order, wherever they
+    sit in a list: the order of a list is its seniority, and a person who
+    holds one of them is taken off everything at or below it. Written the
+    other way round (the CEO before the AVP), an AVP's own order would skip
+    the CEO as well - nobody is above them on the ladder - and need nobody.
+    Roles that are not on the ladder go where the business wants them.
+    """
+
+    on_ladder = [role for role in steps if role in SIGNING_LADDER]
+
+    if on_ladder != sorted(on_ladder, key=SIGNING_LADDER.index):
+        return f"{', '.join(SIGNING_LADDER)} have to be listed in that order."
+
+    return None
+
+
+def read_approval_rules(db=None) -> tuple[dict[str, list[str]], str | None]:
+    """The two lists of approvers as they stand, and why the stored value was
+    not used if it was not.
 
     Read from the setting a Masters screen writes. With no database, or no
-    setting yet, the starting point in the code stands. A stored value that
-    cannot be read is not a reason to stop taking orders, but it is not
-    swallowed either: it is logged, and the starting point stands until
-    somebody saves the screen again.
+    setting yet, the starting point in the code stands and there is nothing
+    to say. A stored value that cannot be read is not a reason to stop taking
+    orders, but it is not swallowed either: the starting point stands, and
+    the reason comes back to be logged and shown.
     """
 
     defaults = {
@@ -142,14 +161,14 @@ def approval_rules(db=None) -> dict[str, list[str]]:
     }
 
     if db is None:
-        return defaults
+        return defaults, None
 
     from app.models.app_setting import AppSetting
 
     row = db.query(AppSetting).filter(AppSetting.key == APPROVAL_RULES_SETTING).first()
 
     if row is None or not (row.value or "").strip():
-        return defaults
+        return defaults, None
 
     try:
         stored = json.loads(row.value)
@@ -167,15 +186,25 @@ def approval_rules(db=None) -> dict[str, list[str]]:
 
             found[key] = [step.strip() for step in steps]
 
-        return found
-    except (ValueError, KeyError, TypeError) as error:
-        logger.error(
-            "The sales order approval rules setting is not readable (%s); "
-            "the built-in rules are in force until it is saved again.",
-            error,
-        )
+            if ladder_order_problem(found[key]):
+                raise ValueError(f"{key}: {ladder_order_problem(found[key])}")
 
-        return defaults
+        return found, None
+    except (ValueError, KeyError, TypeError) as error:
+        return defaults, f"The saved lists could not be read ({error}). The standard ones are being used until these are saved."
+
+
+def approval_rules(db=None) -> dict[str, list[str]]:
+    """The two lists of approvers as they stand: ``with_advance`` and
+    ``without_advance``, each in the order they sign. An unreadable stored
+    value is logged here, on every read, and the standard lists stand."""
+
+    rules, problem = read_approval_rules(db)
+
+    if problem:
+        logger.error("The sales order approval rules setting is not readable: %s", problem)
+
+    return rules
 
 
 def approvers_for_advance(advance_percent, db=None) -> list[str]:

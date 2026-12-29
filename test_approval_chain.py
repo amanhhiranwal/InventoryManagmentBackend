@@ -98,6 +98,12 @@ try:
     token["admin"] = admin
     print("Signed in as the super admin and the team.")
 
+    # The checks below expect the standard lists, so they are set (and put back
+    # as found at the end) rather than assumed to be what Masters holds today.
+    standard_lists = api("put", "/approvals/rules", admin, json={"with_advance": ["AVP", "CEO"], "without_advance": ["Founder"]})
+    assert standard_lists.status_code == 200, standard_lists.text[:200]
+    standard_stored = stored_rules()
+
     # ------------------------------------------------------------ matrix
     banner("1. The discount bands (kept for reference) and the preview, which follows the advance")
 
@@ -359,10 +365,12 @@ try:
         "approve": True, "remarks": "Not mine to sign.",
     })
     check(
-        "and once approved there is nothing left for the founder to decide",
-        r.status_code in (400, 403, 409),
+        "and once approved there is nothing left for the founder to decide: refused as already approved",
+        r.status_code == 400 and "already approved" in r.text,
         f"{r.status_code} {r.text[:120]}",
     )
+    again = api("get", f"/approvals/document/SALES_ORDER/{order['id']}", token["am_north_1"]).json().get("data")
+    check("and it stays approved", again and again["status"] == "APPROVED", str(again and again.get("status")))
 
     released = api("put", f"/orders/{order['id']}/status", token["am_north_1"], json={
         "status": "CONFIRMED",
@@ -476,6 +484,11 @@ try:
     )
     check("and it is the AVP then the CEO being waited on, not the founder",
           "AVP" in r.text and "Founder" not in r.text, r.text[:160])
+
+    r = api("post", f"/orders/{dealer['id']}/activities", token["am_north_1"], json={"status": "CONFIRMED"})
+    check("the activity log cannot confirm it either - it is the same question, asked of the same order",
+          r.status_code == 409, f"{r.status_code} {r.text[:140]}")
+    check("and it is still a draft", api("get", f"/orders/{dealer['id']}", token["am_north_1"]).json()["data"]["status"] == "DRAFT")
 
     r = send_up(dealer, 0, price_type="DP")
     check("it is sent up", r.status_code == 200, f"{r.status_code} {r.text[:150]}")
@@ -1176,6 +1189,37 @@ try:
     check("sent up again it asks for the founder", [s["role"] for s in (again or {}).get("steps", [])] == ["Founder"],
           str(again and again.get("steps")))
 
+    # Any change to what was agreed - not only the figures - sends it back up.
+    for label, body in (
+        ("the PO number", {"po_number": f"PO-CHANGED-{TAG}"}),
+        ("the technical notes", {"technical_notes": "Wall mount in two rooms."}),
+        ("the customer's name", {"customer_name": f"Renamed Customer {TAG}"}),
+        ("the payment terms", {"payment_terms": "100% advance against Proforma Invoice."}),
+        ("the billing address", {"billing_address": {"street": "9 New Road", "city": "Pune", "state": "Maharashtra", "pin": "411001"}}),
+    ):
+        edit_target = approved_and_confirmed(f"Edited {label}")
+        check(f"an order approved and confirmed: {label} unchanged leaves it so", status_of(edit_target) == "CONFIRMED", status_of(edit_target))
+        api("put", f"/orders/{edit_target['id']}", token["am_north_1"], json=body)
+        check(f"changing {label} sends it back to draft", status_of(edit_target) == "DRAFT", status_of(edit_target))
+        check(f"and it must be approved again before it can be confirmed",
+              api("put", f"/orders/{edit_target['id']}/status", token["am_north_1"], json={"status": "CONFIRMED"}).status_code == 409)
+
+    noted = approved_and_confirmed("Edited note only")
+    api("put", f"/orders/{noted['id']}", token["am_north_1"], json={"remarks": "Called the customer."})
+    check("a note is not a change to what was agreed: it stays approved", status_of(noted) == "CONFIRMED", status_of(noted))
+
+    waiting_edit = make_order("Edited while waiting", 0)
+    waiting_up = (send_up(waiting_edit, 0).json() or {}).get("data")
+
+    if waiting_up:
+        created_approvals.append(waiting_up["id"])
+
+    api("put", f"/orders/{waiting_edit['id']}", token["am_north_1"], json={"po_number": f"PO-WAIT-{TAG}"})
+    pulled = api("get", f"/approvals/document/SALES_ORDER/{waiting_edit['id']}", token["am_north_1"]).json().get("data")
+    check("an order waiting on its approvers, edited, is pulled back to draft", status_of(waiting_edit) == "DRAFT", status_of(waiting_edit))
+    check("and its request is withdrawn, not left in the AVP's queue",
+          waiting_up["id"] not in pending_ids("avp") and (pulled is None or pulled["status"] != "PENDING"), str(pulled and pulled["status"]))
+
     zero = approved_and_confirmed("Advance Added", advance=0)
     check("an order with no advance is approved by the founder and confirmed", status_of(zero) == "CONFIRMED", status_of(zero))
 
@@ -1381,7 +1425,7 @@ try:
         r = api("put", "/approvals/rules", admin, json=body)
         check(f"{label}: refused", r.status_code in (400, 422), f"{r.status_code} {r.text[:120]}")
 
-    check("and nothing was saved by any of them", stored_rules() == rules_before, str(stored_rules()))
+    check("and nothing was saved by any of them", stored_rules() == standard_stored, str(stored_rules()))
 
     # A change is followed, for an order sent up afterwards.
     r = api("put", "/approvals/rules", admin, json={"with_advance": ["CEO"], "without_advance": ["AVP", "Founder"]})

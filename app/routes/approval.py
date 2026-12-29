@@ -1,8 +1,9 @@
+import logging
 from typing import Optional
 
 from fastapi.responses import RedirectResponse
-from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
 from app.core.approvals import (
@@ -15,11 +16,12 @@ from app.core.approvals import (
 )
 from app.database.dependencies import get_db
 from app.middleware.auth_middleware import get_current_user
-from app.middleware.permission_middleware import require_permission, require_super_admin
+from app.middleware.permission_middleware import require_permission
 from app.models.approval import ApprovalDocument, ApprovalStatus
 from app.services import approval_rules_service
 from app.services.approval_service import ApprovalService, DOCUMENT_LABELS, serialize_approval
-from app.services.company_profile_service import CompanyProfileService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/approvals",
@@ -80,80 +82,6 @@ def get_matrix(
     }
 
 
-class BandRequest(BaseModel):
-    role: str
-    #: None on the last band: past every ceiling, the founder signs.
-    to_percent: Optional[float] = None
-
-
-class MatrixRequest(BaseModel):
-    bands: list[BandRequest]
-
-
-@router.put("/matrix")
-def save_matrix(
-    request: MatrixRequest,
-    db: Session = Depends(get_db),
-    current_user=Depends(require_super_admin),
-):
-    """Set who may approve how much.
-
-    The ceilings have to climb - a CEO who could sign less than an AVP
-    would make the chain nonsense - and the last band must be open, or a
-    big enough discount would have nobody to approve it.
-    """
-
-    import json
-
-    entries = [
-        {"role": band.role.strip(), "to_percent": band.to_percent}
-        for band in request.bands
-        if band.role.strip()
-    ]
-
-    if not entries:
-        raise HTTPException(status_code=400, detail="Add at least one approval band.")
-
-    if entries[-1]["to_percent"] is not None:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "The last band must have no ceiling, or a discount above it "
-                "would have nobody who could approve it."
-            ),
-        )
-
-    previous = 0.0
-
-    for entry in entries[:-1]:
-        ceiling = entry["to_percent"]
-
-        if ceiling is None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Set a ceiling for the {entry['role']}.",
-            )
-
-        if ceiling <= previous:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"The {entry['role']}'s ceiling must be above the "
-                    f"{previous:g}% below it."
-                ),
-            )
-
-        previous = ceiling
-
-    CompanyProfileService.save_raw("discount_bands", json.dumps(entries), db)
-
-    return {
-        "success": True,
-        "message": "Approval bands saved. They are kept for reference: who signs a sales order follows from its advance payment.",
-        "data": get_matrix(db, current_user)["data"],
-    }
-
-
 @router.get("/rules")
 def get_rules(
     db: Session = Depends(get_db),
@@ -167,6 +95,8 @@ def get_rules(
 
 
 class RulesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     with_advance: list[str]
     without_advance: list[str]
 
@@ -181,10 +111,18 @@ def save_rules(
     approver has to be a role that exists, none twice, and neither list may
     be empty. Orders already in approval keep the steps they were given."""
 
+    saved = approval_rules_service.save(request.model_dump(), db)
+
+    logger.info(
+        "Sales order approval lists saved by user %s: %s",
+        current_user.get("user_id"),
+        request.model_dump(),
+    )
+
     return {
         "success": True,
         "message": "Saved. Orders sent for approval from now on follow these.",
-        "data": approval_rules_service.save(request.model_dump(), db),
+        "data": saved,
     }
 
 
@@ -194,7 +132,7 @@ def preview_chain(
     discount_percent: float = 0.0,
     customer_type: str | None = None,
     document_type: str | None = None,
-    advance_percent: float | None = None,
+    advance_percent: float | None = Query(default=None, ge=0, le=100),
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
 ):

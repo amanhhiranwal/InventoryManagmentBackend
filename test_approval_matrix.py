@@ -159,6 +159,8 @@ try:
                 "document_value": placed.get("grand_total") or 0,
             })
 
+            check(f"{label}: the request to send it up is accepted", up.status_code == 200, f"{up.status_code} {up.text[:100]}")
+
             approval = (up.json() or {}).get("data") or {}
 
             # An approval that needed nobody is recorded as approved, not
