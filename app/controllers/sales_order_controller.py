@@ -33,6 +33,41 @@ def _serialize_merged_activity(row: dict, names_map: dict[str, str]) -> dict:
     }
 
 
+def _order_for_reader(order, db: Session, current_user: dict | None) -> dict:
+    """One order as the order page reads it.
+
+    The page replaces what it holds with whatever an edit, a status move or a
+    logged activity answers, so every one of those answers has to carry the
+    same extras as the first read - or the In Stock column and the Download
+    button disappear the moment something is changed.
+
+    The CEO, the Founder and a super admin are shown what the shelf holds
+    beside each line, as the PDF's In Stock column does. Nobody else is sent
+    a number - there is not even a key for it - and the list of orders never
+    carries one.
+    """
+
+    from app.services.sales_order_pdf_service import can_download
+    from app.services.stock_visibility_service import lines_with_stock, user_sees_stock
+
+    data = serialize_sales_order(order)
+    stock = {"stock_visible": False}
+
+    if current_user is not None and user_sees_stock(current_user, db):
+        items, unread = lines_with_stock(data.get("items"))
+        data["items"] = items
+        stock = {"stock_visible": True, "stock_unread": unread}
+
+    return {
+        **data,
+        **stock,
+        # Whether this reader gets Download Sales Order.
+        "can_download_pdf": bool(
+            current_user is not None and can_download(order, current_user, db)
+        ),
+    }
+
+
 class SalesOrderController:
 
     @staticmethod
@@ -76,17 +111,9 @@ class SalesOrderController:
         if current_user is not None:
             SalesOrderService.assert_can_view(order, current_user, db)
 
-        from app.services.sales_order_pdf_service import can_download
-
         return {
             "success": True,
-            "data": {
-                **serialize_sales_order(order),
-                # Whether this reader gets Download Sales Order.
-                "can_download_pdf": bool(
-                    current_user is not None and can_download(order, current_user, db)
-                ),
-            },
+            "data": _order_for_reader(order, db, current_user),
         }
 
     @staticmethod
@@ -99,7 +126,7 @@ class SalesOrderController:
                 f"{order.order_number or order.id} is processed and with "
                 "accounts to verify the payment."
             ),
-            "data": serialize_sales_order(order),
+            "data": _order_for_reader(order, db, current_user),
         }
 
     @staticmethod
@@ -119,7 +146,7 @@ class SalesOrderController:
         return {
             "success": True,
             "message": "Order updated successfully.",
-            "data": serialize_sales_order(order),
+            "data": _order_for_reader(order, db, current_user),
         }
 
     @staticmethod
@@ -134,7 +161,7 @@ class SalesOrderController:
         return {
             "success": True,
             "message": f"Order moved to {order.status}.",
-            "data": serialize_sales_order(order),
+            "data": _order_for_reader(order, db, current_user),
         }
 
     @staticmethod
@@ -181,7 +208,7 @@ class SalesOrderController:
                     },
                     names_map,
                 ),
-                "order": serialize_sales_order(order),
+                "order": _order_for_reader(order, db, current_user),
             },
         }
 

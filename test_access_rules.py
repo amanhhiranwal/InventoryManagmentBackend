@@ -1,0 +1,665 @@
+"""Who may do what on a sales order - checked against the running API.
+
+Seven rules, each tried by the people they apply to and the ones they do not:
+
+  1. Assigned To: every order is assigned to somebody - the person raising it
+     unless they choose someone below them. Required, and refused for anyone
+     above, beside or outside the person's reporting line.
+  2. Stock on the order itself: the CEO, the Founder and a super admin read
+     what the shelf holds beside each product line of an order. Nobody else is
+     sent a number, and the list of orders never carries one.
+  3. The Inventory page (its stock list, pictures and labels) needs the tick
+     given on Roles & Access - being in sales is not enough.
+  4. Permissions follow the account, not the login token: one taken off a role
+     stops working at once, one given works at once, and a super admin made an
+     ordinary user (or the other way round) is treated as what they are now.
+  5. Only the person who created an order, or somebody above them in the
+     reporting line, can send it for approval.
+  6. The business coordinator: an advance of 0% is accepted as 0; above 0% the
+     order stays with them until at least the calculated amount is entered.
+  7. The Masters permission (Sales Order Approval) is the super admin's to give.
+     Nobody else can pass it on, whatever they hold.
+
+Run seed_sales_team.py and seed_fulfilment_roles.py first. Everything it creates
+is removed again, and every permission it changes is put back as found.
+
+It raises approvals and moves orders through the desks, which send mail, and it
+changes permissions and a seeded user's super admin flag in the database it is
+pointed at. So it refuses to run against the development backend on port 8000:
+run it against the log-only guarded server (port 8010, see run_live.py), which
+records every message instead of sending it. If a run is killed part-way, put
+things back with:
+
+    update users set is_super_admin = false where email = 'am.north.2@mailinator.com';
+    delete from role_permissions where permission_id =
+        (select id from permissions where permission_name = 'sales_approval.manage');
+
+    docker exec -w /app backend_app python /tmp/run_live.py test_access_rules.py
+"""
+
+import json
+import os
+import sys
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from seed_sales_team import (
+    ADMIN_EMAIL,
+    ADMIN_PASSWORD,
+    BASE,
+    TEAM_PASSWORD,
+    api,
+    email_for,
+    login,
+    rows,
+    sign_off_order,
+)
+
+if ":8000" in BASE and os.environ.get("ALLOW_REAL_MAIL") != "1":
+    sys.exit(
+        "Refusing to run against the development backend (port 8000): this test sends approval and "
+        "desk mail and changes permissions. Run it through run_live.py against the log-only guarded "
+        "server (port 8010)."
+    )
+
+TAG = uuid.uuid4().hex[:6].upper()
+MODEL = f"ACC-{TAG}"
+SERIALS = [f"ACC-{TAG}-{n}" for n in (1, 2, 3)]
+TODAY = datetime.now(timezone.utc).date().isoformat()
+MANAGE = "sales_approval.manage"
+
+#: The seeded team's names, as they are written on an order.
+NAME = {
+    "founder": "Nina Kapoor", "ceo": "Arjun Sethi", "avp": "Rohit Malhotra",
+    "zh_north": "Priya Nair", "zh_south": "Sanjay Mehta",
+    "am_north_1": "Anil Kumar", "am_north_2": "Deepa Iyer", "am_south_1": "Vikram Rao",
+}
+
+passed, failed = [], []
+section = ""
+
+
+def check(name, condition, detail=""):
+    (passed if condition else failed).append(f"{section}: {name}")
+    print(("  PASS  " if condition else "  FAIL  ") + name + (f"   [{detail}]" if detail and not condition else ""))
+
+
+def banner(title):
+    global section
+    section = title
+    print(f"\n{title}")
+
+
+token: dict[str, str] = {}
+created_orders: list[int] = []
+created_invoices: list[int] = []
+created_quotations: list[int] = []
+#: How many roles held the Masters permission before this ran - it is put back
+#: to exactly that, not to "nobody".
+granted_before = None
+
+#: Put back in the finally, whatever happened: [(sql, params), ...]
+undo: list[tuple[str, dict]] = []
+
+
+def sql(statement, **params):
+    from sqlalchemy import text
+
+    from app.database.postgres import SessionLocal
+
+    with SessionLocal() as db:
+        result = db.execute(text(statement), params)
+        out = result.fetchall() if result.returns_rows else None
+        db.commit()
+        return out
+
+
+try:
+    admin = login(ADMIN_EMAIL, ADMIN_PASSWORD)
+    token["admin"] = admin
+
+    for key in ("founder", "ceo", "avp", "zh_north", "zh_south", "am_north_1", "am_north_2", "am_south_1"):
+        token[key] = login(email_for(key), TEAM_PASSWORD)
+
+    for key in ("coordinator", "accounts", "production", "logistics", "inventory"):
+        token[key] = login(f"{key}@mailinator.com", TEAM_PASSWORD)
+
+    owner = token["am_north_1"]
+    now = datetime.now(timezone.utc)
+    print("Signed in as the super admin, the sales line and the desks.")
+
+    granted_before = sql(
+        "select count(*) from role_permissions rp join permissions p on p.id = rp.permission_id where p.permission_name = :p",
+        p=MANAGE,
+    )[0][0]
+
+    # A product of our own: three units, so the shelf this reads is one nobody
+    # else is moving.
+    for serial in SERIALS:
+        made = api("post", "/inventory/items", admin, json={
+            "name": f"Access Panel {TAG}",
+            "serial_number": serial,
+            "product_type_code": "DISPLAY",
+            "category": "Interactive Panels",
+            "attributes": {
+                "rate": 1000, "unit": "Nos", "instock": 1, "case_size": 1,
+                "model_number": MODEL, "specification": "Test unit",
+            },
+        })
+
+        if made.status_code >= 400:
+            raise RuntimeError(f"could not stock {serial}: {made.text[:160]}")
+
+    def order_body(label, *, advance=None, assigned="__absent__", qty=2, extra_lines=()):
+        body = {
+            "customer_name": f"{label} {TAG}",
+            "company_name": "Access Test School",
+            "state": "Uttar Pradesh",
+            "order_date": now.isoformat(),
+            "shipping_address": {"street": "1 Test Road", "city": "Noida", "state": "Uttar Pradesh", "pin": "201301"},
+            "items": [
+                {"product": f"Access Panel {TAG}", "sku": MODEL, "qty": qty, "rate": 1000, "tax_rate": 18},
+                *extra_lines,
+            ],
+        }
+
+        if advance is not None:
+            body["advance_percent"] = advance
+
+        if assigned != "__absent__":
+            body["assigned_to"] = assigned
+
+        return body
+
+    def make_order(who, label, **kw):
+        r = api("post", "/orders", token[who], json=order_body(label, **kw))
+
+        if r.status_code >= 400:
+            raise RuntimeError(f"{label}: {r.status_code} {r.text[:200]}")
+
+        order = r.json()["data"]
+        created_orders.append(order["id"])
+        return order
+
+    def send_up(order, who):
+        return api("post", "/approvals", token[who], json={
+            "document_type": "SALES_ORDER", "document_id": order["id"],
+            "document_number": order.get("order_number"), "price_type": "ECP",
+            "discount_percent": 0, "document_value": order.get("grand_total") or 0,
+        })
+
+    def order_as(who, order_id):
+        return api("get", f"/orders/{order_id}", token[who])
+
+    def status_of(order_id):
+        return api("get", f"/orders/{order_id}", admin).json()["data"]["status"]
+
+    # ============================================================ 1. assigned to
+    banner("1. Assigned To: yourself or somebody below you, and never empty")
+
+    def assignees(who):
+        r = api("get", "/orders/assignees", token[who])
+        return r, [p["name"] for p in (r.json().get("data") or [])] if r.status_code == 200 else []
+
+    r, am = assignees("am_north_1")
+    check("an Area Manager can read the list", r.status_code == 200, f"{r.status_code} {r.text[:100]}")
+    check("it starts with themselves, marked as them",
+          am[:1] == [NAME["am_north_1"]] and r.json()["data"][0]["is_me"] is True, str(am[:3]))
+    check("and has nobody above or beside them",
+          not {NAME["zh_north"], NAME["avp"], NAME["ceo"], NAME["founder"], NAME["am_north_2"], NAME["am_south_1"]} & set(am), str(am))
+
+    r, zh = assignees("zh_north")
+    check("a Zonal Head: themselves first, then both Area Managers under them",
+          zh[:1] == [NAME["zh_north"]] and {NAME["am_north_1"], NAME["am_north_2"]} <= set(zh), str(zh[:6]))
+    check("not the AVP above, nor the other zone",
+          not {NAME["avp"], NAME["ceo"], NAME["zh_south"], NAME["am_south_1"]} & set(zh), str(zh))
+
+    r, avp = assignees("avp")
+    check("an AVP: both zones below them, not the CEO",
+          {NAME["zh_north"], NAME["zh_south"], NAME["am_north_1"], NAME["am_south_1"]} <= set(avp) and NAME["ceo"] not in avp, str(avp[:8]))
+
+    r, ceo = assignees("ceo")
+    check("the CEO: everyone below, not the Founder",
+          NAME["avp"] in ceo and NAME["am_south_1"] in ceo and NAME["founder"] not in ceo, str(ceo[:8]))
+
+    r, everyone = assignees("admin")
+    active = sql("select count(*) from users where is_active")[0][0]
+    check("a super admin: every active person", len(everyone) == active, f"{len(everyone)} vs {active}")
+    check("themselves first", everyone[:1] == ["Super Admin"], str(everyone[:2]))
+
+    for desk in ("accounts", "inventory"):
+        r = api("get", "/orders/assignees", token[desk])
+        check(f"{desk}, who raise no orders, are refused the list", r.status_code == 403, f"{r.status_code}")
+
+    r = api("get", "/orders/assignees", "not-a-token")
+    check("so is somebody not signed in", r.status_code in (401, 403), f"{r.status_code}")
+
+    # --- creating
+    default = make_order("am_north_1", "Default Assignee")
+    check("an order raised without choosing is assigned to its raiser", default.get("assigned_to") == NAME["am_north_1"], str(default.get("assigned_to")))
+
+    mine = make_order("am_north_1", "Own Name", assigned="anil   KUMAR ")
+    check("naming yourself works however it is typed, and is saved as recorded", mine.get("assigned_to") == NAME["am_north_1"], str(mine.get("assigned_to")))
+
+    r = api("post", "/orders", token["zh_north"], json=order_body("Down The Line", assigned=NAME["am_north_2"]))
+    if r.status_code < 400:
+        created_orders.append(r.json()["data"]["id"])
+    check("a Zonal Head can assign to an Area Manager under them", r.status_code == 200 and r.json()["data"]["assigned_to"] == NAME["am_north_2"], f"{r.status_code} {r.text[:120]}")
+    check("and the order is theirs, not the Area Manager's", r.status_code == 200 and r.json()["data"].get("creator_name") == NAME["zh_north"], r.text[:200])
+
+    for label, who, name in (
+        ("upwards", "am_north_1", NAME["zh_north"]),
+        ("to somebody beside them", "am_north_1", NAME["am_north_2"]),
+        ("to another zone", "zh_north", NAME["am_south_1"]),
+        ("to the Founder from the CEO", "ceo", NAME["founder"]),
+        ("to somebody who is not in the CRM", "zh_north", "Wizard Merlin"),
+    ):
+        r = api("post", "/orders", token[who], json=order_body(f"Refused {label}", assigned=name))
+        if r.status_code < 400:
+            created_orders.append(r.json()["data"]["id"])
+        check(f"assigning {label} is refused, with what to do", r.status_code == 400 and "Choose yourself" in r.text, f"{r.status_code} {r.text[:140]}")
+
+    for label, blank in (("an empty name", ""), ("only spaces", "   ")):
+        r = api("post", "/orders", owner, json=order_body("Blank", assigned=blank))
+        if r.status_code < 400:
+            created_orders.append(r.json()["data"]["id"])
+        check(f"{label} is refused: it is required", r.status_code == 400 and "required" in r.text, f"{r.status_code} {r.text[:140]}")
+
+    r = api("post", "/orders", owner, json={**order_body("Null"), "assigned_to": None})
+    if r.status_code < 400:
+        created_orders.append(r.json()["data"]["id"])
+    check("not sent at all (null) it is the raiser, the same as the screen's default", r.status_code == 200 and r.json()["data"]["assigned_to"] == NAME["am_north_1"], f"{r.status_code} {r.text[:120]}")
+
+    # --- editing
+    r = api("put", f"/orders/{default['id']}", owner, json={"assigned_to": ""})
+    check("it cannot be emptied afterwards", r.status_code == 400 and "required" in r.text, f"{r.status_code} {r.text[:140]}")
+
+    r = api("put", f"/orders/{default['id']}", owner, json={"assigned_to": NAME["zh_north"]})
+    check("nor moved upwards", r.status_code == 400, f"{r.status_code} {r.text[:140]}")
+
+    r = api("put", f"/orders/{default['id']}", token["zh_north"], json={"assigned_to": NAME["am_north_2"]})
+    check("the Zonal Head, above its creator, can hand it to another Area Manager", r.status_code == 200 and r.json()["data"]["assigned_to"] == NAME["am_north_2"], f"{r.status_code} {r.text[:140]}")
+
+    # An order raised when Assigned To was free text keeps whatever it carries.
+    sql("update sales_order set assigned_to = 'Rohit S.' where id = :id", id=mine["id"])
+    r = api("put", f"/orders/{mine['id']}", owner, json={"assigned_to": "Rohit S.", "technical_notes": "Edited"})
+    check("an order carrying an old typed name can be saved as it is", r.status_code == 200 and r.json()["data"]["assigned_to"] == "Rohit S.", f"{r.status_code} {r.text[:140]}")
+
+    r = api("put", f"/orders/{mine['id']}", owner, json={"technical_notes": "Edited again"})
+    check("and edited without touching the field", r.status_code == 200 and r.json()["data"]["assigned_to"] == "Rohit S.", f"{r.status_code} {r.text[:140]}")
+
+    r = api("put", f"/orders/{mine['id']}", owner, json={"assigned_to": "Somebody Else"})
+    check("but a new name is held to the list", r.status_code == 400, f"{r.status_code} {r.text[:140]}")
+
+    # An order whose name is empty (raised before this) cannot be saved with an
+    # empty one sent again - a blank that is posted is always refused.
+    sql("update sales_order set assigned_to = '' where id = :id", id=default["id"])
+    r = api("put", f"/orders/{default['id']}", owner, json={"assigned_to": ""})
+    check("an old order with no name cannot be saved with a blank one", r.status_code == 400 and "required" in r.text, f"{r.status_code} {r.text[:140]}")
+    r = api("put", f"/orders/{default['id']}", owner, json={"technical_notes": "Not touching Assigned To"})
+    check("but can be edited without sending the field", r.status_code == 200, f"{r.status_code} {r.text[:140]}")
+    r = api("put", f"/orders/{default['id']}", owner, json={"assigned_to": NAME["am_north_1"]})
+    check("and is given somebody the first time it is chosen", r.status_code == 200 and r.json()["data"]["assigned_to"] == NAME["am_north_1"], f"{r.status_code} {r.text[:140]}")
+
+    # ======================================================= 2. stock on the order
+    banner("2. The CEO, the Founder and a super admin read stock beside the lines of an order")
+
+    stocked = make_order("am_north_1", "Stock Lines", qty=5, extra_lines=({"product": "Typed By Hand", "sku": f"NOPE-{TAG}", "qty": 1, "rate": 500, "tax_rate": 18},))
+
+    for who in ("ceo", "founder", "admin"):
+        r = order_as(who, stocked["id"])
+        data = (r.json() or {}).get("data") or {}
+        lines = {l.get("sku"): l for l in data.get("items", [])}
+        check(f"{who} is told stock is shown", r.status_code == 200 and data.get("stock_visible") is True and data.get("stock_unread") is False, f"{r.status_code} {r.text[:120]}")
+        check(f"{who} reads the three units on the shelf against the line", (lines.get(MODEL) or {}).get("instock") == 3, str(lines.get(MODEL)))
+        check(f"{who} gets no figure for a line with no product behind it", f"NOPE-{TAG}" in lines and "instock" not in lines[f"NOPE-{TAG}"], str(lines.get(f"NOPE-{TAG}")))
+
+    # The page sends the lines it was given back when one is changed. The
+    # figure on them is the shelf's, read for that page: it is not saved.
+    seen = order_as("ceo", stocked["id"]).json()["data"]
+    r = api("put", f"/orders/{stocked['id']}", token["ceo"], json={"items": seen["items"]})
+    check("the CEO can save the lines back as they were read", r.status_code == 200, f"{r.status_code} {r.text[:140]}")
+    answer = (r.json() or {}).get("data") or {}
+    check("and what the edit answers still carries the stock and the download flag - the page replaces what it shows with it",
+          answer.get("stock_visible") is True and any(line.get("instock") == 3 for line in answer.get("items", [])) and "can_download_pdf" in answer,
+          str({k: answer.get(k) for k in ("stock_visible", "can_download_pdf")}))
+    r_am = api("put", f"/orders/{stocked['id']}", owner, json={"technical_notes": "Area Manager edit"})
+    answer_am = (r_am.json() or {}).get("data") or {}
+    check("the Area Manager's own edit answers with no stock at all",
+          r_am.status_code == 200 and answer_am.get("stock_visible") is False and "instock" not in json.dumps(answer_am.get("items")), f"{r_am.status_code}")
+    stored = sql("select cast(items as text) from sales_order where id = :id", id=stocked["id"])[0][0]
+    check("and no stock figure was written onto the order", "instock" not in stored, stored[:200])
+
+    for who in ("am_north_1", "zh_north", "avp"):
+        r = order_as(who, stocked["id"])
+        data = (r.json() or {}).get("data") or {}
+        check(f"{who} can open the order", r.status_code == 200, f"{r.status_code}")
+        check(f"{who} is not shown stock - and the response has no figure to find",
+              data.get("stock_visible") is False and "instock" not in json.dumps(data.get("items")), str(data.get("stock_visible")))
+
+    for who in ("ceo", "admin"):
+        listing = api("get", "/orders", token[who], params={"search": f"Stock Lines {TAG}"})
+        listed = {row["id"] for row in rows(listing)} if listing.status_code == 200 else set()
+        check(f"the list of orders, read by {who}, carries no stock - and does contain the order",
+              listing.status_code == 200 and stocked["id"] in listed and '"instock"' not in listing.text, f"{listing.status_code} {sorted(listed)[:5]}")
+
+    # ========================================================= 3. the Inventory page
+    banner("3. The Inventory page needs the tick from Roles & Access")
+
+    # Which of these roles hold the Inventory tick on this database: a release
+    # that has ticked it for sales roles (see DEPLOYING.md) must not fail this.
+    ticked = {row[0] for row in sql(
+        "select r.role_name from role_permissions rp join permissions p on p.id = rp.permission_id "
+        "join roles r on r.id = rp.role_id where p.permission_name = 'inventory.read'")}
+    role_of = {"am_north_1": "Area Manager", "zh_north": "Zonal Head", "avp": "AVP", "ceo": "CEO",
+               "coordinator": "Business Coordinator", "accounts": "Accounts"}
+
+    for who, role in role_of.items():
+        if role in ticked:
+            print(f"  NOTE  {role} holds inventory.read on this database - not expected to be refused")
+            continue
+
+        r = api("get", "/inventory/items", token[who])
+        check(f"{who} is refused the stock list", r.status_code == 403, f"{r.status_code} {r.text[:100]}")
+
+    for who in ("inventory", "admin"):
+        r = api("get", "/inventory/items", token[who], params={"page": 1, "size": 1})
+        check(f"{who} reads it", r.status_code == 200 and r.json().get("data"), f"{r.status_code} {r.text[:100]}")
+
+    first = api("get", "/inventory/items", admin, params={"page": 1, "size": 1}).json()["data"][0]
+    item_id = first.get("_id") or first.get("id")
+
+    for path in (f"/inventory/items/{item_id}/image", f"/inventory/items/{item_id}/label"):
+        refused = api("get", path, owner)
+        allowed = api("get", path, token["inventory"])
+        check(f"an Area Manager is refused {path.rsplit('/', 1)[1]}", refused.status_code == 403, f"{refused.status_code}")
+        check(f"the Inventory role is not", allowed.status_code != 403, f"{allowed.status_code}")
+
+    r = api("get", "/inventory/catalogue", owner, params={"purpose": "order"})
+    check("the Add Product picker still works for sales, with no stock",
+          r.status_code == 200 and r.json().get("stock_visible") is False and '"instock"' not in r.text, f"{r.status_code}")
+    r = api("get", "/inventory/catalogue", token["ceo"], params={"purpose": "order"})
+    check("and shows it to the CEO on the order page", r.status_code == 200 and r.json().get("stock_visible") is True, f"{r.status_code}")
+
+    # ========================================================== 4. permissions follow the account
+    banner("4. Permissions follow the account, not the token")
+
+    role_id = sql("select id from roles where role_name = 'Area Manager'")[0][0]
+    perm_id = sql("select id from permissions where permission_name = :p", p=MANAGE)[0][0]
+    assert not sql("select 1 from role_permissions where role_id = :r and permission_id = :p", r=role_id, p=perm_id), "the Area Manager already holds it"
+
+    # Signed in BEFORE the tick is given.
+    before_grant = login(email_for("am_north_2"), TEAM_PASSWORD)
+    r = api("get", "/approvals/rules", before_grant)
+    check("without the tick the Masters screen is refused", r.status_code == 403, f"{r.status_code}")
+
+    undo.append(("delete from role_permissions where role_id = :r and permission_id = :p", {"r": role_id, "p": perm_id}))
+    sql("insert into role_permissions (id, role_id, permission_id, created_at, updated_at) values (cast(:i as uuid), :r, :p, now(), now())", i=str(uuid.uuid4()), r=role_id, p=perm_id)
+
+    r = api("get", "/approvals/rules", before_grant)
+    check("a tick given today works on a token issued yesterday", r.status_code == 200, f"{r.status_code} {r.text[:100]}")
+
+    holding = login(email_for("am_north_2"), TEAM_PASSWORD)
+    r = api("get", "/approvals/rules", holding)
+    check("and on a fresh one", r.status_code == 200, f"{r.status_code}")
+
+    sql("delete from role_permissions where role_id = :r and permission_id = :p", r=role_id, p=perm_id)
+    undo.pop()
+
+    for name, bearer in (("the token signed in while it was ticked", holding), ("the one signed in before", before_grant)):
+        r = api("get", "/approvals/rules", bearer)
+        check(f"the tick taken away stops {name} at once", r.status_code == 403, f"{r.status_code} {r.text[:100]}")
+
+    # A super admin made ordinary, and an ordinary user made super admin.
+    user_id = sql("select id from users where email = :e", e=email_for("am_north_2"))[0][0]
+    undo.append(("update users set is_super_admin = false where id = :u", {"u": user_id}))
+    sql("update users set is_super_admin = true where id = :u", u=user_id)
+    promoted = login(email_for("am_north_2"), TEAM_PASSWORD)
+    r = api("get", "/approvals/rules", promoted)
+    check("a super admin is let in", r.status_code == 200, f"{r.status_code}")
+
+    ordinary_token_issued_before = before_grant
+    r = api("get", "/approvals/rules", ordinary_token_issued_before)
+    check("and made one, a token from before is let in as well", r.status_code == 200, f"{r.status_code}")
+
+    sql("update users set is_super_admin = false where id = :u", u=user_id)
+    undo.pop()
+
+    r = api("get", "/approvals/rules", promoted)
+    check("made ordinary again, the token that says super admin is refused", r.status_code == 403, f"{r.status_code} {r.text[:100]}")
+    r = api("post", f"/rbac/roles/{role_id}/permissions/{perm_id}", promoted)
+    check("and cannot grant a permission with it", r.status_code == 403, f"{r.status_code} {r.text[:100]}")
+
+    # ===================================================== 5. who may send an order up
+    banner("5. Only the creator, or somebody above them, sends an order for approval")
+
+    def raised_by(who, label):
+        order = make_order("am_north_1", label)
+        return order, send_up(order, who)
+
+    for who in ("am_north_2", "zh_south", "am_south_1", "coordinator", "accounts", "production", "inventory"):
+        order, r = raised_by(who, f"Refused {who}")
+        waiting = api("get", f"/approvals/document/SALES_ORDER/{order['id']}", admin)
+        check(f"{who} cannot send somebody else's order up",
+              r.status_code == 403 and "created this order" in r.text, f"{r.status_code} {r.text[:140]}")
+        check(f"and nothing was started by trying ({who})", not (waiting.json().get("data") if waiting.status_code == 200 else None), waiting.text[:100])
+
+    for who in ("am_north_1", "zh_north", "avp", "ceo", "founder", "admin"):
+        order, r = raised_by(who, f"Allowed {who}")
+        sent = (r.json() or {}).get("data") if r.status_code == 200 else None
+        check(f"{who} can send it up", r.status_code == 200 and sent is not None, f"{r.status_code} {r.text[:140]}")
+        check(f"and it asks for the AVP then the CEO - the creator's chain, not the sender's ({who})",
+              sent is not None and [s["role"] for s in sent["steps"]] == ["AVP", "CEO"], str(sent and sent["steps"]))
+        check(f"recorded as the creator's request ({who})", sent is not None and sent["requested_by_name"] == NAME["am_north_1"], str(sent and sent["requested_by_name"]))
+
+        if who != "am_north_1":
+            history = api("get", f"/orders/{order['id']}/activities", admin).json().get("data") or []
+            check(f"and the order's history says who actually sent it ({who})",
+                  any("on behalf of" in str(a.get("description")) for a in history), str([a.get("description") for a in history][:4]))
+
+    # A superior's send is not stuck: the chain clears and the order confirms.
+    stuck_test = make_order("am_north_1", "Superior Not Stuck")
+    r = send_up(stuck_test, "ceo")
+    approval = r.json()["data"]
+    for _ in range(4):
+        decided = api("put", f"/approvals/{approval['id']}/decide", admin, json={"approve": True, "remarks": "Signed for the test."})
+        approval = decided.json()["data"] if decided.status_code == 200 else approval
+        if approval.get("status") != "PENDING":
+            break
+    check("an order a CEO sent up on an Area Manager's behalf clears and is released", approval.get("status") == "APPROVED" and status_of(stuck_test["id"]) == "CONFIRMED",
+          f"{approval.get('status')} {status_of(stuck_test['id'])}")
+
+    r = send_up({"id": 99999999, "order_number": "SO-NONE"}, "admin")
+    check("an order that does not exist is a 404, not a quiet success", r.status_code == 404, f"{r.status_code} {r.text[:100]}")
+
+    # The same rule for a proposal: its creator, the person it is assigned to,
+    # and their superiors - nobody else.
+    made = api("post", "/quotations/", owner, json={
+        "organization_name": f"Raise Guard Proposal {TAG}", "contact_name": "Access Test",
+        "email": f"raise.{TAG}@mailinator.com", "mobile_number": "+91 9812345670",
+        "quotation_date": now.isoformat(), "validation_date": (now + timedelta(days=30)).isoformat(),
+        "items": [{"sku": MODEL, "product": f"Access Panel {TAG}", "model": MODEL, "quantity": 1, "unit_price": 0, "discount": 0, "tax": 18}],
+    })
+    check("an Area Manager raises a proposal", made.status_code == 200, f"{made.status_code} {made.text[:140]}")
+
+    if made.status_code == 200:
+        quotation_id = made.json()["data"]["id"]
+        created_quotations.append(quotation_id)
+
+        def send_proposal(who, document_id=quotation_id):
+            return api("post", "/approvals", token[who], json={
+                "document_type": "QUOTATION", "document_id": document_id, "document_number": f"QT-{TAG}",
+                "price_type": "ECP", "discount_percent": 0, "document_value": 1000,
+            })
+
+        for who in ("am_north_2", "zh_south", "am_south_1", "accounts", "coordinator"):
+            r = send_proposal(who)
+            check(f"{who} cannot send somebody else's proposal up",
+                  r.status_code == 403 and "created this proposal" in r.text, f"{r.status_code} {r.text[:140]}")
+
+        r = send_proposal("admin", 99999999)
+        check("a proposal that does not exist is a 404", r.status_code == 404 and "Proposal not found" in r.text, f"{r.status_code} {r.text[:100]}")
+
+        for who in ("am_north_1", "zh_north", "ceo", "admin"):
+            r = send_proposal(who)
+            check(f"{who} is not refused (the creator, and those above)", r.status_code != 403, f"{r.status_code} {r.text[:140]}")
+
+    # ============================================================ 6. the coordinator
+    banner("6. The coordinator: 0% takes 0; above 0% the full amount, or the order stays")
+
+    def confirmed_order(label, advance):
+        order = make_order("am_north_1", label, advance=advance)
+        sign_off_order(order, owner)
+        api("put", f"/orders/{order['id']}/status", owner, json={"status": "CONFIRMED"})
+        made = api("post", "/proforma-invoices", owner, json={"sales_order_id": order["id"], "status": "DRAFT", "advance_percent": advance if advance is not None else 30})
+        assert made.status_code < 400, made.text[:160]
+        created_invoices.append(made.json()["data"]["id"])
+        return api("get", f"/orders/{order['id']}", admin).json()["data"]
+
+    def decide(order_id, **body):
+        return api("put", f"/fulfilment/orders/{order_id}/decide", token["coordinator"], json={"approve": True, **body})
+
+    thirty = confirmed_order("Thirty Percent", 30)
+    oid = thirty["id"]
+    expected = round(float(thirty["grand_total"]) * 0.30, 2)
+    check("it is with the coordinator", status_of(oid) == "CONFIRMED", status_of(oid))
+
+    for label, amount in (("nothing", 0), ("a negative figure", -500), ("a hundred rupees short", expected - 100), ("one rupee short", expected - 1)):
+        r = decide(oid, advance_amount=amount)
+        check(f"{label} is refused, saying what the terms ask",
+              r.status_code == 400 and "30%" in r.text and "does not go on to Accounts" in r.text if amount >= 0 else r.status_code == 400,
+              f"{r.status_code} {r.text[:200]}")
+        check(f"and the order stays with the coordinator ({label})", status_of(oid) == "CONFIRMED", status_of(oid))
+
+    r = decide(oid, advance_amount=float(thirty["grand_total"]) + 1000)
+    check("more than the order is worth is refused", r.status_code == 400 and "more than the order" in r.text, f"{r.status_code} {r.text[:140]}")
+
+    r = decide(oid)
+    check("no figure at all is refused", r.status_code == 400, f"{r.status_code} {r.text[:140]}")
+
+    r = decide(oid, advance_amount=expected)
+    check("the calculated amount is accepted", r.status_code == 200 and status_of(oid) == "ADVANCE_ACCEPTED", f"{r.status_code} {r.text[:200]}")
+    invoice = api("get", f"/proforma-invoices/{created_invoices[-1]}", admin).json()["data"]
+    check("and is written on the invoice", abs(float(invoice["amount_paid"]) - expected) < 0.01, str(invoice["amount_paid"]))
+    check("the order moves on to accounts from there", api("post", f"/orders/{oid}/process", token["coordinator"]).status_code == 200 and status_of(oid) == "ORDER_PROCESSED", status_of(oid))
+
+    over = confirmed_order("Paid More", 30)
+    more = round(float(over["grand_total"]) * 0.30 + 500, 2)
+    r = decide(over["id"], advance_amount=more)
+    check("more than the terms ask is accepted", r.status_code == 200 and status_of(over["id"]) == "ADVANCE_ACCEPTED", f"{r.status_code} {r.text[:160]}")
+
+    zero = confirmed_order("No Advance", 0)
+    zid = zero["id"]
+    r = decide(zid, advance_amount=-1)
+    check("at 0% a negative figure is still refused", r.status_code == 400, f"{r.status_code}")
+    r = decide(zid, advance_amount=0, remarks="Pay against delivery.")
+    check("at 0% an advance of 0 is accepted", r.status_code == 200 and status_of(zid) == "ADVANCE_ACCEPTED", f"{r.status_code} {r.text[:200]}")
+    history = api("get", f"/orders/{zid}/activities", admin).json().get("data") or []
+    check("and the order's history says nothing was asked for",
+          any("No advance asked for" in str(a.get("description")) for a in history), str([a.get("description") for a in history][:3]))
+    r = api("post", f"/orders/{zid}/process", token["coordinator"])
+    check("it goes on to accounts", r.status_code == 200 and status_of(zid) == "ORDER_PROCESSED", f"{r.status_code} {r.text[:140]}")
+    r = api("put", f"/fulfilment/orders/{zid}/decide", token["accounts"], json={"approve": True, "remarks": "Nothing due up front."})
+    check("accounts verify it with no payment date, as nothing was paid", r.status_code == 200 and status_of(zid) == "PAYMENT_VERIFIED", f"{r.status_code} {r.text[:200]}")
+
+    zero_paid = confirmed_order("No Advance But Paid", 0)
+    r = decide(zero_paid["id"], advance_amount=750)
+    invoice = api("get", f"/proforma-invoices/{created_invoices[-1]}", admin).json()["data"]
+    check("at 0% money that did arrive is still recorded", r.status_code == 200 and abs(float(invoice["amount_paid"]) - 750) < 0.01, f"{r.status_code} {invoice.get('amount_paid')}")
+
+    # ======================================================== 7. the Masters permission
+    banner("7. The Masters permission is the super admin's to give")
+
+    zh_role = sql("select id from roles where role_name = 'Zonal Head'")[0][0]
+    zh_held_it = bool(sql("select 1 from role_permissions where role_id = :r and permission_id = :p", r=zh_role, p=perm_id))
+    undo.append(("delete from role_permissions where role_id = :r and permission_id = :p", {"r": role_id, "p": perm_id}))
+    sql("insert into role_permissions (id, role_id, permission_id, created_at, updated_at) values (cast(:i as uuid), :r, :p, now(), now())", i=str(uuid.uuid4()), r=role_id, p=perm_id)
+    holder = login(email_for("am_north_2"), TEAM_PASSWORD)
+
+    r = api("get", "/approvals/rules", holder)
+    check("somebody holding it can open Sales Order Approval", r.status_code == 200, f"{r.status_code}")
+    r = api("post", f"/rbac/roles/{zh_role}/permissions/{perm_id}", holder)
+    check("but cannot give it to another role", r.status_code == 403 and "Super Admin" in r.text, f"{r.status_code} {r.text[:120]}")
+    check("and nothing was granted by trying", zh_held_it or not sql("select 1 from role_permissions where role_id = :r and permission_id = :p", r=zh_role, p=perm_id))
+    r = api("delete", f"/rbac/roles/{role_id}/permissions/{perm_id}", holder)
+    check("nor take it away from their own role - or anybody's", r.status_code == 403, f"{r.status_code} {r.text[:120]}")
+
+    if zh_held_it:
+        print("  NOTE  the Zonal Head role already holds it on this database - not granted or taken away by this test")
+    else:
+        r = api("post", f"/rbac/roles/{zh_role}/permissions/{perm_id}", admin)
+        check("the super admin can give it", r.status_code in (200, 201), f"{r.status_code} {r.text[:120]}")
+        undo.append(("delete from role_permissions where role_id = :r and permission_id = :p", {"r": zh_role, "p": perm_id}))
+    r = api("get", "/approvals/rules", token["zh_north"])
+    check("and the person it was given to can use it at once", r.status_code == 200, f"{r.status_code}")
+    r = api("get", "/approvals/rules", token["admin"])
+    check("a super admin always can, with or without the tick", r.status_code == 200, f"{r.status_code}")
+
+finally:
+    banner("8. Putting everything back")
+
+    try:
+        from sqlalchemy import text
+
+        from app.database.mongodb import sync_mongo_db
+        from app.database.postgres import SessionLocal
+        from app.services.inventory_service import InventoryService
+
+        for statement, params in reversed(undo):
+            sql(statement, **params)
+
+        removed_units = InventoryService.items_col.delete_many({"serial_number": {"$in": SERIALS}}).deleted_count
+
+        if created_orders:
+            sync_mongo_db["inventory_movements"].delete_many({"order_id": {"$in": created_orders}})
+
+        session = SessionLocal()
+
+        def run(statement, **params):
+            try:
+                session.execute(text(statement), params)
+            except Exception as exc:  # noqa: BLE001
+                session.rollback()
+                print("   could not clear:", str(exc).split("\n")[0][:90])
+
+        if created_invoices:
+            run("delete from notifications where module = 'proforma_invoice' and entity_id = any(:ids)", ids=created_invoices)
+            run("delete from sales_proforma_invoice_activity where proforma_invoice_id = any(:ids)", ids=created_invoices)
+            run("delete from sales_proforma_invoice where id = any(:ids)", ids=created_invoices)
+
+        if created_quotations:
+            run("delete from notifications where module = 'quotation' and entity_id = any(:ids)", ids=created_quotations)
+            run("delete from sales_approval where document_type = 'QUOTATION' and document_id = any(:ids)", ids=created_quotations)
+            run("delete from sales_quotation_activity where quotation_id = any(:ids)", ids=created_quotations)
+            run("delete from sales_quotation where id = any(:ids)", ids=created_quotations)
+
+        if created_orders:
+            run("delete from notifications where module = 'sales_order' and entity_id = any(:ids)", ids=created_orders)
+            run("delete from sales_approval where document_type = 'SALES_ORDER' and document_id = any(:ids)", ids=created_orders)
+            run("delete from sales_order_activity where sales_order_id = any(:ids)", ids=created_orders)
+            from seed_sales_team import drop_customers_from
+
+            drop_customers_from(created_orders)
+            run("delete from sales_order where id = any(:ids)", ids=created_orders)
+
+        session.commit()
+
+        left = session.execute(text("select count(*) from sales_order where id = any(:ids)"), {"ids": created_orders or [0]}).scalar()
+        admins = session.execute(text("select count(*) from users where is_super_admin and email = :e"), {"e": email_for("am_north_2")}).scalar()
+        granted = session.execute(text("select count(*) from role_permissions rp join permissions p on p.id = rp.permission_id where p.permission_name = :p"), {"p": MANAGE}).scalar()
+        session.close()
+
+        print(f"   removed {len(created_orders)} orders, {removed_units} catalogue units")
+        check("every order it made is gone", left == 0, str(left))
+        check("Deepa Iyer is not left a super admin", admins == 0, str(admins))
+        check("the Masters permission is held by exactly the roles that held it before", granted == (granted_before or 0), f"{granted} vs {granted_before}")
+    except Exception as exc:  # noqa: BLE001
+        print("   cleanup failed:", exc)
+        failed.append("cleanup")
+
+print(f"\n{len(passed)} passed, {len(failed)} failed")
+
+for name in failed:
+    print("  FAILED:", name)
+
+sys.exit(1 if failed else 0)

@@ -756,6 +756,19 @@ def _same_value(field: str, before, after) -> bool:
     return plain(before) == plain(after)
 
 
+def _person_name(user: User) -> str:
+    """A person as the order screens write them: first and last name, or the
+    address when they have neither."""
+
+    return f"{user.first_name or ''} {user.last_name or ''}".strip() or user.email
+
+
+def _name_key(name) -> str:
+    """A name for comparing: spacing and case ignored."""
+
+    return " ".join(str(name or "").split()).lower()
+
+
 def _confirmed_onwards(target: str) -> bool:
     """Whether this status is past the point of being a draft.
 
@@ -1184,32 +1197,42 @@ class SalesOrderService:
         SalesOrderService.assert_can_edit(order, current_user, db)
 
     @staticmethod
-    def assert_can_edit(
-        order: SalesOrder,
-        current_user: dict,
-        db: Session,
-    ) -> None:
-        if current_user.get("is_super_admin", False):
-            return
+    def _in_reach(order: SalesOrder, current_user: dict, db: Session) -> bool:
+        """Whether the order is this person's to act on: they created it, or
+        its creator is below them in the reporting line (within a sales
+        company they work for), or they are a super admin.
 
-        user_id = current_user.get("user_id")
+        One rule, asked by editing an order and by sending it for approval,
+        so the two cannot disagree about whose order it is.
+        """
+
+        if current_user.get("is_super_admin", False):
+            return True
 
         # Orders migrated from Mongo may have no creator recorded.
         if order.creator_id is None:
-            return
+            return True
 
-        if str(order.creator_id) == user_id:
-            return
+        if str(order.creator_id) == str(current_user.get("user_id")):
+            return True
 
         from app.services.company_scope_service import CompanyScopeService
 
         visible_ids = get_visible_creator_user_ids(current_user, db)
 
-        if (
+        return bool(
             visible_ids
             and str(order.creator_id) in visible_ids
             and CompanyScopeService.works_for_sales_company(order.company_id, current_user, db)
-        ):
+        )
+
+    @staticmethod
+    def assert_can_edit(
+        order: SalesOrder,
+        current_user: dict,
+        db: Session,
+    ) -> None:
+        if SalesOrderService._in_reach(order, current_user, db):
             return
 
         # A desk holding the order stands outside the sales reporting line:
@@ -1345,6 +1368,18 @@ class SalesOrderService:
         last_name = current_user.get("last_name", "")
         creator_name = f"{first_name} {last_name}".strip() or "User"
 
+        # Assigned To is never left empty. Not sent at all, it is the person
+        # raising the order - the same default the screen starts on. Sent
+        # blank, or naming somebody they may not assign to, it is refused.
+        if request.assigned_to is None:
+            mine = next(
+                (p["name"] for p in SalesOrderService.assignees(current_user, db) if p["is_me"]),
+                creator_name,
+            )
+            request.assigned_to = mine
+        else:
+            request.assigned_to = SalesOrderService.resolve_assignee(request.assigned_to, current_user, db)
+
         from app.services.company_scope_service import CompanyScopeService
 
         order = SalesOrder(
@@ -1435,6 +1470,117 @@ class SalesOrderService:
         return order
 
     @staticmethod
+    def assert_can_send_for_approval(
+        order: SalesOrder,
+        current_user: dict,
+        db: Session,
+    ) -> None:
+        """Only the person who created the order, or somebody above them in
+        the reporting line (or a super admin), may send it for approval.
+
+        The same reach as editing it, without the exception editing makes for
+        the desk holding the order: accounts or production work an approved
+        order, they do not ask for its approval. An order with no creator
+        recorded (migrated from the old system) cannot be placed, so, as for
+        editing, it is not held to this.
+        """
+
+        if SalesOrderService._in_reach(order, current_user, db):
+            return
+
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Only the person who created this order, or somebody above them "
+                "in the reporting line, can send it for approval."
+            ),
+        )
+
+    @staticmethod
+    def assignees(current_user: dict, db: Session) -> list[dict]:
+        """The people an order can be assigned to by this person: themselves
+        and everyone below them in the reporting line, however many steps
+        down - and, for a super admin, everyone. Active people only, the
+        person asking first, then by name.
+
+        The one list the New Sales Order screen offers and the one the server
+        checks a posted name against, so the two cannot disagree.
+        """
+
+        from app.services.hierarchy_service import HierarchyService
+
+        visible = HierarchyService.visible_user_ids(current_user, db)
+        query = db.query(User).filter(User.is_active.is_(True))
+
+        if visible is not None:
+            query = query.filter(User.id.in_([UUID(str(v)) for v in visible]))
+
+        me = str(current_user.get("user_id") or "")
+
+        people = [
+            {"id": str(user.id), "name": _person_name(user), "is_me": str(user.id) == me}
+            for user in query.all()
+        ]
+
+        return sorted(people, key=lambda p: (not p["is_me"], p["name"].lower()))
+
+    @staticmethod
+    def resolve_assignee(name, current_user: dict, db: Session) -> str:
+        """The name an order is assigned to, as that person is recorded, or
+        a 400 saying why not.
+
+        Required: a blank is refused, not defaulted - who it is assigned to
+        is chosen. It has to be a person this one may assign to (see
+        assignees), matched without regard to case or extra spaces.
+        """
+
+        wanted = " ".join(str(name or "").split())
+
+        if not wanted:
+            raise HTTPException(
+                status_code=400,
+                detail="Assigned To is required: choose who this order is assigned to.",
+            )
+
+        for person in SalesOrderService.assignees(current_user, db):
+            if _name_key(person["name"]) != _name_key(wanted):
+                continue
+
+            # Elsewhere the app finds the person behind an order's Assigned To
+            # by their name alone (who is told about it, who owns the customer
+            # it creates). A name two active people share would point at the
+            # wrong one half the time, so it is not accepted for somebody else;
+            # for yourself it is the same name the order has always carried.
+            if not person["is_me"]:
+                sharing = sum(
+                    1
+                    for (first, last, email) in db.query(User.first_name, User.last_name, User.email)
+                    .filter(User.is_active.is_(True))
+                    .all()
+                    if _name_key(f"{first or ''} {last or ''}".strip() or email) == _name_key(wanted)
+                )
+
+                if sharing > 1:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"More than one person is called {person['name']}, so an order "
+                            "cannot be assigned to that name. Ask an admin to make the names "
+                            "different first."
+                        ),
+                    )
+
+            return person["name"]
+
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{wanted} is not someone you can assign an order to. Choose yourself "
+                "or somebody below you in the reporting line."
+            ),
+        )
+
+    @staticmethod
     def update(
         order_id: int,
         request,
@@ -1444,6 +1590,18 @@ class SalesOrderService:
         order = SalesOrderService.get_by_id(order_id, db)
 
         SalesOrderService.assert_can_edit(order, current_user, db)
+
+        # Who it is assigned to is required, and chosen from the people this
+        # person may assign to. Not sent, or sent back unchanged, it is not
+        # asked again: an order raised before this was a free-text field, and
+        # what it carries stays. A blank that is sent is always refused.
+        posted_assignee = getattr(request, "assigned_to", None)
+
+        if posted_assignee is not None:
+            posted = _name_key(posted_assignee)
+
+            if not posted or posted != _name_key(order.assigned_to):
+                request.assigned_to = SalesOrderService.resolve_assignee(posted_assignee, current_user, db)
 
         check_order_details(
             getattr(request, "customer_information", None),

@@ -381,7 +381,8 @@ def coordinate_order(order_id: int, amount: float | None = None) -> bool:
     An approved order goes to the coordinator before accounts: they accept
     the advance and process it. A test about accounts or the warehouse
     should not have to restate that, so the seeded coordinator accepts the
-    advance already on the invoice (or ``amount``) and processes the order.
+    advance the order's payment terms work out to (or ``amount``) and
+    processes the order.
     Nobody stands in for them here, a super admin included.
 
     Returns True when the order reached accounts.
@@ -393,12 +394,13 @@ def coordinate_order(order_id: int, amount: float | None = None) -> bool:
     order = api("get", f"/orders/{order_id}", admin).json()["data"]
 
     if amount is None:
-        amount = float(order.get("advance_received") or 0) or round(
-            float(order.get("grand_total") or 0)
-            * float(order.get("advance_percent") or 30)
-            / 100,
-            2,
-        )
+        # What the payment terms work out to on the order's own value - the
+        # amount the coordinator has to enter (0 on 0% terms) - or what the
+        # invoice already holds, if that is more.
+        percent = order.get("advance_percent")
+        percent = 30.0 if percent is None else float(percent)
+        expected = round(float(order.get("grand_total") or 0) * percent / 100, 2)
+        amount = max(float(order.get("advance_received") or 0), expected)
 
     accepted = api(
         "put", f"/fulfilment/orders/{order_id}/decide", coordinator,

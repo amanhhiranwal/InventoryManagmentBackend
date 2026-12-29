@@ -361,6 +361,52 @@ class ApprovalService:
         )
 
     @staticmethod
+    def _assert_may_raise(
+        document_type: str,
+        document_id: int,
+        current_user: dict,
+        db: Session,
+    ) -> None:
+        """Refuse an approval raised by somebody with no say over the document.
+
+        A sales order: its creator or somebody above them. A proposal: the
+        same people it may be modified by (its creator, the person it is
+        assigned to, and their superiors). A super admin may raise either.
+        """
+
+        if document_type == ApprovalDocument.SALES_ORDER:
+            from app.models.sales_order import SalesOrder
+            from app.services.sales_order_service import SalesOrderService
+
+            order = db.query(SalesOrder).filter(SalesOrder.id == document_id).first()
+
+            if order is None:
+                raise HTTPException(status_code=404, detail="Sales order not found.")
+
+            SalesOrderService.assert_can_send_for_approval(order, current_user, db)
+            return
+
+        from app.models.quotation import Quotation
+        from app.services.quotation_service import QuotationService
+
+        quotation = db.query(Quotation).filter(Quotation.id == document_id).first()
+
+        if quotation is None:
+            raise HTTPException(status_code=404, detail="Proposal not found.")
+
+        try:
+            QuotationService.assert_can_modify(quotation, current_user, db)
+        except HTTPException:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Only the person who created this proposal, the person it is "
+                    "assigned to, or somebody above them in the reporting line "
+                    "can send it for approval."
+                ),
+            )
+
+    @staticmethod
     def request(
         document_type: str,
         document_id: int,
@@ -385,6 +431,12 @@ class ApprovalService:
 
         if document_type not in ApprovalDocument.ALL:
             raise HTTPException(status_code=400, detail="Unknown document type.")
+
+        # Whose it is decides who may send it up: the person who made it, or
+        # somebody above them. Checked first - an approval on a document the
+        # caller has no hand in must not be started, nor say what is wrong
+        # with it.
+        ApprovalService._assert_may_raise(document_type, document_id, current_user, db)
 
         if document_type == ApprovalDocument.SALES_ORDER:
             from app.models.sales_order import SalesOrder
@@ -428,11 +480,21 @@ class ApprovalService:
         if deepest is not None:
             discount_percent = max(float(discount_percent or 0), deepest)
 
-        requester = (
+        sender = (
             db.query(User)
             .filter(User.id == UUID(str(current_user["user_id"])))
             .first()
         )
+
+        # Whose order it is decides who has to sign, not who pressed the
+        # button. A superior may send a subordinate's order up (see
+        # _assert_may_raise); the chain is then the creator's, exactly as the
+        # guard that stops the order being confirmed works it out - the
+        # superior simply signs their own step when it comes to them. Were it
+        # built for the superior, a CEO sending an Area Manager's order up
+        # would be told it "needs no approval" and the order would still be
+        # refused at Confirmed.
+        requester = ApprovalService._owner_of(document_type, document_id, sender, db)
 
         marked_up = ApprovalService.above_list_price(document_type, document_id, db)
 
@@ -506,10 +568,45 @@ class ApprovalService:
         db.commit()
         db.refresh(approval)
 
+        if sender is not None and requester is not None and sender.id != requester.id:
+            # Said on the order, so who actually sent it up is not lost behind
+            # the name the approval is recorded under.
+            from app.models.sales_order import SalesOrder
+            from app.services.sales_order_service import SalesOrderService
+
+            order = db.query(SalesOrder).filter(SalesOrder.id == document_id).first()
+
+            if order is not None:
+                SalesOrderService.record_activity(
+                    db,
+                    order,
+                    action="Sent For Approval",
+                    description=f"Sent for approval by {_name(sender)} on behalf of {_name(requester)}.",
+                    user_id=str(sender.id),
+                )
+
         ApprovalService._hold_document(approval, db)
         ApprovalService._announce(approval, db, event="raised")
 
         return approval
+
+    @staticmethod
+    def _owner_of(document_type: str, document_id: int, sender, db: Session):
+        """The person a sales order's approval is worked out for: the one who
+        created it. Anything else (a proposal, an order with no creator
+        recorded) is worked out for whoever sent it."""
+
+        if document_type != ApprovalDocument.SALES_ORDER or sender is None:
+            return sender
+
+        from app.models.sales_order import SalesOrder
+
+        order = db.query(SalesOrder).filter(SalesOrder.id == document_id).first()
+
+        if order is None or order.creator_id is None or str(order.creator_id) == str(sender.id):
+            return sender
+
+        return db.query(User).filter(User.id == order.creator_id).first() or sender
 
     @staticmethod
     def realign_pending(db: Session, apply: bool = True) -> list[dict]:

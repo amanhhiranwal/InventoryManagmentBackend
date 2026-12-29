@@ -698,7 +698,7 @@ def editing_the_advance() -> None:
     # What is not a change to what was agreed.
     for label, fields in (
         ("a note", {"remarks": "Called the customer."}),
-        ("a change of salesperson", {"assigned_to": "Someone Else", "sales_executive": "Someone Else"}),
+        ("a change of who it is assigned to", {"assigned_to": "Amit Verma", "sales_executive": "Someone Else"}),
         ("an annexure", {"attachments": [{"name": "site-photo.pdf"}]}),
         ("the same customer name posted back", {"customer_name": "Probe"}),
         ("the same PO date posted back with a clock time on it", {"po_date": datetime(2026, 11, 3, 17, 45)}),

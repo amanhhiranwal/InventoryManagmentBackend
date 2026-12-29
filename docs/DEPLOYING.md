@@ -108,7 +108,7 @@ The pipeline runs, in order:
 | `sync_schema.py` | before switchover | tables and columns - `sales_warranty_term`, `users.location` |
 | `apply_crm_workflow_schema.py` | before switchover | the workflow tables |
 | `check_and_seed_db.py` | after | the sales roles and the super admin |
-| `apply_release_setup.py` | after | **menus, warranty terms, the Founder role and its place above the CEO, the `sales_approval.manage` permission, and - once - the sales orders already waiting for approval** |
+| `apply_release_setup.py` | after | **menus, warranty terms, the Founder role and its place above the CEO, the `sales_approval.manage` permission, and - once - the sales orders already waiting for approval and the orders with nobody assigned** |
 
 So the Reporting Chart and Warranty Terms appear in Masters, the Founder
 exists and outranks the CEO, Sales Order Approval gets its own tick on
@@ -118,10 +118,21 @@ nothing to remember.
 
 `apply_release_setup.py` is idempotent and reports what it did.
 
-**Order matters for the product pickers: deploy the frontend first, then the
-backend.** The backend no longer sends `instock` to anyone who may not see
-it, and a browser tab still running the old frontend reads a missing figure
-as zero and shows every product as out of stock until it is reloaded.
+**Order matters: deploy the frontend first, then the backend - and do the
+two back to back, outside working hours.**
+
+- The backend no longer sends `instock` to anyone who may not see it, and a
+  browser tab still running the old frontend reads a missing figure as zero
+  and shows every product as out of stock until it is reloaded. That is why
+  the frontend goes first.
+- The new order form reads `/orders/assignees` and will not save without
+  Assigned To. Until the backend is live that call fails, so **nobody can save a
+  new or edited sales order between the frontend going live and the backend going
+  live** (a few minutes). Merge the backend as soon as the frontend pipeline is
+  green.
+- A tab that was open on the old frontend posts a free-text Assigned To that the
+  new backend refuses ("Assigned To is required..."). Tell people to refresh the
+  page after the deploy; nothing is lost, the order just has to be saved again.
 
 **The "Pending orders" step writes to real people.** It works out again, from
 each order's own advance, who an order waiting for approval is with now; an
@@ -136,6 +147,64 @@ docker exec -w /app backend_app python apply_release_setup.py --preview-pending
 ```
 
 If any order fails the step fails, is not marked done, and says which.
+
+**Assigned To.** The order form now starts on the person signed in and offers
+only them and the people below them; it is required, and the server refuses a
+name outside that list. Orders raised before this have the old free-text value,
+often empty ("Unassigned" on every list). The "Unassigned orders" step gives
+each of those to the person who raised it, once (a marker setting), and never
+over a name somebody typed. An order whose raiser is not recorded is left as it
+is. Nothing to run by hand; it reports how many it gave. To see first, on the
+live database, changing nothing:
+
+```bash
+docker exec -w /app backend_app python apply_release_setup.py --preview-unassigned
+```
+
+Assigned To is stored as a name, and other parts of the app find the person
+behind it by that name. So the server refuses to assign an order to somebody
+whose name another active person also has, and asks for the names to be made
+different first. Check the live database for such pairs before the deploy:
+
+```sql
+SELECT lower(trim(coalesce(first_name,'') || ' ' || coalesce(last_name,''))) AS name, count(*)
+FROM users WHERE is_active GROUP BY 1 HAVING count(*) > 1;
+```
+
+(None on the development database.) Someone assigned an order who did not
+create it cannot open it: orders are visible by their creator. That is how it
+already worked for the free-text field; say so to the team, or ask for the
+assignee to be given access.
+
+**Access now follows the account, not the login token.** Every request reads
+the person's permissions and super-admin flag from the database (one extra
+query), so a tick taken off a role - or a super admin made ordinary - stops
+working on the next click rather than when their token runs out, and a tick
+given works at once. Nobody has to sign in again. Check Roles & Access once
+after the deploy: anything that only ever worked because an old token carried
+it is gone.
+
+**The Inventory page needs its own tick.** The stock list, the pictures and the
+labels (`GET /inventory/items` and its `/image` and `/label`) now require
+`inventory.read` as ticked on Roles & Access. Having the sales menu no longer
+reads them. The Add Product pickers (`/inventory/catalogue`) are unchanged.
+Before deploying, look at which roles should have the Inventory page and tick it
+for them; on the development database only the Inventory role holds it. On the
+live database:
+
+```sql
+SELECT r.role_name, bool_or(p.permission_name = 'inventory.read') AS has_inventory_page,
+       bool_or(p.permission_name = 'sales.menu') AS has_sales_menu
+FROM roles r
+LEFT JOIN role_permissions rp ON rp.role_id = r.id
+LEFT JOIN permissions p ON p.id = rp.permission_id
+GROUP BY r.role_name ORDER BY r.role_name;
+```
+
+A role with `has_sales_menu` and not `has_inventory_page` is one that used to read
+stock this way and will not now. Tick `inventory.read` on Roles & Access for the
+ones that should keep it, before or straight after the deploy; nothing else needs
+signing in again.
 
 ---
 
@@ -350,3 +419,15 @@ If you would rather not have it, the buttons disappear by removing the
 - Raise a dealer order with no discount and confirm it is held for the
   founder.
 - A proposal at any discount should save as a draft and need no approval.
+- On a new sales order, Assigned To starts on you and lists only you and the
+  people below you. As an Area Manager it lists only you.
+- As the CEO, the Founder or a super admin, open an approved order: the
+  products table has an In Stock column. As an AVP it does not.
+- As the business coordinator: an order on 30% terms cannot be accepted
+  until the full advance is entered; an order on 0% accepts 0 and goes on to
+  Accounts.
+- Try to send somebody else's order for approval as their peer: it is refused.
+  As their Zonal Head, AVP or the CEO it goes up with the Area Manager's chain
+  (AVP then CEO) and the order's history says who sent it.
+- Open an order as the CEO, change a quantity: the In Stock column and the
+  Download button are still there afterwards.

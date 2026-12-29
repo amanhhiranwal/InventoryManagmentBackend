@@ -11,7 +11,10 @@ empty. /inventory/catalogue is what the pickers read instead:
     when they ask for the sales order page (purpose=order) - never to an
     Area Manager, a Zonal Head, an AVP or the desks, whatever they ask for;
   * an issued unit is not counted;
-  * the Inventory page's own list stays narrowed to their companies;
+  * the Inventory page's own list is not where the pickers read from: it takes
+    the Inventory tick from Roles & Access, which a salesperson does not need
+    to pick a product (how it is narrowed to a person's companies is checked in
+    test_hierarchy_and_company_scope.py and test_full_sales_flow.py);
   * signed out, nothing.
 
 Run seed_sales_team.py first.
@@ -121,11 +124,11 @@ try:
     finally:
         items.delete_one({"_id": added})
 
-    scoped = rows(api("get", "/inventory/items", zonal))
+    listing = api("get", "/inventory/items", zonal)
     check(
-        "the Inventory page's list stays narrowed to their companies",
-        all(row.get("company_id") in (None, "", *companies) for row in scoped),
-        str(len(scoped)),
+        "the Inventory page's own list is refused without the Inventory tick, while the pickers still work",
+        listing.status_code == 403 and theirs.status_code == 200 and len(products) > 0,
+        f"{listing.status_code} {listing.text[:100]}",
     )
 
     # A role that can only read leads is not let in by the inventory.read

@@ -18,6 +18,27 @@ class RBACRepository:
     def get_user(db: Session, user_id: str):
         return db.query(User).filter(User.id == user_id).first()
 
+    @staticmethod
+    def permission_names_for_user(db: Session, user_id) -> set[str]:
+        """Every permission this person's roles grant today - one query.
+
+        Read from the database each time it is asked, never from a login
+        token: a permission taken off a role has to stop working at once, not
+        when the token the person signed in with runs out.
+        """
+
+        from app.models.user_role import UserRole
+
+        rows = (
+            db.query(Permission.permission_name)
+            .join(RolePermission, RolePermission.permission_id == Permission.id)
+            .join(UserRole, UserRole.role_id == RolePermission.role_id)
+            .filter(UserRole.user_id == user_id)
+            .all()
+        )
+
+        return {row[0] for row in rows}
+
     # =========================
     # Permission CRUD
     # =========================

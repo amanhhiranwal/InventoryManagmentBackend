@@ -86,22 +86,15 @@ def require_permission(permission_name: str):
         if current_user.get("is_super_admin"):
             return current_user
 
-        # Collect user permissions from JWT token
-        user_permissions = set(current_user.get("permissions", []))
+        # Read from the account on every request, never from the login token:
+        # a permission taken off a role stops working at once, and one given
+        # works at once. A database error is an error here - it is not read
+        # as "no permissions", nor as "whatever the token said".
+        from app.repositories.rbac_repository import RBACRepository
 
-        # Try fetching live DB permissions if available
-        user_id = current_user.get("user_id")
-        if user_id:
-            try:
-                from app.repositories.rbac_repository import RBACRepository
-                user_obj = RBACRepository.get_user(db, user_id)
-                if user_obj and user_obj.roles:
-                    for role in user_obj.roles:
-                        role_perms = RBACRepository.get_role_permissions(db, role.id)
-                        for p in role_perms:
-                            user_permissions.add(p.permission_name)
-            except Exception:
-                pass
+        user_permissions = RBACRepository.permission_names_for_user(
+            db, current_user.get("user_id")
+        )
 
         target_keys = ALIAS_MAP.get(permission_name, {permission_name})
 
@@ -133,12 +126,7 @@ def require_granted(permission_name: str):
 
         from app.repositories.rbac_repository import RBACRepository
 
-        user = RBACRepository.get_user(db, current_user.get("user_id"))
-        granted = {
-            p.permission_name
-            for role in (user.roles if user else [])
-            for p in RBACRepository.get_role_permissions(db, role.id)
-        }
+        granted = RBACRepository.permission_names_for_user(db, current_user.get("user_id"))
 
         if permission_name not in granted:
             raise HTTPException(

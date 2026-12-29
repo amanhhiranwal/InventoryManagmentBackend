@@ -60,8 +60,11 @@ from app.services.sales_order_pdf_service import (  # noqa: E402
     SalesOrderPDFService,
     sales_order_attachment,
 )
+from app.controllers.sales_order_controller import SalesOrderController  # noqa: E402
 from app.services.stock_visibility_service import (  # noqa: E402
     approval_step_sees_stock,
+    line_stock_key,
+    lines_with_stock,
     user_sees_stock,
 )
 from test_email_recipients import World  # noqa: E402
@@ -115,14 +118,28 @@ def banner(title: str) -> None:
     print(f"\n{title}")
 
 
+#: A model all of whose units have been issued: the picker no longer offers it
+#: (so it is not in SHELF), but it is still a product the business sells.
+SOLD_OUT_MODEL = "sold-out-model-9"
+
+
 class FakeShelf:
-    """Stands in for the inventory collection: the aggregation's answer."""
+    """Stands in for the inventory collection: the aggregation's answer.
+
+    The picker's catalogue (the pipeline that starts by dropping issued units)
+    is answered with ``rows``; the one that lists every model ever stocked,
+    issued or not, with those keys plus the sold-out one.
+    """
 
     def __init__(self, rows):
         self.rows = rows
 
     def aggregate(self, pipeline):
-        return iter([dict(row) for row in self.rows])
+        if pipeline and "$match" in pipeline[0]:
+            return iter([dict(row) for row in self.rows])
+
+        every = [(row["model_number"].strip() or row["name"].strip()).lower() for row in self.rows]
+        return iter([{"_id": key} for key in [*every, SOLD_OUT_MODEL]])
 
 
 def _no_smtp(*args, **kwargs):
@@ -336,6 +353,10 @@ def the_sku_to_stock_map() -> None:
     check("a product with no model number is keyed by its name", held.get("cable without a model") == 12.0, str(held))
     check("a product with nothing on the shelf is there, at zero", held.get("standee-x") == 0.0, str(held))
     check("a warranty term is not on the shelf", "warranty:4 years" not in held)
+    check("a model with every unit issued is still a product, at zero", held.get(SOLD_OUT_MODEL) == 0.0, str(held.get(SOLD_OUT_MODEL)))
+    check("a key nobody ever stocked is not there", "never-stocked" not in held)
+    check("and the sold-out one does not change what the others read",
+          held.get('75" cpx-ys 3576') == 4721.0 and held.get("ops-i5") == 4.0)
 
 
 # ----------------------------------------------------------------------
@@ -507,6 +528,93 @@ def after_approval_is_unchanged() -> None:
         check("nothing went wrong behind the scenes", tap.errors == [], str(tap.errors))
 
 
+# ----------------------------------------------------------------------
+# 8. The order page's own lines
+# ----------------------------------------------------------------------
+def reader(world: World, key: str) -> dict:
+    return {**as_user(world, key), "user_id": _IdText(world.id_of(key))}
+
+
+class _IdText(str):
+    """A user id as the token carries it (text), which the in-memory database,
+    stricter than Postgres about UUID columns, will also accept in a query."""
+
+    @property
+    def hex(self) -> str:
+        return self.replace("-", "")
+
+
+def the_order_page() -> None:
+    banner("8. Reading one order: stock beside its lines for the people who may see it")
+
+    world = World()
+    order = add_order(world)
+
+    with tapped():
+        shown, unread = lines_with_stock(LINES)
+
+    check("each product line gets what the shelf holds",
+          [line.get("instock") for line in shown[:3]] == [4721.0, 4.0, 0.0], str([line.get("instock") for line in shown]))
+    check("a line with no product behind it gets none", "instock" not in shown[3], str(shown[3]))
+    check("and the stock was read", unread is False)
+    check("the lines it was given are not changed", all("instock" not in line for line in LINES))
+    check("each line it hands back is its own copy", all(a is not b for a, b in zip(shown, LINES)))
+
+    # How a line finds its shelf: its SKU, else its model, spacing and case ignored.
+    check("the key is the SKU, trimmed and lower-cased", line_stock_key({"sku": "  OPS-I5 "}) == "ops-i5")
+    check("with no SKU it is the model", line_stock_key({"model": "OPS-I5"}) == "ops-i5")
+    check("the SKU wins over the model", line_stock_key({"sku": "A", "model": "B"}) == "a")
+    check("a line with neither has no key", line_stock_key({}) == "" and line_stock_key({"sku": None, "model": ""}) == "")
+
+    odd_lines = [
+        {"sku": "  OPS-I5 ", "qty": 1},
+        {"model": "STANDEE-X", "qty": 1},
+        {"sku": SOLD_OUT_MODEL.upper(), "qty": 3},
+        {"sku": "NEVER-STOCKED", "qty": 1},
+        {"product": "typed by hand", "qty": 1},
+    ]
+
+    with tapped():
+        odd, _ = lines_with_stock(odd_lines)
+
+    check("a SKU with stray spaces and capitals still finds its product", odd[0].get("instock") == 4.0, str(odd[0]))
+    check("a line with only a model finds it", odd[1].get("instock") == 0.0, str(odd[1]))
+    check("a sold-out product reads 0, so the page can say how short it is", odd[2].get("instock") == 0.0, str(odd[2]))
+    check("a product nobody ever stocked, and a line typed by hand, get no figure",
+          "instock" not in odd[3] and "instock" not in odd[4], str([odd[3], odd[4]]))
+
+    with tapped():
+        for key in SEES:
+            data = SalesOrderController.get_by_id(order.id, world.db, reader(world, key))["data"]
+            held = [line.get("instock") for line in data["items"]]
+            check(f"{key} is shown stock against the order's lines",
+                  data["stock_visible"] is True and data["stock_unread"] is False and held[:3] == [4721.0, 4.0, 0.0] and held[3] is None, str(held))
+
+        for key in ("am", "zonal", "avp"):
+            body = SalesOrderController.get_by_id(order.id, world.db, reader(world, key))
+            data = body["data"]
+            check(f"{key} reads the same order with no stock - not hidden by the page, absent from the response",
+                  data["stock_visible"] is False and "stock_unread" not in data and "4721" not in json.dumps(body) and "instock" not in json.dumps(data["items"]), str(data["stock_visible"]))
+
+    def broken():
+        raise RuntimeError("the inventory database is down")
+
+    tap = Tap()
+    handler = _Handler(tap)
+    logging.getLogger("app.services.stock_visibility_service").addHandler(handler)
+
+    try:
+        with tapped(), patch.object(InventoryService, "instock_by_sku", staticmethod(broken)):
+            data = SalesOrderController.get_by_id(order.id, world.db, reader(world, "ceo"))["data"]
+    finally:
+        logging.getLogger("app.services.stock_visibility_service").removeHandler(handler)
+
+    check("with the shelf unreadable the order still opens", data["id"] == order.id and len(data["items"]) == len(LINES))
+    check("and says stock could not be read, rather than drawing an empty shelf",
+          data["stock_visible"] is True and data["stock_unread"] is True and all("instock" not in line for line in data["items"]), str(data.get("stock_unread")))
+    check("and the failure is logged", any("Could not read stock" in m for m in tap.errors), str(tap.errors))
+
+
 def main() -> int:
     who_may_see_stock()
     the_catalogue()
@@ -515,6 +623,7 @@ def main() -> int:
     the_approval_asks()
     the_download()
     after_approval_is_unchanged()
+    the_order_page()
 
     print()
 

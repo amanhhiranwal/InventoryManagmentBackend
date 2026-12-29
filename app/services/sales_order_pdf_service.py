@@ -141,7 +141,9 @@ def _stock_cell(item: dict, qty: float, on_shelf: dict[str, float] | None, style
     if on_shelf is None:
         return _p("n/a", style)
 
-    sku = str(item.get("sku") or item.get("model") or "").strip().lower()
+    from app.services.stock_visibility_service import line_stock_key
+
+    sku = line_stock_key(item)
 
     if sku not in on_shelf:
         return _p("-", style)

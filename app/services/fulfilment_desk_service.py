@@ -819,23 +819,56 @@ class FulfilmentDeskService:
         Written onto the proforma invoice the way a payment typed there is,
         so the invoice, the order and the accounts desk all carry the same
         figure - accounts used to open an order and read an advance of
-        nothing. Less than the terms ask for is allowed, because accepting
-        a part payment is the coordinator's call; the note says so.
+        nothing.
+
+        The payment terms decide what has to be entered:
+
+          * An advance above 0%: at least the amount the terms work out to
+            (the order's value times the percentage). Less is refused and the
+            order stays with the coordinator - it does not reach Accounts
+            until that amount is in. More is accepted, up to what the order
+            is worth.
+          * An advance of 0%: nothing is asked, so 0 is accepted and the
+            order goes on to Accounts. Anything received anyway is recorded.
         """
 
+        import math
+
+        from app.core.approvals import effective_advance
         from app.services.proforma_invoice_service import ProformaInvoiceService
+        from app.services.quotation_service import format_inr
 
         try:
             amount = float(amount or 0)
         except (TypeError, ValueError):
-            amount = 0.0
+            raise HTTPException(status_code=400, detail="The advance received must be a number.") from None
 
-        grand_total = float(order.grand_total or 0)
-
-        if amount <= 0:
+        if not math.isfinite(amount) or amount < 0:
             raise HTTPException(
                 status_code=400,
-                detail="Enter the advance received before accepting it.",
+                detail="The advance received must be a number, and not less than 0.",
+            )
+
+        grand_total = float(order.grand_total or 0)
+        percent = effective_advance(order.advance_percent)
+        expected = round(grand_total * percent / 100, 2)
+
+        # Above 0% something has to be received, however small the order is: a
+        # tolerance of 50 paise must not let an order worth a rupee through on
+        # nothing, for accounts will not verify an advance that was asked for
+        # and never recorded.
+        if percent > 0 and (amount <= 0 or amount + 0.5 < expected):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"The payment terms ask for {percent:g}% advance - {format_inr(expected)}. "
+                    + (
+                        "Enter the advance received before accepting it; "
+                        if amount <= 0
+                        else f"{format_inr(amount)} is short of that; "
+                    )
+                    + "the order does not go on to Accounts until at least that amount is in."
+                ),
             )
 
         if amount > grand_total + 0.5:
@@ -856,18 +889,18 @@ class FulfilmentDeskService:
                 ),
             )
 
+        if amount <= 0:
+            # Terms with no advance and none paid: nothing to put on the
+            # invoice. The invoice is still required above, as accounts ask
+            # for it when they verify the order.
+            return f"No advance asked for ({percent:g}%), and none received."
+
         ProformaInvoiceService.record_advance(invoice, amount, current_user, db)
         db.refresh(order)
-
-        percent = float(order.advance_percent if order.advance_percent is not None else 30)
-        expected = round(grand_total * percent / 100, 2)
-
-        from app.services.quotation_service import format_inr
 
         return (
             f"{format_inr(amount)} received against {invoice.pi_number or 'the invoice'}; "
             f"the terms ask for {percent:g}% ({format_inr(expected)})."
-            + (" Accepted short of the terms." if amount + 0.5 < expected else "")
         )
 
     @staticmethod

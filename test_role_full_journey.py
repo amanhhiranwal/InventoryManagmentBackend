@@ -406,13 +406,14 @@ try:
             r = decide("coordinator", advance_amount=0)
             check("an advance of nothing is refused", r.status_code == 400, f"{r.status_code}")
             received = round(grand * advance / 100, 2)
+            r = decide("coordinator", advance_amount=received - 100)
+            check("so is one short of the terms, and the order stays with the coordinator",
+                  r.status_code == 400 and status_of() == "CONFIRMED", f"{r.status_code} {status_of()}")
         else:
-            r = decide("coordinator", advance_amount=0)
-            note = f"{r.status_code} {r.text[:110]}"
-            print(f"  NOTE  no advance asked, and the coordinator accepting nothing gets: {note}")
-            received = 1000.0
+            # No advance is asked for, so the coordinator accepts 0.
+            received = 0.0
 
-        r = decide("coordinator", advance_amount=received, remarks="Received by NEFT.")
+        r = decide("coordinator", advance_amount=received, remarks="Received by NEFT." if received else "Pay against delivery.")
         check("the coordinator accepts what was received", r.status_code == 200 and status_of() == "ADVANCE_ACCEPTED", f"{r.status_code} {r.text[:140]}")
 
         r = api("post", f"/orders/{oid}/process", token["coordinator"])

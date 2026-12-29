@@ -256,6 +256,26 @@ class InventoryService:
         }
     }
 
+    @staticmethod
+    def _model_key_expression() -> dict:
+        """The key a product is grouped by: its model number, or its name when
+        the model is missing or blank (the sheet leaves Model Number optional),
+        lower-cased. The picker, the stock lookup and an order line's SKU all
+        agree on it."""
+
+        def text(field: str) -> dict:
+            return {"$trim": {"input": {"$toString": {"$ifNull": [field, ""]}}}}
+
+        return {
+            "$toLower": {
+                "$cond": [
+                    {"$eq": [text("$attributes.model_number"), ""]},
+                    text("$name"),
+                    text("$attributes.model_number"),
+                ]
+            }
+        }
+
     @classmethod
     def picker_catalogue(cls, include_stock: bool = False) -> list[dict]:
         """Every product on the shelf, one row per model, for the Add Product pickers.
@@ -271,20 +291,7 @@ class InventoryService:
         stock_visibility_service, not here.
         """
 
-        def text(field: str) -> dict:
-            return {"$trim": {"input": {"$toString": {"$ifNull": [field, ""]}}}}
-
-        # The model, or the name when the model is missing or blank - the
-        # sheet leaves Model Number optional.
-        model_key = {
-            "$toLower": {
-                "$cond": [
-                    {"$eq": [text("$attributes.model_number"), ""]},
-                    text("$name"),
-                    text("$attributes.model_number"),
-                ]
-            }
-        }
+        model_key = cls._model_key_expression()
 
         pipeline = [
             {"$match": {"issued": {"$ne": True}}},
@@ -341,12 +348,25 @@ class InventoryService:
         A line's SKU is its model number, or its name where the product has
         no model - the same key the picker groups by - so this agrees with
         what the sales order page shows the CEO and the Founder.
+
+        A model whose every unit has been issued is no longer offered by the
+        picker, but it is still a product: it is here at 0, so an order line
+        for it reads "0, short by N" rather than being mistaken for a line
+        with no product behind it. A key nobody ever stocked is not here.
         """
 
-        return {
+        held = {
             (row["model_number"].strip() or row["name"].strip()).lower(): float(row["instock"])
             for row in cls.picker_catalogue(include_stock=True)
         }
+
+        for row in cls.items_col.aggregate([{"$group": {"_id": cls._model_key_expression()}}]):
+            key = row.get("_id")
+
+            if key and key not in held:
+                held[key] = 0.0
+
+        return held
 
     @classmethod
     def _scope(cls, search, company_id, current_user, db) -> dict:

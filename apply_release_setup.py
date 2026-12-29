@@ -292,6 +292,77 @@ def master_access(db) -> str:
     return f"{made} permission(s) added, {granted} grant(s) made to roles that already could"
 
 
+UNASSIGNED_MARKER = "unassigned_orders_given_to_their_creator"
+
+
+def _orders_with_no_assignee(db):
+    """Every sales order whose Assigned To is empty, with those that can be
+    given to somebody (their creator is recorded) separated from those that
+    cannot."""
+
+    from sqlalchemy import func
+
+    from app.models.sales_order import SalesOrder
+
+    empty = (
+        db.query(SalesOrder)
+        .filter(func.coalesce(func.trim(SalesOrder.assigned_to), "") == "")
+        .order_by(SalesOrder.id)
+        .all()
+    )
+
+    giveable = [o for o in empty if (o.creator_name or "").strip()]
+    return giveable, [o for o in empty if not (o.creator_name or "").strip()]
+
+
+def preview_unassigned(db) -> int:
+    """What the "Unassigned orders" step would do, changing nothing. Run with
+    ``--preview-unassigned`` on the database the deploy will run against."""
+
+    done = db.query(AppSetting).filter(AppSetting.key == UNASSIGNED_MARKER).first()
+    giveable, left = _orders_with_no_assignee(db)
+
+    print("Orders with nobody assigned\n")
+    print(f"  step already run (marker set): {'yes - it will not run again' if done else 'no'}")
+    print(f"  would be given to their creator: {len(giveable)}")
+    print(f"  left as they are (no creator recorded): {len(left)}")
+
+    for order in giveable[:8]:
+        print(f"    {order.order_number or order.id}: -> {order.creator_name.strip()}")
+
+    if len(giveable) > 8:
+        print(f"    ... and {len(giveable) - 8} more")
+
+    print("\nNothing was changed.")
+    return 0
+
+
+def unassigned_orders(db) -> str:
+    """No sales order says "Unassigned" any more.
+
+    Assigned To is required on a new order and starts as the person raising
+    it. An order raised before that, with the field left empty, is given to
+    the person who raised it - the one who has been looking after it - so the
+    list, the filters and the order page name somebody. Once, on the first
+    deploy with this release (a marker setting); only orders whose Assigned To
+    is empty and whose creator is known are touched, and nobody's choice is
+    overwritten.
+    """
+
+    if db.query(AppSetting).filter(AppSetting.key == UNASSIGNED_MARKER).first():
+        return "already done"
+
+    blank, _ = _orders_with_no_assignee(db)
+
+    for order in blank:
+        order.assigned_to = order.creator_name.strip()
+
+    db.add(AppSetting(key=UNASSIGNED_MARKER, value="1"))
+    db.commit()
+
+    return f"{len(blank)} order(s) with no one assigned given to the person who raised them"
+
+
 def sales_approval_access(db) -> str:
     """Sales Order Approval gets a tick of its own on Roles & Access.
 
@@ -429,6 +500,7 @@ STEPS = [
     ("Pending approvals", coordinator_pending_approvals),
     ("Master access", master_access),
     ("Sales approval", sales_approval_access),
+    ("Unassigned orders", unassigned_orders),
     ("Pending orders", pending_sales_approvals),
     ("Warehouses", warehouses),
 ]
@@ -459,6 +531,9 @@ def main() -> int:
 
     if "--preview-pending" in sys.argv:
         return preview_pending(db)
+
+    if "--preview-unassigned" in sys.argv:
+        return preview_unassigned(db)
 
     print("Applying release setup\n")
 
