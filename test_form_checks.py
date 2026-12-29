@@ -102,8 +102,12 @@ try:
     })
     check("but not sent for approval", refused(sent, "PAN is required"), f"{sent.status_code} {sent.text[:120]}")
 
+    # An order with an advance cannot be confirmed before it has been sent up
+    # and signed (the AVP then the CEO), so the approval refusal now comes
+    # ahead of the PAN one on this route; the PAN is what stops it being sent.
     confirmed = api("put", f"/orders/{draft['id']}/status", owner, json={"status": "CONFIRMED"})
-    check("nor confirmed", refused(confirmed, "PAN is required"), f"{confirmed.status_code} {confirmed.text[:120]}")
+    still = api("get", f"/orders/{draft['id']}", owner).json()["data"]["status"]
+    check("nor confirmed", confirmed.status_code in (400, 409) and still == "DRAFT", f"{confirmed.status_code} {still} {confirmed.text[:120]}")
 
     fixed = api("put", f"/orders/{draft['id']}", owner, json={
         "customer_information": {"registration": "Registered", "pan": "AAACQ7899Q"},

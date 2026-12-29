@@ -332,11 +332,11 @@ if __name__ == "__main__":
 def sign_off_order(order: dict, raiser_token: str) -> dict | None:
     """Clear the approval a sales order now needs, so a test can move on.
 
-    Every order ends with the founder, whatever the discount - which is
-    the point of the approval suite, and in the way of every other one.
-    A test about invoicing or fulfilment should not have to restate the
-    chain, so this raises the request and signs it off as the super
-    admin, who stands in for any step.
+    An order with an advance goes to the AVP then the CEO, and one with
+    none to the founder - which is the point of the approval suite, and in
+    the way of every other one. A test about invoicing or fulfilment should
+    not have to restate the chain, so this raises the request and signs it
+    off as the super admin, who stands in for any step.
 
     Returns the approval, or None where the order needed none.
     """

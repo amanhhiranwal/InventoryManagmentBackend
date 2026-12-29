@@ -1,18 +1,19 @@
 """Who signs a sales order, for every role that can raise one.
 
-The rule, as the business states it:
+The rule, as the business states it - the advance payment in the order's
+payment terms decides, whatever the customer type or the discount:
 
-  * An Area Manager and a Zonal Head own no discount at all. Any discount
-    they give goes up the whole line - AVP, then CEO, then the founder.
-  * An AVP owns the first 10%. Inside that, nobody signs. Past it, the
-    CEO and then the founder.
-  * The CEO owns 20% the same way. Past it, the founder.
-  * The founder owns any figure, so nothing of theirs needs approval.
+  * an advance of more than 0%: the AVP, then the CEO. Not the founder.
+  * no advance (0%): the founder, directly.
+
+Whoever raised the order is taken off the list for the levels they hold:
+
+  * An Area Manager and a Zonal Head hold none, so they are asked as above.
+  * An AVP's own order with an advance goes to the CEO alone.
+  * The CEO's own order with an advance needs nobody; with no advance, the
+    founder.
+  * The founder's order needs nobody.
   * A super admin stands outside the sales line and needs nobody.
-
-And dealer price is a separate question: selling through the channel is
-the founder's call, so a dealer order goes to them whatever the discount
-- unless the founder raised it, or a super admin did.
 
 Three things are checked for every combination, because a chain that is
 right on paper is still broken if the person it names cannot open the
@@ -53,49 +54,38 @@ RAISERS = [
     ("Super Admin", ADMIN_EMAIL),
 ]
 
-#: raiser -> case -> the chain the rule asks for.
+#: raiser -> the chain for an order with an advance, and for one with none.
 #: An empty list means nobody signs and the order is theirs to confirm.
-EXPECTED = {
-    "Area Manager": {
-        "ECP 0%": [], "ECP 8%": ["AVP", "CEO", "Founder"],
-        "ECP 18%": ["AVP", "CEO", "Founder"], "ECP 25%": ["AVP", "CEO", "Founder"],
-        "DTP 0%": ["Founder"], "DTP 25%": ["Founder"],
-    },
-    "Zonal Head": {
-        "ECP 0%": [], "ECP 8%": ["AVP", "CEO", "Founder"],
-        "ECP 18%": ["AVP", "CEO", "Founder"], "ECP 25%": ["AVP", "CEO", "Founder"],
-        "DTP 0%": ["Founder"], "DTP 25%": ["Founder"],
-    },
-    # Owns the first 10%.
-    "AVP": {
-        "ECP 0%": [], "ECP 8%": [],
-        "ECP 18%": ["CEO", "Founder"], "ECP 25%": ["CEO", "Founder"],
-        "DTP 0%": ["Founder"], "DTP 25%": ["Founder"],
-    },
-    # Owns the first 20%.
-    "CEO": {
-        "ECP 0%": [], "ECP 8%": [], "ECP 18%": [], "ECP 25%": ["Founder"],
-        "DTP 0%": ["Founder"], "DTP 25%": ["Founder"],
-    },
-    # Owns any figure, and dealer price is their own call.
-    "Founder": {
-        "ECP 0%": [], "ECP 8%": [], "ECP 18%": [], "ECP 25%": [],
-        "DTP 0%": [], "DTP 25%": [],
-    },
-    # Outside the sales line.
-    "Super Admin": {
-        "ECP 0%": [], "ECP 8%": [], "ECP 18%": [], "ECP 25%": [],
-        "DTP 0%": [], "DTP 25%": [],
-    },
+WITH_ADVANCE = {
+    "Area Manager": ["AVP", "CEO"],
+    "Zonal Head": ["AVP", "CEO"],
+    "AVP": ["CEO"],
+    "CEO": [],
+    "Founder": [],
+    "Super Admin": [],
+}
+WITHOUT_ADVANCE = {
+    "Area Manager": ["Founder"],
+    "Zonal Head": ["Founder"],
+    "AVP": ["Founder"],
+    "CEO": ["Founder"],
+    "Founder": [],
+    "Super Admin": [],
 }
 
+#: (label, price type, discount, advance %). The customer type and the
+#: discount are there to show they change nothing.
 CASES = [
-    ("ECP 0%", "ECP", 0),
-    ("ECP 8%", "ECP", 8),
-    ("ECP 18%", "ECP", 18),
-    ("ECP 25%", "ECP", 25),
-    ("DTP 0%", "DP", 0),
-    ("DTP 25%", "DP", 25),
+    ("ECP 0% disc, 30% advance", "ECP", 0, 30),
+    ("ECP 8% disc, 30% advance", "ECP", 8, 30),
+    ("ECP 18% disc, 30% advance", "ECP", 18, 30),
+    ("ECP 25% disc, 100% advance", "ECP", 25, 100),
+    ("DTP 0% disc, 30% advance", "DP", 0, 30),
+    ("DTP 25% disc, 50% advance", "DP", 25, 50),
+    ("ECP 0% disc, no advance", "ECP", 0, 0),
+    ("ECP 25% disc, no advance", "ECP", 25, 0),
+    ("DTP 0% disc, no advance", "DP", 0, 0),
+    ("DTP 25% disc, no advance", "DP", 25, 0),
 ]
 
 passed, failed = [], []
@@ -128,13 +118,14 @@ try:
 
         who = tokens[role]
 
-        for label, price_type, discount in CASES:
-            expected = EXPECTED[role][label]
+        for label, price_type, discount, advance in CASES:
+            expected = (WITH_ADVANCE if advance > 0 else WITHOUT_ADVANCE)[role]
 
             order = api("post", "/orders", who, json={
                 "customer_name": f"Matrix {TAG} {role}",
                 "company_name": "Synergy North Agro",
                 "customer_type": "Dealer" if price_type == "DP" else "End Customer",
+                "advance_percent": advance,
                 "state": "Delhi",
                 "items": [{
                     "product": "Panel",

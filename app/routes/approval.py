@@ -15,8 +15,9 @@ from app.core.approvals import (
 )
 from app.database.dependencies import get_db
 from app.middleware.auth_middleware import get_current_user
-from app.middleware.permission_middleware import require_super_admin
+from app.middleware.permission_middleware import require_permission, require_super_admin
 from app.models.approval import ApprovalDocument, ApprovalStatus
+from app.services import approval_rules_service
 from app.services.approval_service import ApprovalService, DOCUMENT_LABELS, serialize_approval
 from app.services.company_profile_service import CompanyProfileService
 
@@ -148,8 +149,42 @@ def save_matrix(
 
     return {
         "success": True,
-        "message": "Approval bands saved. New proposals use them straight away.",
+        "message": "Approval bands saved. They are kept for reference: who signs a sales order follows from its advance payment.",
         "data": get_matrix(db, current_user)["data"],
+    }
+
+
+@router.get("/rules")
+def get_rules(
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission(approval_rules_service.MANAGE_PERMISSION)),
+):
+    """Who signs a sales order, by its advance payment - the two lists the
+    Sales Order Approval master edits. For whoever holds
+    sales_approval.manage."""
+
+    return {"success": True, "data": approval_rules_service.describe(db)}
+
+
+class RulesRequest(BaseModel):
+    with_advance: list[str]
+    without_advance: list[str]
+
+
+@router.put("/rules")
+def save_rules(
+    request: RulesRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission(approval_rules_service.MANAGE_PERMISSION)),
+):
+    """Replace both lists. Checked again here whatever the screen sent: each
+    approver has to be a role that exists, none twice, and neither list may
+    be empty. Orders already in approval keep the steps they were given."""
+
+    return {
+        "success": True,
+        "message": "Saved. Orders sent for approval from now on follow these.",
+        "data": approval_rules_service.save(request.model_dump(), db),
     }
 
 
@@ -159,14 +194,18 @@ def preview_chain(
     discount_percent: float = 0.0,
     customer_type: str | None = None,
     document_type: str | None = None,
+    advance_percent: float | None = None,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
 ):
     """Who would have to approve this, without raising anything.
 
-    ``customer_type`` is what the form actually knows, and the price list
-    follows from it. ``price_type`` is still accepted for anything asking
-    the question directly.
+    For a sales order it is the advance in the payment terms that decides:
+    ``advance_percent`` above 0 goes to the AVP then the CEO, 0 to the
+    Founder, and a form that does not say is on the standard split.
+    ``customer_type`` still says which price list applies, and
+    ``price_type`` is accepted for anything asking the question directly;
+    neither changes who signs.
     """
 
     from app.core.approvals import price_type_for
@@ -191,7 +230,8 @@ def preview_chain(
     )
 
     chain = ApprovalService.chain_for(
-        price_type, discount_percent, asker, db, document_type
+        price_type, discount_percent, asker, db, document_type,
+        advance_percent=advance_percent,
     )
 
     return {
@@ -200,7 +240,8 @@ def preview_chain(
             "chain": chain,
             "price_type": price_type,
             "reason": describe_chain(
-                price_type, discount_percent, db, document_type, chain
+                price_type, discount_percent, db, document_type, chain,
+                advance_percent=advance_percent,
             ),
             "needs_approval": bool(chain),
             "ceilings": {

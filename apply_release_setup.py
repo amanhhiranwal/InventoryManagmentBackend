@@ -344,6 +344,37 @@ def master_access(db) -> str:
     return f"{made} permission(s) added, {granted} grant(s) made to roles that already could"
 
 
+def sales_approval_access(db) -> str:
+    """Sales Order Approval gets a tick of its own on Roles & Access.
+
+    Masters > Sales Order Approval - who signs a sales order, by its advance
+    payment - was a page only a super admin could open. It now opens, and
+    saves, for whoever holds sales_approval.manage, which a super admin
+    always does and Roles & Access hands to anyone else. Nobody is given it
+    here: the page was super-admin-only, so nobody loses anything and nobody
+    gains approval power by a deploy.
+
+    The menu entry moves onto the new key in the Menus step. Safe to run
+    again: the row is only made if it is not there.
+    """
+
+    from app.models.permission import Permission
+
+    name = "sales_approval.manage"
+
+    if db.query(Permission).filter(Permission.permission_name == name).first():
+        return "already there"
+
+    db.add(Permission(
+        permission_name=name,
+        module="approval",
+        description="Set who signs a sales order, by its advance payment (Masters > Sales Order Approval)",
+    ))
+    db.commit()
+
+    return "permission added; nobody is given it - a super admin has it, Roles & Access hands it out"
+
+
 def product_categories(db) -> str:
     """The Product Categories master, filled from the stock item list.
     Only names it does not have yet are added, so edits made under
@@ -402,6 +433,7 @@ STEPS = [
     ("Product categories", product_categories),
     ("Pending approvals", coordinator_pending_approvals),
     ("Master access", master_access),
+    ("Sales approval", sales_approval_access),
     ("Warehouses", warehouses),
 ]
 

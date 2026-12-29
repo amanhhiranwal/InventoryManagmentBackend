@@ -1,25 +1,24 @@
-"""The discount approval chain, run by the seeded Sales team.
+"""The sales order approval chain, run by the seeded Sales team.
 
 Approval sits on the sales order. A proposal is a price put in front of a
 customer to see what they say, and needs no signature to go out; the
 order is the commitment, and that is what climbs the chain.
 
-Run seed_sales_team.py first. An Area Manager raises orders at four
-discount levels and checks each goes to the right people:
+Who signs follows from the advance payment in the order's payment terms,
+and from nothing else:
 
-     0%  ->  nobody
-    10%  ->  their own AVP, and nobody else's
-    18%  ->  the AVP, then the CEO
-    25%  ->  the AVP, the CEO, then the founder
+    an advance of more than 0%  ->  the AVP, then the CEO (not the founder)
+    no advance (0%)             ->  the founder, directly
 
-A dealer order goes to the founder whatever the discount, because the
-question there is not how much has been given away but whether we sell
-through the channel at all.
+Run seed_sales_team.py first. An Area Manager raises orders at different
+discounts, on different customer types, with and without a line sold above
+its list price, and checks that none of that changes who is asked - and that
+an order is held while the chain runs and released when it clears.
 
 It also checks that a proposal needs no approval and can be emailed
-without one, that the order is held while the chain runs and released
-when it clears, that a rejection hands it back, and that another zone's
-deal is not yours to approve.
+without one, that a rejection hands it back, that another zone's deal is
+not yours to approve, and that changing the advance on an approved order
+sends it back up.
 
 The last section opens the approval email itself and clicks Approve in
 it, the way the person who receives it would: the buttons have to be in
@@ -58,6 +57,24 @@ def banner(title):
     print(f"\n{title}")
 
 
+RULES_KEY = "sales_order_approval_rules"
+
+
+def stored_rules():
+    """The Sales Order Approval setting as the database holds it, or None."""
+
+    from sqlalchemy import text
+
+    from app.database.postgres import SessionLocal
+
+    with SessionLocal() as db:
+        return db.execute(text("select value from app_setting where key = :k"), {"k": RULES_KEY}).scalar()
+
+
+#: Taken before anything is changed, and put back exactly - the lists are
+#: the business's, and this suite changes them to prove they are followed.
+rules_before = stored_rules()
+
 token = {}
 created_quotations = []
 created_approvals = []
@@ -82,7 +99,7 @@ try:
     print("Signed in as the super admin and the team.")
 
     # ------------------------------------------------------------ matrix
-    banner("1. The discount matrix")
+    banner("1. The discount bands (kept for reference) and the preview, which follows the advance")
 
     matrix = api("get", "/approvals/matrix", admin).json()["data"]
     bands = {b["role"]: b for b in matrix["bands"]}
@@ -91,95 +108,85 @@ try:
     check("the CEO carries up to 20%", bands["CEO"]["to_percent"] == 20.0, str(bands.get("CEO")))
     check("past that it is the founder", bands["Founder"]["to_percent"] is None, str(bands.get("Founder")))
 
-    def preview(discount, price_type="ECP", document_type="SALES_ORDER"):
-        return api(
-            "get", "/approvals/preview", token["am_north_1"],
-            params={
-                "price_type": price_type,
-                "discount_percent": discount,
-                "document_type": document_type,
-            },
-        ).json()["data"]
+    def preview(discount, price_type="ECP", document_type="SALES_ORDER", advance=None, who="am_north_1"):
+        params = {
+            "price_type": price_type,
+            "discount_percent": discount,
+            "document_type": document_type,
+        }
+
+        if advance is not None:
+            params["advance_percent"] = advance
+
+        return api("get", "/approvals/preview", token[who], params=params).json()["data"]
 
     # The preview is asked as somebody: who signs depends on who is
-    # asking, because a discount inside your own authority is yours to
-    # give. These are asked as an Area Manager, who owns none of it - so
-    # any discount at all goes up the whole line.
-    check(
-        "an undiscounted order needs nobody",
-        preview(0)["chain"] == [],
-        str(preview(0)["chain"]),
-    )
-    check(
-        "an Area Manager's 5% goes up the line",
-        preview(5)["chain"] == ["AVP", "CEO", "Founder"],
-        str(preview(5)["chain"]),
-    )
-    check(
-        "and so does their 10%, because none of it is theirs to give",
-        preview(10)["chain"] == ["AVP", "CEO", "Founder"],
-        str(preview(10)["chain"]),
-    )
-    check("12% the same", preview(12)["chain"] == ["AVP", "CEO", "Founder"], str(preview(12)["chain"]))
-    check("20% the same", preview(20)["chain"] == ["AVP", "CEO", "Founder"], str(preview(20)["chain"]))
-    check(
-        "25% the same",
-        preview(25)["chain"] == ["AVP", "CEO", "Founder"],
-        str(preview(25)["chain"]),
-    )
+    # asking, because the levels you hold are yours already. These are
+    # asked as an Area Manager, who holds none of them. A form that does
+    # not say what the advance is is on the standard 30%.
+    for discount in (0, 5, 10, 12, 20, 25):
+        check(
+            f"an Area Manager's order at {discount}% goes AVP then CEO - the discount decides nothing",
+            preview(discount)["chain"] == ["AVP", "CEO"],
+            str(preview(discount)["chain"]),
+        )
 
-    # The same questions asked by the people who do own some of it.
-    def preview_as(role_token, discount, price_type="ECP"):
-        return api(
-            "get", "/approvals/preview", role_token,
-            params={
-                "price_type": price_type,
-                "discount_percent": discount,
-                "document_type": "SALES_ORDER",
-            },
-        ).json()["data"]["chain"]
+    for advance in (1, 30, 50, 100):
+        check(
+            f"a {advance}% advance: AVP then CEO",
+            preview(0, advance=advance)["chain"] == ["AVP", "CEO"],
+            str(preview(0, advance=advance)["chain"]),
+        )
 
     check(
-        "an AVP's 8% is the AVP's own call",
-        preview_as(token["avp"], 8) == [],
-        str(preview_as(token["avp"], 8)),
+        "and the reason names the advance, not the discount",
+        "30% advance" in preview(25, advance=30)["reason"] and "discount" not in preview(25, advance=30)["reason"].lower(),
+        preview(25, advance=30)["reason"],
     )
     check(
-        "past their 10% it goes to the CEO and the founder",
-        preview_as(token["avp"], 18) == ["CEO", "Founder"],
-        str(preview_as(token["avp"], 18)),
+        "no advance goes to the founder",
+        preview(0, advance=0)["chain"] == ["Founder"],
+        str(preview(0, advance=0)["chain"]),
     )
     check(
-        "the CEO's 18% is the CEO's own call",
-        preview_as(token["ceo"], 18) == [],
-        str(preview_as(token["ceo"], 18)),
+        "whatever the discount",
+        preview(40, advance=0)["chain"] == ["Founder"],
+        str(preview(40, advance=0)["chain"]),
     )
     check(
-        "past their 20% it goes to the founder",
-        preview_as(token["ceo"], 25) == ["Founder"],
-        str(preview_as(token["ceo"], 25)),
-    )
-    check(
-        "nothing of the founder's own needs approving",
-        preview_as(token["founder"], 25) == [],
-        str(preview_as(token["founder"], 25)),
-    )
-    check(
-        "and dealer price is the founder's to set",
-        preview_as(token["founder"], 0, "DP") == [],
-        str(preview_as(token["founder"], 0, "DP")),
+        "and the reason says so",
+        "No advance" in preview(0, advance=0)["reason"] and "Founder" in preview(0, advance=0)["reason"],
+        preview(0, advance=0)["reason"],
     )
 
-    # The dealer question is not how much has been given away.
+    # The same questions asked by the people who hold some of the levels.
+    def preview_as(role, discount, price_type="ECP", advance=None):
+        return preview(discount, price_type, advance=advance, who=role)["chain"]
+
+    check("an AVP's own order with an advance goes to the CEO alone", preview_as("avp", 8) == ["CEO"], str(preview_as("avp", 8)))
+    check("whatever the discount", preview_as("avp", 18) == ["CEO"], str(preview_as("avp", 18)))
+    check("the CEO's own order with an advance needs nobody", preview_as("ceo", 18) == [], str(preview_as("ceo", 18)))
+    check("whatever the discount", preview_as("ceo", 25) == [], str(preview_as("ceo", 25)))
+    check("nothing of the founder's own needs approving", preview_as("founder", 25) == [], str(preview_as("founder", 25)))
+    check("with no advance, even the CEO's order goes to the founder", preview_as("ceo", 0, advance=0) == ["Founder"], str(preview_as("ceo", 0, advance=0)))
+    check("and an AVP's", preview_as("avp", 0, advance=0) == ["Founder"], str(preview_as("avp", 0, advance=0)))
+    check("but not the founder's own", preview_as("founder", 0, advance=0) == [], str(preview_as("founder", 0, advance=0)))
+
+    # The customer type decides the price list, not who signs.
     check(
-        "an undiscounted dealer order goes to the founder",
-        preview(0, "DP")["chain"] == ["Founder"],
+        "a dealer order with an advance goes AVP then CEO, not to the founder",
+        preview(0, "DP")["chain"] == ["AVP", "CEO"],
         str(preview(0, "DP")["chain"]),
     )
     check(
-        "and a discounted one goes to the founder too",
-        preview(30, "DP")["chain"] == ["Founder"],
+        "a discounted one the same",
+        preview(30, "DP")["chain"] == ["AVP", "CEO"],
         str(preview(30, "DP")["chain"]),
+    )
+    check(
+        "a dealer order with no advance goes to the founder",
+        preview(0, "DP", advance=0)["chain"] == ["Founder"],
+        str(preview(0, "DP", advance=0)["chain"]),
     )
 
     # A proposal is not a commitment, so nothing signs it.
@@ -195,15 +202,18 @@ try:
     )
 
     # ------------------------------------------------------- a quotation
-    banner("2. An Area Manager raises a discounted sales order")
+    banner("2. An Area Manager raises a discounted sales order (with an advance)")
 
     customer_types = {
         row["name"]: row["id"]
         for row in rows(api("get", "/customer-types/", admin))
     }
 
-    def make_order(label, discount, customer_type=None, who="am_north_1"):
-        """An order on the real catalogue, so the server prices it itself."""
+    def make_order(label, discount, customer_type=None, who="am_north_1", advance=None):
+        """An order on the real catalogue, so the server prices it itself.
+
+        ``advance`` is the advance payment percentage in its payment terms;
+        left out, the order is on the standard 30%."""
 
         payload = {
             "customer_name": f"{label} {TAG}",
@@ -224,6 +234,9 @@ try:
         if customer_type:
             payload["customer_type"] = customer_type
 
+        if advance is not None:
+            payload["advance_percent"] = advance
+
         r = api("post", "/orders", token[who], json=payload)
 
         if r.status_code >= 400:
@@ -243,7 +256,7 @@ try:
             "document_value": order.get("grand_total") or 0,
         })
 
-    # 18%: past the AVP's 10%, so the AVP and then the CEO.
+    # An advance is payable, so the AVP and then the CEO - at 18% as at any other figure.
     order = make_order("Banded Discount", 18)
 
     held = api("put", f"/orders/{order['id']}/status", token["am_north_1"], json={
@@ -269,9 +282,9 @@ try:
 
     check("it is waiting on the AVP first", (approval or {}).get("waiting_on") == "AVP", str((approval or {}).get("waiting_on")))
     check(
-        "every step is recorded up front, the founder last",
+        "every step is recorded up front: the AVP, then the CEO - the founder is not asked",
         [step["role"] for step in (approval or {}).get("steps", [])]
-        == ["AVP", "CEO", "Founder"],
+        == ["AVP", "CEO"],
         str((approval or {}).get("steps")),
     )
 
@@ -329,35 +342,27 @@ try:
     })
     check("the CEO approves", r.status_code == 200, f"{r.status_code} {r.text[:150]}")
 
-    after_ceo = r.json()["data"] if r.status_code == 200 else {}
+    final = r.json()["data"] if r.status_code == 200 else {}
     check(
-        "it now waits on the founder, who commits every order",
-        after_ceo.get("waiting_on") == "Founder",
-        str(after_ceo.get("waiting_on")),
+        "the CEO's signature completes it - the founder is not asked",
+        final.get("status") == "APPROVED",
+        str(final.get("status")),
     )
+    check("nothing is waiting on anyone", final.get("waiting_on") is None, str(final.get("waiting_on")))
     check(
-        "still not approved on the CEO's signature alone",
-        after_ceo.get("status") == "PENDING",
-        str(after_ceo.get("status")),
-    )
-
-    not_yet = api("put", f"/orders/{order['id']}/status", token["am_north_1"], json={
-        "status": "CONFIRMED",
-    })
-    check(
-        "and the order is still held",
-        not_yet.status_code == 409,
-        f"got {not_yet.status_code} {not_yet.text[:140]}",
+        "the founder is on none of its steps",
+        all(step["role"] != "Founder" for step in final.get("steps", [])),
+        str(final.get("steps")),
     )
 
     r = api("put", f"/approvals/{approval['id']}/decide", token["founder"], json={
-        "approve": True, "remarks": "Committed.",
+        "approve": True, "remarks": "Not mine to sign.",
     })
-    check("the founder approves", r.status_code == 200, f"{r.status_code} {r.text[:150]}")
-
-    final = r.json()["data"] if r.status_code == 200 else {}
-    check("the request is fully approved", final.get("status") == "APPROVED", str(final.get("status")))
-    check("nothing is waiting on anyone", final.get("waiting_on") is None, str(final.get("waiting_on")))
+    check(
+        "and once approved there is nothing left for the founder to decide",
+        r.status_code in (400, 403, 409),
+        f"{r.status_code} {r.text[:120]}",
+    )
 
     released = api("put", f"/orders/{order['id']}/status", token["am_north_1"], json={
         "status": "CONFIRMED",
@@ -403,9 +408,8 @@ try:
     # --------------------------------------------------- no approval due
     banner("6. A proposal is not signed off, and goes out anyway")
 
-    # An order at list price gives nothing away, so there is nothing to
-    # sign for. Each level owns discount up to its own ceiling, and an
-    # Area Manager's nothing is inside their nothing.
+    # An order at list price gives nothing away, but who signs is not about
+    # the discount: it has an advance, so it goes AVP then CEO all the same.
     plain = make_order("No Discount", 0)
 
     r = api("get", "/approvals/preview?customer_type=End Customer"
@@ -413,8 +417,8 @@ try:
             token["am_north_1"])
 
     check(
-        "an undiscounted order needs nobody",
-        (r.json().get("data") or {}).get("chain") == [],
+        "an undiscounted order with an advance still needs the AVP then the CEO",
+        (r.json().get("data") or {}).get("chain") == ["AVP", "CEO"],
         str((r.json().get("data") or {}).get("chain")),
     )
 
@@ -422,8 +426,8 @@ try:
         "status": "CONFIRMED",
     })
     check(
-        "so it confirms without asking anyone",
-        r.status_code == 200,
+        "so it is held, not confirmed",
+        r.status_code == 409,
         f"{r.status_code} {r.text[:140]}",
     )
 
@@ -458,7 +462,7 @@ try:
         )
 
     # ------------------------------------------------------ dealer price
-    banner("7. A dealer order is the founder's, discount or not")
+    banner("7. A dealer order follows the advance like any other - not the founder by default")
 
     dealer = make_order("Dealer Transfer", 0, customer_type="Dealer")
 
@@ -466,11 +470,12 @@ try:
         "status": "CONFIRMED",
     })
     check(
-        "an undiscounted dealer order is still held",
+        "an undiscounted dealer order is held",
         r.status_code == 409,
         f"got {r.status_code} {r.text[:140]}",
     )
-    check("and it is the founder being waited on", "Founder" in r.text, r.text[:160])
+    check("and it is the AVP then the CEO being waited on, not the founder",
+          "AVP" in r.text and "Founder" not in r.text, r.text[:160])
 
     r = send_up(dealer, 0, price_type="DP")
     check("it is sent up", r.status_code == 200, f"{r.status_code} {r.text[:150]}")
@@ -480,22 +485,78 @@ try:
         created_approvals.append(dealer_approval["id"])
 
     check(
-        "straight to the founder, with nobody below",
-        [step["role"] for step in (dealer_approval or {}).get("steps", [])] == ["Founder"],
+        "to the AVP then the CEO - the customer type does not send it to the founder",
+        [step["role"] for step in (dealer_approval or {}).get("steps", [])] == ["AVP", "CEO"],
         str((dealer_approval or {}).get("steps")),
     )
     check(
-        "the AVP is not asked about a transfer price",
-        (dealer_approval or {}).get("waiting_on") == "Founder",
-        str((dealer_approval or {}).get("waiting_on")),
+        "it is priced as a dealer order all the same",
+        (dealer_approval or {}).get("price_type") == "DP",
+        str((dealer_approval or {}).get("price_type")),
     )
 
-    # ------------------------------------------------ the deepest cut
-    banner("7b. The deepest cut decides, not the blended share")
+    banner("7a. No advance goes to the founder, whatever the customer type or the discount")
 
-    # 25% on one cheap line and nothing on an expensive one blends to
-    # almost nothing. The band is decided by the deepest line, because
-    # that is the one somebody actually gave away.
+    for customer_type, discount in (
+        ("Dealer", 0), ("End Customer", 0), ("Distributor", 25), ("Corporate", 40), ("OEM", 10), (None, 18),
+    ):
+        no_advance = make_order(f"No Advance {customer_type}", discount, customer_type=customer_type, advance=0)
+        r = send_up(no_advance, discount, price_type="DP" if customer_type not in ("End Customer", None) else "ECP")
+        raised = (r.json() or {}).get("data") if r.status_code == 200 else None
+
+        if raised:
+            created_approvals.append(raised["id"])
+
+        got = [step["role"] for step in (raised or {}).get("steps", [])]
+        label = f"{customer_type or 'no customer type'}, {discount}% discount, no advance"
+        check(f"{label}: straight to the founder", got == ["Founder"], f"got {got} {r.text[:120]}")
+        check(f"{label}: waiting on the founder", (raised or {}).get("waiting_on") == "Founder", str((raised or {}).get("waiting_on")))
+
+        held = api("put", f"/orders/{no_advance['id']}/status", token["am_north_1"], json={"status": "CONFIRMED"})
+        check(f"{label}: held, and the refusal names only the founder",
+              held.status_code == 409 and "Founder" in held.text and "AVP" not in held.text, f"{held.status_code} {held.text[:140]}")
+
+    # The founder signs one, and it is released.
+    zero = make_order("Founder Signs", 0, advance=0)
+    zero_approval = (send_up(zero, 0).json() or {}).get("data")
+
+    if zero_approval:
+        created_approvals.append(zero_approval["id"])
+
+    check("it is in the founder's queue", zero_approval["id"] in pending_ids("founder"))
+    check("not the AVP's", zero_approval["id"] not in pending_ids("avp"))
+    check("not the CEO's", zero_approval["id"] not in pending_ids("ceo"))
+
+    for who in ("avp", "ceo"):
+        r = api("put", f"/approvals/{zero_approval['id']}/decide", token[who], json={"approve": True})
+        check(f"the {who} cannot sign an order with no advance", r.status_code == 403, f"{r.status_code} {r.text[:100]}")
+
+    r = api("put", f"/approvals/{zero_approval['id']}/decide", token["founder"], json={"approve": True, "remarks": "Committed."})
+    check("the founder signs it", r.status_code == 200 and r.json()["data"].get("status") == "APPROVED", f"{r.status_code} {r.text[:140]}")
+
+    released = api("put", f"/orders/{zero['id']}/status", token["am_north_1"], json={"status": "CONFIRMED"})
+    check("and the order can then be confirmed", released.status_code == 200, f"{released.status_code} {released.text[:140]}")
+
+    banner("7a2. Nothing about the customer, the discount or a marked-up line adds a signature")
+
+    for customer_type in ("End Customer", "Dealer", "Distributor", "OEM", "Corporate", "Other"):
+        with_advance = make_order(f"With Advance {customer_type}", 35, customer_type=customer_type)
+        r = send_up(with_advance, 35, price_type="DP" if customer_type != "End Customer" else "ECP")
+        raised = (r.json() or {}).get("data") if r.status_code == 200 else None
+
+        if raised:
+            created_approvals.append(raised["id"])
+
+        got = [step["role"] for step in (raised or {}).get("steps", [])]
+        check(f"{customer_type}, 35% discount, 30% advance: AVP then CEO", got == ["AVP", "CEO"], f"got {got} {r.text[:120]}")
+
+    # ------------------------------------------------ the deepest cut
+    banner("7b. A deep cut on one line does not change who signs")
+
+    # 25% on one cheap line and nothing on an expensive one. Under the old
+    # discount bands that was the deepest line that decided; now it decides
+    # nothing - but the order is still held until the advance's signatures
+    # are on it.
     lopsided = api("post", "/orders", token["am_north_1"], json={
         "customer_name": f"Lopsided {TAG}",
         "order_date": datetime.now(timezone.utc).isoformat(),
@@ -521,8 +582,8 @@ try:
             f"got {r.status_code} {r.text[:140]}",
         )
         check(
-            "and it goes all the way to the founder",
-            "Founder" in r.text,
+            "and it needs the AVP then the CEO, not the founder",
+            "AVP" in r.text and "Founder" not in r.text,
             r.text[:170],
         )
 
@@ -582,17 +643,24 @@ try:
         order = r.json()["data"]
         created_orders.append(order["id"])
 
-        # Nothing is given away on this one, so there is nothing to sign
-        # for and the walk starts at Confirmed. This section is about the
-        # fulfilment chain; the approval rules have their own.
+        # It has an advance, so the AVP and then the CEO sign it before the
+        # walk starts at Confirmed. This section is about the fulfilment
+        # chain; the approval rules have their own.
         raised = send_up(order, 0)
+        walk_approval = (raised.json() or {}).get("data")
 
         check(
-            "an order at list price needs no signature",
+            "an order with an advance goes up to the AVP then the CEO",
             raised.status_code == 200
-            and (raised.json() or {}).get("data") is None,
+            and [s["role"] for s in (walk_approval or {}).get("steps", [])] == ["AVP", "CEO"],
             f"{raised.status_code} {raised.text[:140]}",
         )
+
+        if walk_approval:
+            created_approvals.append(walk_approval["id"])
+
+            for approver in ("avp", "ceo"):
+                api("put", f"/approvals/{walk_approval['id']}/decide", token[approver], json={"approve": True})
 
         # Who may push each step: the sales owner up to Confirmed, then the
         # desks, because once an order is approved it stops being theirs.
@@ -695,12 +763,13 @@ try:
     if born_confirmed.status_code == 200:
         created_orders.append(born_confirmed.json()["data"]["id"])
 
-    # Each desk raises one at 15%, which is past the AVP's ceiling.
+    # Each desk raises one with an advance (and a 15% discount, which no
+    # longer matters): the levels they hold are theirs already.
     for who, expected in [
-        ("am_north_1", ["AVP", "CEO", "Founder"]),
-        ("zh_north", ["AVP", "CEO", "Founder"]),
-        ("avp", ["CEO", "Founder"]),
-        # 15% is inside the CEO's own 20%, so it is theirs to give.
+        ("am_north_1", ["AVP", "CEO"]),
+        ("zh_north", ["AVP", "CEO"]),
+        ("avp", ["CEO"]),
+        # Nobody above the CEO is asked when there is an advance.
         ("ceo", []),
         ("founder", []),
     ]:
@@ -757,10 +826,11 @@ try:
                 )
 
     # ------------------------------------- sold above its list price
-    banner("9h. Sold above its list price climbs by rank, not discount")
+    banner("9h. Sold above its list price changes nothing: the advance decides")
 
-    # A marked-up line takes no discount, so the bands have nothing to say
-    # about it. It goes to everyone above whoever raised it.
+    # A marked-up line used to send an order up the whole ladder. It is
+    # still recorded and flagged for the approvers to see, but it no longer
+    # decides who signs.
     reference = make_order("List Reference", 0)
     list_price = float(reference["items"][0].get("list_price") or reference["items"][0]["rate"])
 
@@ -789,10 +859,10 @@ try:
         return made
 
     for who, expected in [
-        ("am_north_1", ["AVP", "CEO", "Founder"]),
-        ("zh_north", ["AVP", "CEO", "Founder"]),
-        ("avp", ["CEO", "Founder"]),
-        ("ceo", ["Founder"]),
+        ("am_north_1", ["AVP", "CEO"]),
+        ("zh_north", ["AVP", "CEO"]),
+        ("avp", ["CEO"]),
+        ("ceo", []),
         ("founder", []),
     ]:
         marked = make_marked_order(f"Marked Up {who}", who)
@@ -823,24 +893,26 @@ try:
 
         if raised:
             check(
-                f"{who}: the reason says it is above the list price",
-                "above its list price" in (raised.get("reason") or ""),
+                f"{who}: the reason is the advance, not the list price",
+                "advance" in (raised.get("reason") or "") and "list price" not in (raised.get("reason") or ""),
                 raised.get("reason"),
             )
-            check(f"{who}: and it is flagged so", raised.get("above_list_price") is True)
+            check(f"{who}: and the approvers are still shown it is a marked-up line", raised.get("above_list_price") is True)
 
         if not expected:
             done = api("put", f"/orders/{marked['id']}/status", token[who], json={"status": "CONFIRMED"})
             check(
-                f"{who}: the founder's own marked-up order is theirs to confirm",
+                f"{who}: nobody is above them for this, so a marked-up order is theirs to confirm",
                 done.status_code == 200,
                 f"got {done.status_code} {done.text[:140]}",
             )
 
-    # Dealer orders are the founder's alone, marked up or not: the founder
-    # decides whether the business sells through the channel at all, so a
-    # line sold above its list price does not add the rungs below them.
-    for who, customer_type in [("am_north_1", "Dealer"), ("avp", "Dealer"), ("am_north_1", "Corporate")]:
+    # Dealer orders follow the advance too, marked up or not.
+    for who, customer_type, dealer_expected in [
+        ("am_north_1", "Dealer", ["AVP", "CEO"]),
+        ("avp", "Dealer", ["CEO"]),
+        ("am_north_1", "Corporate", ["AVP", "CEO"]),
+    ]:
         dealer_marked = make_marked_order(f"Marked Up {customer_type}", who, customer_type=customer_type)
         early = api("put", f"/orders/{dealer_marked['id']}/status", token[who], json={"status": "CONFIRMED"})
         check(
@@ -854,22 +926,22 @@ try:
             created_approvals.append(raised["id"])
         got = [step["role"] for step in (raised or {}).get("steps", [])]
         check(
-            f"{who}: a marked-up {customer_type.lower()} order goes to the founder alone",
-            got == ["Founder"],
+            f"{who}: a marked-up {customer_type.lower()} order goes to {dealer_expected}, not the founder",
+            got == dealer_expected,
             f"got {got}",
         )
         check(
-            f"{who}: and says why - it is the founder's call",
-            "founder's call" in ((raised or {}).get("reason") or ""),
+            f"{who}: and says why - the advance",
+            "advance" in ((raised or {}).get("reason") or ""),
             str((raised or {}).get("reason")),
         )
 
-    # Walk the Area Manager's all the way up: AVP, CEO, then the founder.
+    # Walk the Area Manager's all the way up: the AVP, then the CEO.
     walk = make_marked_order("Marked Up Walk", "am_north_1")
     raised = send_up(walk, 0).json()["data"]
     created_approvals.append(raised["id"])
 
-    for approver in ("avp", "ceo", "founder"):
+    for approver in ("avp", "ceo"):
         r = api("put", f"/approvals/{raised['id']}/decide", token[approver], json={"approve": True})
         check(f"the {approver} approves the marked-up order", r.status_code == 200, f"{r.status_code} {r.text[:140]}")
 
@@ -941,7 +1013,7 @@ try:
     # turned up in their pending list and gave them a permission error
     # when they clicked it - the one person who could move it on was the
     # one person who could not see it.
-    dealer_order = make_order("Approver Reads", 0, customer_type="Dealer")
+    dealer_order = make_order("Approver Reads", 0, customer_type="Dealer", advance=0)
 
     up = send_up(dealer_order, 0, price_type="DP")
     dealer_approval = (up.json() or {}).get("data")
@@ -950,7 +1022,7 @@ try:
         created_approvals.append(dealer_approval["id"])
 
     check(
-        "a dealer order goes to the founder",
+        "an order with no advance goes to the founder",
         [s["role"] for s in (dealer_approval or {}).get("steps", [])] == ["Founder"],
         str(dealer_approval and [s["role"] for s in dealer_approval["steps"]]),
     )
@@ -986,8 +1058,7 @@ try:
     # id next - and a brand new order then comes up already approved with
     # no step for the CEO or the founder in it. That is what a live
     # database was doing after a few rounds of testing.
-    # A dealer order, so there is an approval to leave behind: an order
-    # at list price needs nobody and would record nothing.
+    # Any order with an advance goes up, so there is an approval to leave behind.
     doomed = make_order("Deleted After Approval", 0, customer_type="Dealer")
     doomed_approval = (send_up(doomed, 0, price_type="DP").json() or {}).get("data")
 
@@ -1025,10 +1096,12 @@ try:
 
     if settled_approval:
         created_approvals.append(settled_approval["id"])
-        api(
-            "put", f"/approvals/{settled_approval['id']}/decide",
-            token["founder"], json={"approve": True},
-        )
+
+        for approver in ("avp", "ceo"):
+            api(
+                "put", f"/approvals/{settled_approval['id']}/decide",
+                token[approver], json={"approve": True},
+            )
 
     api("put", f"/orders/{settled['id']}/status", token["am_north_1"],
         json={"status": "CONFIRMED"})
@@ -1063,6 +1136,59 @@ try:
         api("put", f"/orders/{settled['id']}/status", token["am_north_1"],
             json={"status": "CONFIRMED"}).status_code == 409,
     )
+
+    # The advance is what decides who signs, so changing it is a change to
+    # what was signed.
+    def approved_and_confirmed(label, advance=None):
+        made = make_order(label, 0, advance=advance)
+        asked = (send_up(made, 0).json() or {}).get("data")
+
+        if asked:
+            created_approvals.append(asked["id"])
+
+            for approver in (["founder"] if advance == 0 else ["avp", "ceo"]):
+                api("put", f"/approvals/{asked['id']}/decide", token[approver], json={"approve": True})
+
+        api("put", f"/orders/{made['id']}/status", token["am_north_1"], json={"status": "CONFIRMED"})
+        return made
+
+    def status_of(made):
+        return api("get", f"/orders/{made['id']}", token["am_north_1"]).json()["data"]["status"]
+
+    moved = approved_and_confirmed("Advance Changed")
+    check("an order with an advance is approved and confirmed", status_of(moved) == "CONFIRMED", status_of(moved))
+
+    api("put", f"/orders/{moved['id']}", token["am_north_1"], json={"advance_percent": 30})
+    check("posting the same advance again leaves it approved", status_of(moved) == "CONFIRMED", status_of(moved))
+
+    api("put", f"/orders/{moved['id']}", token["am_north_1"], json={"advance_percent": 0})
+    check("taking the advance to 0% sends it back to draft", status_of(moved) == "DRAFT", status_of(moved))
+    check(
+        "and it cannot be confirmed on the AVP's and the CEO's signatures",
+        api("put", f"/orders/{moved['id']}/status", token["am_north_1"], json={"status": "CONFIRMED"}).status_code == 409,
+    )
+
+    again = (send_up(moved, 0).json() or {}).get("data")
+
+    if again:
+        created_approvals.append(again["id"])
+
+    check("sent up again it asks for the founder", [s["role"] for s in (again or {}).get("steps", [])] == ["Founder"],
+          str(again and again.get("steps")))
+
+    zero = approved_and_confirmed("Advance Added", advance=0)
+    check("an order with no advance is approved by the founder and confirmed", status_of(zero) == "CONFIRMED", status_of(zero))
+
+    api("put", f"/orders/{zero['id']}", token["am_north_1"], json={"advance_percent": 50})
+    check("giving it an advance sends it back to draft", status_of(zero) == "DRAFT", status_of(zero))
+
+    again = (send_up(zero, 0).json() or {}).get("data")
+
+    if again:
+        created_approvals.append(again["id"])
+
+    check("and it now asks for the AVP then the CEO", [s["role"] for s in (again or {}).get("steps", [])] == ["AVP", "CEO"],
+          str(again and again.get("steps")))
 
     banner("9b. The approval email decides it without signing in")
 
@@ -1203,7 +1329,7 @@ try:
             str(letter.get("to")),
         )
         check(
-            "and nobody was CC'd on it either - the founder waits for the CEO to sign",
+            "and nobody was CC'd on it either - the founder is not asked at all",
             letter.get("cc") in (None, []),
             str(letter.get("cc")),
         )
@@ -1224,6 +1350,91 @@ try:
     finally:
         _Mailer.send = _sent_for_real
 
+    # ------------------------------------------ set on Masters, by API
+    banner("9i. Who signs is set on Masters > Sales Order Approval")
+
+    shown = api("get", "/approvals/rules", admin)
+    check("a super admin can read the two lists", shown.status_code == 200, f"{shown.status_code} {shown.text[:120]}")
+    data = (shown.json() or {}).get("data") or {}
+    check("as they stand: AVP then CEO with an advance, the founder with none",
+          [r["steps"] for r in data.get("rules", [])] == [["AVP", "CEO"], ["Founder"]], str(data.get("rules")))
+    check("with the roles to pick from", "AVP" in data.get("options", []) and "Super Admin" not in data.get("options", []), str(data.get("options")))
+
+    # Who may not.
+    for who in ("am_north_1", "zh_north", "avp", "ceo", "founder", "accounts"):
+        check(f"the {who} cannot read them", api("get", "/approvals/rules", token[who]).status_code == 403)
+        check(f"the {who} cannot save them",
+              api("put", "/approvals/rules", token[who], json={"with_advance": ["AVP"], "without_advance": ["Founder"]}).status_code == 403)
+
+    check("signed out: refused", api("get", "/approvals/rules", None).status_code in (401, 403))
+    check("signed out: cannot save either",
+          api("put", "/approvals/rules", None, json={"with_advance": ["AVP"], "without_advance": ["Founder"]}).status_code in (401, 403))
+
+    # What was refused changed nothing.
+    for label, body in (
+        ("an empty list", {"with_advance": [], "without_advance": ["Founder"]}),
+        ("a role that does not exist", {"with_advance": ["AVP", "Wizard"], "without_advance": ["Founder"]}),
+        ("the same approver twice", {"with_advance": ["AVP", "AVP"], "without_advance": ["Founder"]}),
+        ("a list left out", {"with_advance": ["AVP"]}),
+        ("not a list", {"with_advance": "AVP", "without_advance": ["Founder"]}),
+    ):
+        r = api("put", "/approvals/rules", admin, json=body)
+        check(f"{label}: refused", r.status_code in (400, 422), f"{r.status_code} {r.text[:120]}")
+
+    check("and nothing was saved by any of them", stored_rules() == rules_before, str(stored_rules()))
+
+    # A change is followed, for an order sent up afterwards.
+    r = api("put", "/approvals/rules", admin, json={"with_advance": ["CEO"], "without_advance": ["AVP", "Founder"]})
+    check("a super admin saves new lists", r.status_code == 200 and r.json()["success"], f"{r.status_code} {r.text[:160]}")
+
+    changed = make_order("Configured With Advance", 0)
+    asked = (send_up(changed, 0).json() or {}).get("data")
+
+    if asked:
+        created_approvals.append(asked["id"])
+
+    check("an order with an advance now goes to the CEO alone",
+          [step["role"] for step in (asked or {}).get("steps", [])] == ["CEO"], str(asked and asked.get("steps")))
+    check("and it is in the CEO's queue, not the AVP's",
+          asked["id"] in pending_ids("ceo") and asked["id"] not in pending_ids("avp"))
+
+    none = make_order("Configured No Advance", 0, advance=0)
+    asked_none = (send_up(none, 0).json() or {}).get("data")
+
+    if asked_none:
+        created_approvals.append(asked_none["id"])
+
+    check("one with no advance goes to the AVP then the founder",
+          [step["role"] for step in (asked_none or {}).get("steps", [])] == ["AVP", "Founder"], str(asked_none and asked_none.get("steps")))
+    check("and the reason names the advance",
+          "No advance" in ((asked_none or {}).get("reason") or ""), str(asked_none and asked_none.get("reason")))
+
+    earlier = api("get", f"/approvals/document/SALES_ORDER/{walk['id']}", token["am_north_1"]).json().get("data")
+    check("an order approved before the change keeps its approval and its steps",
+          earlier and earlier["status"] == "APPROVED" and [s["role"] for s in earlier["steps"]] == ["AVP", "CEO"], str(earlier and earlier.get("steps")))
+
+    api("put", f"/approvals/{asked['id']}/decide", token["ceo"], json={"approve": True})
+    cleared = api("put", f"/orders/{changed['id']}/status", token["am_north_1"], json={"status": "CONFIRMED"})
+    check("the CEO's signature alone clears the order", cleared.status_code == 200, f"{cleared.status_code} {cleared.text[:140]}")
+
+    # Put back exactly as it was.
+    from sqlalchemy import text as _text
+
+    from app.database.postgres import SessionLocal as _Restore
+
+    with _Restore() as _db:
+        if rules_before is None:
+            _db.execute(_text("delete from app_setting where key = :k"), {"k": RULES_KEY})
+        else:
+            _db.execute(_text("update app_setting set value = :v where key = :k"), {"v": rules_before, "k": RULES_KEY})
+
+        _db.commit()
+
+    check("and put back exactly as it was found", stored_rules() == rules_before)
+    check("so the lists are in force as they were",
+          [r["steps"] for r in api("get", "/approvals/rules", admin).json()["data"]["rules"]]
+          == [r["steps"] for r in data["rules"]])
+
 finally:
     banner("10. Clearing what the test created")
     try:
@@ -1239,6 +1450,12 @@ finally:
             except Exception as exc:
                 session.rollback()
                 print("   could not clear:", str(exc).split("\n")[0][:90])
+
+        # The lists, in case the run broke before it put them back.
+        if rules_before is None:
+            run("delete from app_setting where key = :k", k=RULES_KEY)
+        else:
+            run("update app_setting set value = :v where key = :k", v=rules_before, k=RULES_KEY)
 
         if created_approvals:
             run("delete from sales_approval where id = any(:ids)", ids=created_approvals)

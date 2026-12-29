@@ -16,10 +16,12 @@ This runs that sequence against the API:
 
 Then every seeded sales role (Area Managers, Zonal Heads, AVP, CEO,
 Founder) edits a draft and presses Send For Approval, and the chain is
-checked against the approval matrix: an OEM mark-up climbs by the
-raiser's rank (everyone above them, up to the founder), an end customer's 15% climbs past the raiser's ceiling, an undiscounted
-order needs nobody and is confirmed. The founder signs one; another is
-refused to a stranger, rejected by the AVP, edited and sent again.
+checked against the approval rule: the advance payment decides, so an OEM
+mark-up, an end customer's 15% and an undiscounted order all go the same
+way - the AVP then the CEO for an Area Manager or a Zonal Head, the CEO for
+an AVP, nobody for the CEO or the founder (whose orders have an advance).
+The AVP and the CEO sign one; another is refused to a stranger, rejected by
+the AVP, edited and sent again.
 
 Everything it creates is removed again.
 
@@ -181,26 +183,25 @@ try:
 
     # ------------------------------------------------------------------
     # Every sales role, editing a draft and pressing Send For Approval.
-    # Who has to sign is the approval matrix's rule, as test_approval_chain
-    # states it: a line sold above its list price - here on a dealer-channel
-    # (DTP) order - goes to everyone above the raiser; an end customer's 15% climbs past the AVP's ceiling;
-    # an undiscounted end customer order needs nobody.
+    # Who has to sign is the approval rule, as test_approval_chain states
+    # it: the advance payment decides, so a marked-up line on a dealer-channel
+    # (DTP) order, an end customer's 15% and an undiscounted order all go the
+    # same way - to the levels above the raiser, AVP then CEO.
     # ------------------------------------------------------------------
     roles = ["am_north_1", "am_north_2", "am_south_1", "zh_north", "zh_south", "avp", "ceo", "founder"]
     token = {who: login(email_for(who), TEAM_PASSWORD) for who in roles}
 
     chain_15 = {
-        "am_north_1": ["AVP", "CEO", "Founder"], "am_north_2": ["AVP", "CEO", "Founder"],
-        "am_south_1": ["AVP", "CEO", "Founder"], "zh_north": ["AVP", "CEO", "Founder"],
-        "zh_south": ["AVP", "CEO", "Founder"], "avp": ["CEO", "Founder"], "ceo": [], "founder": [],
+        "am_north_1": ["AVP", "CEO"], "am_north_2": ["AVP", "CEO"],
+        "am_south_1": ["AVP", "CEO"], "zh_north": ["AVP", "CEO"],
+        "zh_south": ["AVP", "CEO"], "avp": ["CEO"], "ceo": [], "founder": [],
     }
 
-    # Sold above its list price: everyone above the raiser, by rank.
-    chain_markup = {
-        "am_north_1": ["AVP", "CEO", "Founder"], "am_north_2": ["AVP", "CEO", "Founder"],
-        "am_south_1": ["AVP", "CEO", "Founder"], "zh_north": ["AVP", "CEO", "Founder"],
-        "zh_south": ["AVP", "CEO", "Founder"], "avp": ["CEO", "Founder"], "ceo": ["Founder"], "founder": [],
-    }
+    # Sold above its list price: the same - a marked-up line no longer adds rungs.
+    chain_markup = dict(chain_15)
+
+    # No discount at all: the same again - an advance is payable.
+    chain_plain = dict(chain_15)
 
     def edit_and_send(who, label, customer_type, rate, marked_up, discount=0):
         draft = new_draft(token[who], label, customer_type, rate, marked_up, discount)
@@ -228,13 +229,16 @@ try:
         check(f"{who}: and the order is {'held' if expected else 'confirmed'}",
               status == ("PENDING_APPROVAL" if expected else "CONFIRMED"), status)
 
+        expected = chain_plain[who]
         draft, approval, status = edit_and_send(who, f"Role 0 {who}", "End Customer", ecp, False)
-        check(f"{who}: an undiscounted end customer order needs nobody and is confirmed",
-              approval is None and status == "CONFIRMED", f"{approval and approval.get('steps')} / {status}")
+        got = [step["role"] for step in (approval or {}).get("steps", [])]
+        check(f"{who}: an undiscounted end customer order goes to {expected or 'nobody'} too", got == expected, str(got))
+        check(f"{who}: and the order is {'held' if expected else 'confirmed'}",
+              status == ("PENDING_APPROVAL" if expected else "CONFIRMED"), status)
 
-    print("\nThe AVP, CEO and founder sign an Area Manager's OEM order")
+    print("\nThe AVP and the CEO sign an Area Manager's OEM order")
     draft, approval, status = edit_and_send("am_north_1", "Signed OEM", "OEM", selling, True)
-    for approver in ("avp", "ceo", "founder"):
+    for approver in ("avp", "ceo"):
         r = api("put", f"/approvals/{approval['id']}/decide", token[approver], json={"approve": True})
         check(f"the {approver}'s approval is accepted", r.status_code < 400, f"{r.status_code} {r.text[:160]}")
     after = api("get", f"/orders/{draft['id']}", admin).json()["data"]
@@ -257,9 +261,9 @@ try:
     check("the Area Manager edits the price", r.status_code < 400, f"{r.status_code} {r.text[:160]}")
     again = send_up(token["am_north_1"], draft, r.json()["data"].get("grand_total") or 0)
     after = api("get", f"/orders/{draft['id']}", token["am_north_1"]).json()["data"]
-    check("and Send For Approval raises a fresh request up the whole line",
+    check("and Send For Approval raises a fresh request up the whole line - the AVP then the CEO",
           again is not None and again["id"] != approval["id"]
-          and [s["role"] for s in again["steps"]] == ["AVP", "CEO", "Founder"] and after["status"] == "PENDING_APPROVAL",
+          and [s["role"] for s in again["steps"]] == ["AVP", "CEO"] and after["status"] == "PENDING_APPROVAL",
           f"{again and again.get('steps')} / {after['status']}")
 
 except Exception as exc:  # noqa: BLE001 - reported as a failure, then cleaned up

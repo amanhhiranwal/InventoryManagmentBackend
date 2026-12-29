@@ -1,4 +1,4 @@
-"""Who has to approve a discount, and in what order.
+"""Who has to approve a sales order, and in what order.
 
 Approval happens on the sales order. A proposal is a price put in front of
 a customer to see what they say; the order is the commitment, and that is
@@ -6,23 +6,34 @@ where the money is actually given away. Quoting used to need the CEO's
 signature whatever the figure, which put a senior approval in front of
 every conversation and none in front of the commitment.
 
-The sales hierarchy gives a discount away in bands. An Area Manager applies
-one but cannot approve it; a Zonal Head has no discounting power either.
-Above them the AVP carries the first 10%, the CEO the next 10%, and past
-20% only the founder can sign it off.
+**Who signs follows from the advance payment in the order's payment
+terms, and from nothing else.** Whatever the customer type, however deep
+the discount, and whether or not a line is sold above its list price:
 
-Approval is cumulative, not a lookup: an 18% discount needs the AVP *and*
-the CEO, because the AVP's authority runs out at 10% and someone has to
-own the rest. A rejection anywhere ends it.
+  * an advance of more than 0% - one list of approvers, in order. Out of
+    the box: the AVP, then the CEO. The Founder is not asked;
+  * no advance (0%) - another. Out of the box: the Founder, directly.
 
-Dealer price is a different thing entirely. It is a transfer price rather
-than a negotiation, so the question is not how much has been given away
-but whether we are selling through the channel at all - which is the
-founder's call. Every dealer order goes to them, discounted or not.
+Both lists are set on Masters > Sales Order Approval by whoever holds the
+sales_approval.manage permission (see approval_rules_service), and kept in
+a setting, so the code only holds the starting point. A change applies to
+orders sent up afterwards: one already in approval keeps the steps it was
+given.
 
-Which of the two a document is written against follows from the customer
-type: an End Customer is quoted ECP, and everybody else - dealer,
-distributor, OEM, corporate - is bought through at DTP.
+A rejection anywhere ends it. The levels below the person who raised the
+order are theirs already, so an AVP's own order goes to the CEO alone and a
+CEO's own order, with an advance, needs nobody above it.
+
+This replaced a rule that read the customer type (every type but End
+Customer went to the Founder alone) and the discount (the AVP carried the
+first 10%, the CEO the next 10%, the Founder anything past that, and a line
+sold above its list price went up the whole ladder). The discount bands
+setting and its /approvals/matrix endpoints are still there, but nothing
+reads them to route an order and the Masters screen no longer edits them.
+
+Which price list a document is written against still follows from the
+customer type - an End Customer is quoted ECP, and everybody else is bought
+through at DTP - but that is about the price, not about who signs.
 
 These names are levels, not people. Who actually signs is read off the
 raiser's own reporting line - their L1, then L2, then L3 - so two area
@@ -31,14 +42,19 @@ resolution lives in approval_service; this module decides how far up the
 line an order has to climb.
 """
 
+import json
+import logging
+
+from app.core.payment_terms import DEFAULT_ADVANCE_PERCENT
+
 
 class PriceType:
     #: End Customer Price - what a customer is quoted, and what a discount
     #: comes off.
     ECP = "ECP"
-    #: Dealer Transfer Price. A fixed figure, not a negotiation: selling
-    #: through the channel is the founder's call, so every order written
-    #: against it goes to the founder alone.
+    #: Dealer Transfer Price. A fixed figure, not a negotiation. It decides
+    #: which price list a document is written against; it no longer decides
+    #: who signs the order (that follows the advance payment).
     DP = "DP"
 
     ALL = [ECP, DP]
@@ -75,6 +91,103 @@ def price_type_for(customer_type: str | None) -> str:
 #: The founder, in role terms. Super admins hold this authority implicitly;
 #: this is the label shown on an approval step.
 FOUNDER = "Founder"
+
+#: The levels in order of seniority. A person stands on the highest rung
+#: they hold, and everything at or below it is theirs already.
+SIGNING_LADDER = ["AVP", "CEO", FOUNDER]
+
+#: Who signs a sales order that asks the customer for an advance, and one
+#: that asks for none, before anybody sets them on Masters.
+APPROVERS_WITH_ADVANCE = ["AVP", "CEO"]
+APPROVERS_WITHOUT_ADVANCE = [FOUNDER]
+
+#: Where the two lists are kept, as {"with_advance": [...], "without_advance": [...]}.
+APPROVAL_RULES_SETTING = "sales_order_approval_rules"
+
+#: More than this is a mistake rather than a policy.
+MAX_APPROVERS = 6
+
+logger = logging.getLogger(__name__)
+
+
+def effective_advance(advance_percent) -> float:
+    """The advance an order asks for, as a percentage.
+
+    An order that does not say is on the standard split, as everywhere else
+    in the app (the proforma invoice, the accounts desk), so a missing
+    figure is never read as "no advance" - that would send the order to the
+    Founder for a reason nobody gave.
+    """
+
+    if advance_percent is None:
+        return DEFAULT_ADVANCE_PERCENT
+
+    return float(advance_percent)
+
+
+def approval_rules(db=None) -> dict[str, list[str]]:
+    """The two lists of approvers as they stand: ``with_advance`` and
+    ``without_advance``, each in the order they sign.
+
+    Read from the setting a Masters screen writes. With no database, or no
+    setting yet, the starting point in the code stands. A stored value that
+    cannot be read is not a reason to stop taking orders, but it is not
+    swallowed either: it is logged, and the starting point stands until
+    somebody saves the screen again.
+    """
+
+    defaults = {
+        "with_advance": list(APPROVERS_WITH_ADVANCE),
+        "without_advance": list(APPROVERS_WITHOUT_ADVANCE),
+    }
+
+    if db is None:
+        return defaults
+
+    from app.models.app_setting import AppSetting
+
+    row = db.query(AppSetting).filter(AppSetting.key == APPROVAL_RULES_SETTING).first()
+
+    if row is None or not (row.value or "").strip():
+        return defaults
+
+    try:
+        stored = json.loads(row.value)
+        found = {}
+
+        for key in defaults:
+            steps = stored[key]
+
+            if (
+                not isinstance(steps, list)
+                or not steps
+                or not all(isinstance(step, str) and step.strip() for step in steps)
+            ):
+                raise ValueError(f"{key} is not a list of roles")
+
+            found[key] = [step.strip() for step in steps]
+
+        return found
+    except (ValueError, KeyError, TypeError) as error:
+        logger.error(
+            "The sales order approval rules setting is not readable (%s); "
+            "the built-in rules are in force until it is saved again.",
+            error,
+        )
+
+        return defaults
+
+
+def approvers_for_advance(advance_percent, db=None) -> list[str]:
+    """The signatures a sales order needs, before anyone is taken off the list
+    for having raised it themselves."""
+
+    rules = approval_rules(db)
+
+    if effective_advance(advance_percent) > 0:
+        return rules["with_advance"]
+
+    return rules["without_advance"]
 
 #: Where the bands start before anyone has set them on the Masters screen.
 #: The last has no bound - past the CEO's ceiling only the founder can sign.
@@ -160,40 +273,31 @@ def chain_for_raiser(
     db=None,
     document_type: str | None = None,
     above_list_price: bool = False,
+    advance_percent: float | None = None,
 ) -> list[str]:
     """Who must approve an order *this person* has raised.
 
-    Two questions, in this order.
+    Decided by the advance payment in the order's payment terms alone: more
+    than 0% goes to the AVP, then the CEO; no advance goes to the Founder.
+    ``price_type``, ``discount_percent`` and ``above_list_price`` are still
+    accepted - callers pass what they know - but they no longer route
+    anything: not the customer type, not how deep the discount is, not a
+    line sold above its list price.
 
-    **Is it theirs to give?** Each level owns discount up to its band's
-    ceiling: the AVP 10%, the CEO 20%, the founder any figure. An Area
-    Manager and a Zonal Head own none - they apply a discount, they do
-    not approve one. A discount inside the raiser's own ceiling needs
-    nobody: an AVP's 8% is an AVP's decision, and asking for it sent the
-    request to every AVP in the business, the raiser included, where any
-    of them could sign it.
+    Whoever raised the order is taken off the list for what they already
+    own. The signatures are a ladder, AVP then CEO then Founder, and a
+    person stands on the highest rung they hold: an Area Manager's or a
+    Zonal Head's order goes to everyone it names, an AVP's to the CEO
+    alone, and the CEO's own order - which with an advance names nobody
+    above them - needs nobody. Asking anyway sent an AVP's own order to
+    every AVP in the business, the raiser included.
 
-    **If it is not, who is above them?** Everybody, in order, finishing
-    with the founder. An Area Manager's 8% goes AVP, then CEO, then
-    founder - not because 8% needs three signatures, but because an order
-    leaving the floor is seen by the line above it on the way up.
+    The Founder's own order has nobody above it, and a super admin stands
+    outside the sales line entirely - they set the rules - so neither is
+    asked.
 
-    Dealer price is the separate question it always was. Selling through
-    the channel is the founder's call, so a dealer order goes to them
-    alone - discounted, undiscounted or marked up - unless they raised it
-    themselves, or a super admin did. "Dealer" here is every customer type
-    but an End Customer: distributor, OEM and corporate are bought through
-    at the transfer price too.
-
-    A super admin stands outside the sales line entirely and needs
-    nobody; they are the people who set the bands.
-
-    **Sold above its list price** is decided by rank, not by discount -
-    a marked-up line takes no discount at all. It goes to everyone above
-    the raiser: an Area Manager's or Zonal Head's order to the AVP, the
-    CEO and the founder; an AVP's to the CEO and the founder; a CEO's to
-    the founder. That is for an end customer's order: a dealer order is
-    the founder's alone, as above.
+    ``advance_percent`` of None is the standard split (see
+    effective_advance), not "no advance".
     """
 
     from app.models.approval import ApprovalDocument
@@ -202,51 +306,35 @@ def chain_for_raiser(
         # A proposal is not a commitment. Nothing to sign.
         return []
 
-    held = set(raiser_roles or ())
-
     if is_super_admin:
         return []
 
-    # Dealer price is asked before anything about the lines. Whether the
-    # business sells through the channel at all is the founder's call, so
-    # it is theirs alone - a line sold above its list price on a dealer
-    # order does not add the rungs below them.
-    if price_type == PriceType.DP:
-        return [] if FOUNDER in held else [FOUNDER]
+    held = set(raiser_roles or ())
 
-    ladder = [role for _, role in bands(db)]
+    # The Founder is the top of the business: nobody is above their order.
+    if FOUNDER in held:
+        return []
 
-    # The highest rung the raiser stands on. Everything at or below it is
-    # theirs; the rungs above it are who they have to ask.
+    required = approvers_for_advance(advance_percent, db)
+
+    # The highest rung of the usual ladder the raiser stands on, and the last
+    # step of this list they hold themselves (a role set on Masters need not
+    # be on the ladder). Everything at or below either is theirs already.
     standing = max(
-        (index for index, role in enumerate(ladder) if role in held),
+        (index for index, role in enumerate(SIGNING_LADDER) if role in held),
+        default=-1,
+    )
+    owned_to = max(
+        (index for index, role in enumerate(required) if role in held),
         default=-1,
     )
 
-    if above_list_price:
-        if FOUNDER in held:
-            return []
-
-        above = ladder[standing + 1:]
-
-        return above if FOUNDER in above else above + [FOUNDER]
-
-    discount = max(0.0, float(discount_percent or 0))
-
-    ceiling = (
-        discount_ceiling(ladder[standing], db) if standing >= 0 else 0.0
-    )
-
-    # A ceiling of None is the founder's: no figure is above it.
-    if ceiling is None or discount <= ceiling:
-        return []
-
-    above = ladder[standing + 1:]
-
-    if FOUNDER not in above:
-        above = above + [FOUNDER]
-
-    return above
+    return [
+        role
+        for index, role in enumerate(required)
+        if index > owned_to
+        and not (role in SIGNING_LADDER and SIGNING_LADDER.index(role) <= standing)
+    ]
 
 
 def approval_chain(
@@ -254,13 +342,18 @@ def approval_chain(
     discount_percent: float,
     db=None,
     document_type: str | None = None,
+    advance_percent: float | None = None,
 ) -> list[str]:
     """The levels that must approve, senior-most last.
 
-    An empty list means nothing needs approving, which is now the answer
-    for every proposal: a price shown to a customer is a conversation, and
-    the commitment it may turn into is the sales order. That is where the
-    signatures are.
+    The general question - who would sign this order - before anyone is
+    taken off the list for having raised it. An empty list means nothing
+    needs approving, which is the answer for every proposal: a price shown
+    to a customer is a conversation, and the commitment it may turn into is
+    the sales order. That is where the signatures are.
+
+    ``price_type`` and ``discount_percent`` are kept so existing callers
+    keep working; only ``advance_percent`` decides the answer.
 
     ``document_type`` is "QUOTATION" for a proposal. It is optional so the
     preview endpoint and anything asking a general "who would sign this?"
@@ -273,33 +366,7 @@ def approval_chain(
         # A proposal is not a commitment. Nothing to sign.
         return []
 
-    if price_type == PriceType.DP:
-        # Selling through the channel at all is the founder's call, so the
-        # question is not how much has been given away. Every dealer order
-        # goes to them, discounted or not.
-        return [FOUNDER]
-
-    discount = max(0.0, float(discount_percent or 0))
-
-    chain: list[str] = []
-
-    if discount > 0:
-        for bound, role in bands(db):
-            chain.append(role)
-
-            if bound is not None and discount <= bound:
-                break
-
-    # Every sales order ends with the founder, whatever the discount and
-    # whichever price list it is written against. The bands say who owns
-    # the discount; this says who commits the business to the order. An
-    # order at list price used to need nobody, which meant it was
-    # confirmed the moment it was raised and went straight to invoicing
-    # with no signature anywhere on it.
-    if FOUNDER not in chain:
-        chain.append(FOUNDER)
-
-    return chain
+    return approvers_for_advance(advance_percent, db)
 
 
 def describe_chain(
@@ -310,6 +377,8 @@ def describe_chain(
     chain: list[str] | None = None,
     raiser: str | None = None,
     above_list_price: bool = False,
+    advance_percent: float | None = None,
+    by_advance: bool = True,
 ) -> str:
     """One line explaining why these approvals are needed.
 
@@ -318,13 +387,20 @@ def describe_chain(
     the screen stops trusting the rest of it.
 
     ``chain`` is the chain the asker would actually raise - who signs
-    depends on who is asking, and a discount inside their own authority
-    needs nobody. Left out, the question is answered in general.
+    depends on who is asking, and an order whose signatures are all the
+    raiser's own needs nobody. Left out, the question is answered in
+    general.
 
     ``raiser`` names whose authority is being talked about. Describing a
     request somebody else raised, "your own authority" means the reader's,
-    which is not whose it is: the CEO reading an AVP's order is not the
-    one the figure was past.
+    which is not whose it is.
+
+    ``by_advance`` is False for an approval raised under the old
+    customer-type and discount rule, which keeps the steps it was raised
+    with and is described as it was: saying it went where it did because of
+    an advance would be untrue of it. An approval raised since records the
+    advance it was raised on, and is described by it - however the lists
+    have been changed on Masters since.
     """
 
     from app.models.approval import ApprovalDocument
@@ -335,14 +411,51 @@ def describe_chain(
             "order, which is where the price is committed to."
         )
 
+    if chain is None:
+        chain = approval_chain(
+            price_type, discount_percent, db, document_type, advance_percent
+        )
+
+    if by_advance:
+        return _describe_advance_chain(chain, advance_percent, raiser)
+
+    return _describe_legacy_chain(
+        price_type, discount_percent, chain, raiser, above_list_price
+    )
+
+
+def _describe_advance_chain(chain: list[str], advance_percent, raiser: str | None) -> str:
+    """Why an order goes where the advance sends it."""
+
+    advance = effective_advance(advance_percent)
+    whose = f"{raiser}'s own authority" if raiser else "your own authority"
+
+    if advance > 0:
+        reason = f"A {round(advance, 2):g}% advance is payable"
+    else:
+        reason = "No advance is payable"
+
+    if not chain:
+        return f"{reason}, which is within {whose}, so this needs no approval."
+
+    return f"{reason}, so this goes to the {', then the '.join(chain)}."
+
+
+def _describe_legacy_chain(
+    price_type: str,
+    discount_percent: float,
+    chain: list[str],
+    raiser: str | None,
+    above_list_price: bool,
+) -> str:
+    """The sentence for an approval raised under the customer-type and
+    discount rule, kept word for word so those approvals read as they did."""
+
     discount = max(0.0, float(discount_percent or 0))
 
-    if chain is None:
-        chain = approval_chain(price_type, discount, db, document_type)
-
-    # The reason follows the chain: dealer price is settled before the lines
-    # are looked at, so it is the reason whether or not a line is marked up.
-    # The one exception is a chain raised before that, which still has
+    # The reason follows the chain: dealer price was settled before the lines
+    # were looked at, so it is the reason whether or not a line was marked
+    # up. The one exception is a chain raised before that, which still has
     # rungs below the founder on it and is described as the marked-up
     # order it was.
     if price_type == PriceType.DP and (

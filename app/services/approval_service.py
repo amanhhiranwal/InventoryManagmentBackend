@@ -23,6 +23,7 @@ from app.core.approvals import (
     PriceType,
     chain_for_raiser,
     describe_chain,
+    effective_advance,
 )
 from app.models.approval import ApprovalDocument, ApprovalStatus, SalesApproval
 from app.models.user import User
@@ -101,6 +102,22 @@ def _header_discount(row) -> float:
 
 def _role_names(user: User) -> set[str]:
     return {role.role_name for role in user.roles}
+
+
+def _basis(approval: SalesApproval) -> dict:
+    """What to say an approval was raised on, for describe_chain.
+
+    An approval raised under the advance rule records the advance on its
+    steps. One raised before that did not, and is explained as the
+    customer-type and discount rule it was raised under.
+    """
+
+    steps = approval.steps or []
+
+    if steps and isinstance(steps[0], dict) and "advance_percent" in steps[0]:
+        return {"advance_percent": steps[0]["advance_percent"], "by_advance": True}
+
+    return {"advance_percent": None, "by_advance": False}
 
 
 class ApprovalService:
@@ -238,6 +255,33 @@ class ApprovalService:
             return None
 
         return price_type_for(getattr(row, "customer_type", None))
+
+    @staticmethod
+    def advance_percent_for(
+        document_type: str,
+        document_id: int,
+        db: Session,
+    ) -> float | None:
+        """The advance in a sales order's payment terms, as the order holds it.
+
+        Read off the order itself, never from the form: who has to sign
+        follows from this figure, so it cannot be something the request
+        gets to say. None - an order that cannot be read, or one that does
+        not state an advance - is the standard split to the chain (see
+        approvals.effective_advance), not "no advance".
+        """
+
+        if document_type != ApprovalDocument.SALES_ORDER:
+            return None
+
+        from app.models.sales_order import SalesOrder
+
+        row = db.query(SalesOrder).filter(SalesOrder.id == document_id).first()
+
+        if row is None:
+            return None
+
+        return row.advance_percent
 
     @staticmethod
     def _deepest_discount(document_type: str, document_id: int, db: Session) -> float | None:
@@ -392,22 +436,25 @@ class ApprovalService:
 
         marked_up = ApprovalService.above_list_price(document_type, document_id, db)
 
-        # Who actually has to sign, given who is asking. Each level owns
-        # discount up to its own ceiling, and anything past that goes to
-        # everyone above them, finishing with the founder. A line sold
-        # above its list price goes to everyone above them whatever the
-        # discount - except on a dealer order, which is the founder's alone.
+        # Who actually has to sign, given who is asking: the advance in the
+        # order's payment terms decides it - the AVP then the CEO for an
+        # order with an advance, the Founder for one with none - whatever
+        # the customer type or the discount. Whoever raised the order is
+        # taken off the list for the levels they already hold.
+        advance = ApprovalService.advance_percent_for(document_type, document_id, db)
+
         chain = ApprovalService.chain_for(
             price_type, discount_percent, requester, db, document_type,
             above_list_price=marked_up,
+            advance_percent=advance,
         )
 
         if not chain:
-            # Nobody to ask: the discount is inside the raiser's own
-            # authority, or there is no discount at all. No record is
-            # written, and the guard that stops an order being confirmed
-            # asks the same question of the same person - so an order
-            # needing nobody is simply confirmable rather than stuck
+            # Nobody to ask: everyone the advance names is the raiser or
+            # below them, or the raiser is the Founder or a super admin. No
+            # record is written, and the guard that stops an order being
+            # confirmed asks the same question of the same person - so an
+            # order needing nobody is simply confirmable rather than stuck
             # waiting for an approval it was never allowed to raise.
             return None
 
@@ -443,6 +490,10 @@ class ApprovalService:
                     "decision": None,
                     "remarks": None,
                     "decided_at": None,
+                    # What the chain was worked out from. It stays with the
+                    # approval, so it is explained by the advance it was
+                    # raised on however the lists are changed afterwards.
+                    "advance_percent": effective_advance(advance),
                 }
                 for role in chain
             ],
@@ -556,6 +607,7 @@ class ApprovalService:
         db: Session,
         document_type: str | None = None,
         above_list_price: bool = False,
+        advance_percent: float | None = None,
     ) -> list[str]:
         """Who must approve this, given who raised it.
 
@@ -564,6 +616,10 @@ class ApprovalService:
         approval asks it about the person raising - and if those two ever
         disagreed, an order would be refused for wanting an approval it
         was not allowed to raise.
+
+        ``advance_percent`` is the advance in the order's payment terms, and
+        it alone decides who signs (see app.core.approvals). The other
+        arguments are kept for callers that pass what they know.
         """
 
         return chain_for_raiser(
@@ -574,6 +630,7 @@ class ApprovalService:
             db,
             document_type,
             above_list_price,
+            advance_percent,
         )
 
     @staticmethod
@@ -1234,6 +1291,7 @@ class ApprovalService:
                         [step["role"] for step in (approval.steps or [])],
                         approval.requested_by_name,
                         bool(approval.above_list_price),
+                        **_basis(approval),
                     ),
                 ]
                 note = None
@@ -1267,6 +1325,7 @@ class ApprovalService:
                         [step["role"] for step in (approval.steps or [])],
                         approval.requested_by_name,
                         bool(approval.above_list_price),
+                        **_basis(approval),
                     ),
                 ]
                 note = None
@@ -1481,6 +1540,7 @@ def serialize_approval(approval: SalesApproval, db=None) -> dict:
             [step["role"] for step in (approval.steps or [])],
             approval.requested_by_name,
             bool(approval.above_list_price),
+            **_basis(approval),
         ),
         "above_list_price": bool(approval.above_list_price),
     }

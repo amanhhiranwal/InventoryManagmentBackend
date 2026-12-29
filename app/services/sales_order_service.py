@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.timezone import iso
 from app.core.fulfilment import desk_for, holds_desk
-from app.core.approvals import price_type_for
+from app.core.approvals import effective_advance, price_type_for
 from app.core.listing import page_of, search_clause
 from app.core.workflow_status import (
     SALES_ORDER_TRANSITIONS,
@@ -1440,10 +1440,21 @@ class SalesOrderService:
             "attachments",
         ]
 
+        advance_before = effective_advance(order.advance_percent)
+
         for field in simple_fields:
             value = getattr(request, field, None)
             if value is not None:
                 setattr(order, field, value)
+
+        # The advance in the payment terms is what decides who signs the
+        # order. An order approved on one advance and then changed to
+        # another has been signed by the wrong people - an AVP and a CEO
+        # cannot stand in for the Founder on an order with no advance - so
+        # a change to it sends the order back up, as a change to its
+        # figures does.
+        if effective_advance(order.advance_percent) != advance_before:
+            SalesOrderService._reopen_for_approval(order, current_user, db)
 
         # Checked after the fields are applied, so a change to either
         # date is measured against the other as it now stands.
@@ -1779,21 +1790,35 @@ class SalesOrderService:
         return order, activity
 
     @staticmethod
-    def _assert_discount_signed_off(order, target: str, db) -> None:
-        """An order cannot be committed to before the discount is signed.
+    def _assert_discount_signed_off(order, target: str, db, previous: str | None = None) -> None:
+        """An order cannot be committed to before it is signed off.
 
         This is the point the approval moved to. A proposal is a price put
         in front of a customer to see what they say; the order is the
         commitment, so the chain runs here and nothing past Draft happens
-        until it has cleared.
+        until it has cleared. Who signs follows from the advance in the
+        order's payment terms (see app.core.approvals).
 
         Draft, Pending Approval and Cancelled are all reachable without
         it: the first two are where an order sits while it is being
-        decided, and an order nobody wants should not need three
-        signatures before it can be called off.
+        decided, and an order nobody wants should not need signatures
+        before it can be called off.
+
+        Asked only of an order leaving Draft or Pending Approval - the step
+        that commits the company. An order already past Confirmed got there
+        under the rule of its day, and moving it from one desk to the next
+        is not a new commitment: re-asking it here would stop every order
+        that was in flight when the rule changed, at whichever desk it was
+        sitting on. ``previous`` None asks it regardless.
         """
 
         if not _confirmed_onwards(target):
+            return
+
+        if previous is not None and previous not in (
+            SalesOrderStatus.DRAFT,
+            SalesOrderStatus.PENDING_APPROVAL,
+        ):
             return
 
         from app.core.approvals import price_type_for
@@ -1824,6 +1849,7 @@ class SalesOrderService:
             above_list_price=ApprovalService.above_list_price(
                 ApprovalDocument.SALES_ORDER, order.id, db
             ),
+            advance_percent=order.advance_percent,
         )
 
         if not chain:
@@ -1905,7 +1931,9 @@ class SalesOrderService:
                 ),
             )
 
-        SalesOrderService._assert_discount_signed_off(order, target, db)
+        SalesOrderService._assert_discount_signed_off(
+            order, target, db, previous_status
+        )
 
         if previous_status == SalesOrderStatus.DRAFT and target in (
             SalesOrderStatus.PENDING_APPROVAL,

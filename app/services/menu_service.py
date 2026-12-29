@@ -140,6 +140,10 @@ REKEYED_DEFAULT_CHILDREN = {
     # Projects has its own ticks; roles that kept the Masters tick are given them
     # by the release setup (apply_release_setup.master_access).
     ("Projects", "/projects"): ("procurement_masters.manage", "project.read"),
+    # Sales Order Approval has a tick of its own on Roles & Access. It was
+    # filed under company.read, and the page refused everyone but a super
+    # admin, so nobody loses a page they could open.
+    ("Sales Order Approval", "/quotation-approval"): ("company.read", "sales_approval.manage"),
 }
 
 #: Not a permission: routes/menu.py adds it for someone who approves, so the
@@ -348,8 +352,10 @@ DEFAULT_MENUS_DATA = [
       # Who the proposals and emails come from. Super admin only, like the
       # rest of Masters - the page refuses anyone else.
       {"title": "Company Profile", "icon": "LuBuilding2", "path": "/company-profile", "permission_key": "company.read", "order_index": 11},
-      # Who signs off how much discount. Super admin only, like the rest.
-      {"title": "Sales Order Approval", "icon": "LuPercent", "path": "/quotation-approval", "permission_key": "company.read", "order_index": 12},
+      # Who signs a sales order, by its advance payment. Opened and saved by
+      # whoever holds sales_approval.manage (Roles & Access); a super admin
+      # always does.
+      {"title": "Sales Order Approval", "icon": "LuPercent", "path": "/quotation-approval", "permission_key": "sales_approval.manage", "order_index": 12},
       # How long the cover runs and what extending to it costs. Filed under
       # product_type.read, beside the other lists that describe what is
       # being sold rather than who is buying it.
