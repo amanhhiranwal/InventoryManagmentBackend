@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.core.names import name_key
 from app.core.timezone import iso
 from app.models.notification import Notification
 from app.models.user import User
@@ -146,14 +147,15 @@ class NotificationService:
         # name, and invoices still do. A record that carries the assignee's id
         # has been dealt with above - matching its name as well would tell a
         # namesake, or anyone whose first name it happens to be.
-        assignee_name = (getattr(record, "assigned_to", None) or "").strip().lower()
+        assignee_name = name_key(getattr(record, "assigned_to", None))
         has_assignee_id = _to_uuid(getattr(record, "assigned_to_id", None)) is not None
 
         if assignee_name and not has_assignee_id:
             for user in db.query(User).filter(User.is_active.is_(True)).all():
-                if _full_name(user).lower() == assignee_name or (
-                    user.first_name or ""
-                ).strip().lower() == assignee_name:
+                if assignee_name in (
+                    name_key(user.first_name, user.last_name),
+                    name_key(user.first_name),
+                ):
                     recipients.add(user.id)
 
         for (admin_id,) in (

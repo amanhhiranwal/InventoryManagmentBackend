@@ -36,7 +36,11 @@ ALIAS_MAP = {
     "workflow.delete": {"workflow.delete"},
 
     "user.read": {"user.read", "user.view", "user.create", "lead.read", "lead.create", "sales.menu"},
-    "user.create": {"user.read", "user.view", "user.create"},
+    # Adding a person is its own permission, not a side effect of being able to
+    # read the list: the Users page already offers Add User to a super admin only,
+    # and a role that merely sees Accounts could still POST /users/ with this
+    # alias reading "user.read" as "user.create".
+    "user.create": {"user.create"},
     "user.update": {"user.update"},
 
     "role.read": {"role.read", "role.view", "role.create", "lead.read", "sales.menu"},

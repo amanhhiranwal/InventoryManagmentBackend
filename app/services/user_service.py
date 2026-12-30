@@ -1,7 +1,10 @@
 from uuid import UUID
 
 from fastapi import HTTPException
+from sqlalchemy import text
 from sqlalchemy.orm import Session
+
+from app.core.names import name_key
 
 from app.models.company import Company
 from app.models.user import User
@@ -15,6 +18,117 @@ from app.utils.validators import validate_uuid
 
 
 class UserService:
+
+    #: Held while a name is checked and written, so two people cannot both take
+    #: the same free name at once (see assert_name_not_taken).
+    NAME_LOCK = 7341902
+
+    @staticmethod
+    def assert_name_not_taken(
+        db: Session,
+        user: User | None,
+        first_name: str | None,
+        last_name: str | None,
+        *,
+        reactivating: bool = False,
+        lock: bool = True,
+    ) -> None:
+        """Refuse a name that would pass this person off as somebody else.
+
+        Older orders and every proforma invoice carry the person they are
+        assigned to only as a name, and the bell and the customer's owner find
+        them by it - by the full name, or by the first name alone. Anyone may
+        rename themselves, so without this a person who took a colleague's name
+        was handed that colleague's notifications and customers. So: the full
+        name may not be another person's, and neither may the first name on its
+        own be another person's full name (which is how a record stored as
+        "Anil Kumar" would still find "Anil Kumar" typed into the first-name
+        box). Two people sharing a first name is not a clash.
+
+        Somebody who has left counts: an older record still names them, and
+        their name is not free to take. (Switching somebody back on is the one
+        case that looks at active people only - a leaver does not clash with
+        another leaver.) Names are compared as app.core.names.name_key does,
+        the same way the bell and the customer's owner compare them, so no
+        spelling trick passes here and still matches there.
+
+        Saving a name already held - the profile form posts it back unchanged
+        with a new phone number - is never refused, so the two accounts that
+        already share a name can still change their phone, unless
+        ``reactivating``. ``user`` None is a new account, which holds no name yet.
+
+        The check and the write that follows are held under one database lock for
+        the length of the transaction, so two people cannot take the same free
+        name in the same instant. (A unique index on the name would also stop a
+        super admin setting up a real namesake, which is allowed, and the live
+        data already holds two accounts called "Super Admin".)
+
+        Asked on the profile (anyone renaming themselves) and, for anybody who is
+        not a super admin, when creating or editing an account, in the bulk
+        upload, or switching one back on (assert_name_free_for): the Users routes
+        are open to roles that manage users, so guarding the profile alone left a
+        second account under a colleague's name one form away.
+        """
+
+        new_first = name_key(first_name)
+        new_full = name_key(first_name, last_name)
+        typed = " ".join(part for part in ((first_name or "").strip(), (last_name or "").strip()) if part)
+
+        if (
+            user is not None
+            and not reactivating
+            and new_first == name_key(user.first_name)
+            and new_full == name_key(user.first_name, user.last_name)
+        ):
+            return
+
+        # ``lock`` False is for a preview, which writes nothing: it must not hold
+        # everybody else's renames up until its request ends.
+        if lock and db.get_bind().dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": UserService.NAME_LOCK})
+
+        others = db.query(User.first_name, User.last_name)
+
+        if reactivating:
+            others = others.filter(User.is_active.is_(True))
+
+        if user is not None:
+            others = others.filter(User.id != user.id)
+
+        for other_first, other_last in others.all():
+            held = name_key(other_first, other_last)
+
+            if held and (new_full == held or new_first == held):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"'{typed}' is already a name on "
+                        "file here. Older orders and invoices find a person by name, so "
+                        "each needs their own - use a different name, or ask a super admin."
+                    ),
+                )
+
+    @staticmethod
+    def assert_name_free_for(
+        current_user: dict | None,
+        db: Session,
+        user: User | None,
+        first_name: str | None,
+        last_name: str | None,
+        *,
+        reactivating: bool = False,
+        lock: bool = True,
+    ) -> None:
+        """assert_name_not_taken, for the Users routes: a super admin sets up
+        people as the business needs, namesakes included; anybody else who may
+        create or edit users is held to the rule."""
+
+        if current_user is not None and current_user.get("is_super_admin"):
+            return
+
+        UserService.assert_name_not_taken(
+            db, user, first_name, last_name, reactivating=reactivating, lock=lock
+        )
 
     @staticmethod
     def _assert_can_assign_roles(current_user: dict | None, role_ids: list[str], db: Session) -> None:
@@ -213,6 +327,10 @@ class UserService:
     def create(request, db: Session, current_user: dict | None = None, send_welcome: bool = True) -> User:
         """A new account. ``send_welcome`` False is for the bulk upload,
         which asks whether to email each person; the form always does."""
+        UserService.assert_name_free_for(
+            current_user, db, None, request.first_name, request.last_name
+        )
+
         # Check if email is already taken
         email_exists = UserRepository.get_by_email(db, request.email)
         if email_exists:
@@ -480,6 +598,13 @@ class UserService:
                 detail="You cannot switch off your own account.",
             )
 
+        if is_active and not user.is_active:
+            # Their name may have been taken while they were away.
+            UserService.assert_name_free_for(
+                current_user, db, user, user.first_name, user.last_name,
+                reactivating=True,
+            )
+
         user.is_active = is_active
         db.commit()
         db.refresh(user)
@@ -520,6 +645,9 @@ class UserService:
             )
         UserService._assert_can_manage_user(current_user, user, db)
         UserService._assert_can_assign_roles(current_user, request.role_ids, db)
+        UserService.assert_name_free_for(
+            current_user, db, user, request.first_name, request.last_name
+        )
 
         if request.employee_id != user.employee_id:
             emp_exists = UserRepository.get_by_employee_id(db, request.employee_id)

@@ -19,8 +19,10 @@ Nine rules, each tried by the people they apply to and the ones they do not:
      order stays with them until at least the calculated amount is entered.
   7. The Masters permission (Sales Order Approval) is the super admin's to give.
      Nobody else can pass it on, whatever they hold.
-  8. The person an order is assigned to can open it (page, list, history) - found
-     by their account, never by a name - but cannot change it or send it up.
+  8. The person an order is assigned to can open it (page, list, history) at every
+     stage, and fill it in while it is a draft - edit it, log on it, send it for
+     approval; once it has gone for approval it is read-only to them. Found by their
+     account, never by a name, so sharing or taking a name gives nothing.
   9. The user and role lookups are not open: nothing is returned without a
      login, the role list is only the roles below the caller, and creating a role
      is the super admin's.
@@ -604,7 +606,7 @@ try:
     check("a super admin always can, with or without the tick", r.status_code == 200, f"{r.status_code}")
 
     # ======================================================= 8. the assigned person
-    banner("8. The person an order is assigned to can open it - by their account, not their name")
+    banner("8. The person an order is assigned to can open it and work it - by their account, not their name")
 
     am1_id = sql("select id from users where email = :e", e=email_for("am_north_1"))[0][0]
     am2_id = sql("select id from users where email = :e", e=email_for("am_north_2"))[0][0]
@@ -633,13 +635,46 @@ try:
     def page_says_can_edit(who):
         return (api("get", f"/orders/{handed['id']}", token[who]).json().get("data") or {}).get("can_edit")
 
-    check("the page is told the assignee may not edit it, so it can leave its Edit controls off", page_says_can_edit("am_north_1") is False, str(page_says_can_edit("am_north_1")))
-    check("and that the Zonal Head who raised it, and a super admin, may", page_says_can_edit("zh_north") is True and page_says_can_edit("admin") is True)
+    check("the page is told the assignee may edit it, so its Edit controls show", page_says_can_edit("am_north_1") is True, str(page_says_can_edit("am_north_1")))
+    check("and the Zonal Head who raised it, and a super admin, the same", page_says_can_edit("zh_north") is True and page_says_can_edit("admin") is True)
 
-    r = api("put", f"/orders/{handed['id']}", token["am_north_1"], json={"technical_notes": "Assignee tries to edit"})
-    check("the assignee cannot change it", r.status_code == 403, f"{r.status_code} {r.text[:120]}")
-    r = send_up(handed, "am_north_1")
-    check("nor send it for approval", r.status_code == 403 and "created this order" in r.text, f"{r.status_code} {r.text[:120]}")
+    # They work it: edit, log on it, send it up.
+    r = api("put", f"/orders/{handed['id']}", token["am_north_1"], json={"technical_notes": "The assignee's own note"})
+    check("the assignee can change it", r.status_code == 200 and r.json()["data"]["technical_notes"] == "The assignee's own note", f"{r.status_code} {r.text[:120]}")
+    check("and the answer to that edit still tells the page they may edit", r.status_code == 200 and r.json()["data"].get("can_edit") is True)
+    r = api("post", f"/orders/{handed['id']}/activities", token["am_north_1"], json={"remarks": "Called the customer."})
+    check("log on it", r.status_code == 200, f"{r.status_code} {r.text[:120]}")
+    r = api("put", f"/orders/{handed['id']}", token["am_north_1"], json={"assigned_to": NAME["zh_north"]})
+    check("but cannot hand it upwards: the choice is themselves and the people below them", r.status_code == 400 and "Choose yourself" in r.text, f"{r.status_code} {r.text[:120]}")
+
+    worked = make_order("zh_north", "Worked By Assignee", assigned=NAME["am_north_1"])
+    r = send_up(worked, "am_north_1")
+    sent = (r.json() or {}).get("data") if r.status_code == 200 else None
+    check("the assignee can send it for approval", r.status_code == 200 and sent is not None, f"{r.status_code} {r.text[:140]}")
+    check("on the chain of the person who raised it (AVP then CEO), recorded as theirs",
+          sent is not None and [s["role"] for s in sent["steps"]] == ["AVP", "CEO"] and sent["requested_by_name"] == NAME["zh_north"], str(sent and (sent["steps"], sent["requested_by_name"])))
+    history = api("get", f"/orders/{worked['id']}/activities", admin).json().get("data") or []
+    check("and the history says who actually sent it", any(f"by {NAME['am_north_1']} on behalf of {NAME['zh_north']}" in str(a.get("description")) for a in history), str([a.get("description") for a in history][:4]))
+
+    # Sent for approval: the form is no longer theirs. They still open it.
+    check("once sent for approval the order is with the approvers", status_of(worked["id"]) == "PENDING_APPROVAL", status_of(worked["id"]))
+    check("the assignee still opens it, and finds it in their list",
+          opens("am_north_1", worked["id"]) == 200 and worked["id"] in listed_for("am_north_1", "Worked By Assignee"))
+    r = api("put", f"/orders/{worked['id']}", token["am_north_1"], json={"technical_notes": "After it went up"})
+    check("but cannot change it any more, and is told why", r.status_code == 403 and "no longer a draft" in r.text, f"{r.status_code} {r.text[:140]}")
+    check("the page is told, so its Edit controls go",
+          (api("get", f"/orders/{worked['id']}", token["am_north_1"]).json()["data"]).get("can_edit") is False)
+    check("nor can they log on it or move it", api("post", f"/orders/{worked['id']}/activities", token["am_north_1"], json={"remarks": "Late"}).status_code == 403
+          and api("put", f"/orders/{worked['id']}/status", token["am_north_1"], json={"status": "CANCELLED"}).status_code == 403)
+    check("while the Zonal Head who raised it still may",
+          (api("get", f"/orders/{worked['id']}", token["zh_north"]).json()["data"]).get("can_edit") is True)
+
+    r = send_up(worked, "am_north_1")
+    check("nor send it up again: it is no longer a draft", r.status_code == 403 and "no longer a draft" in r.text, f"{r.status_code} {r.text[:140]}")
+
+    r = send_up(worked, "am_north_2")
+    check("the other Area Manager still cannot send it up, nor change it",
+          r.status_code == 403 and "created this order" in r.text and api("put", f"/orders/{worked['id']}", token["am_north_2"], json={"technical_notes": "x"}).status_code == 403, f"{r.status_code} {r.text[:120]}")
 
     # Told about it by who they are. Logging an activity is what rings the bell.
     sql("delete from notifications where module = 'sales_order' and entity_id = :i", i=handed["id"])  # this test's own order: start the count again
@@ -652,13 +687,18 @@ try:
     r = api("put", f"/orders/{handed['id']}", token["zh_north"], json={"assigned_to": NAME["am_north_2"]})
     check("reassigned, the order records the new person", r.status_code == 200 and r.json()["data"]["assigned_to_id"] == str(am2_id), f"{r.status_code} {r.text[:120]}")
     check("and the answer to that edit still carries the flag, as the page replaces what it shows with it", r.json()["data"].get("can_edit") is True)
-    check("the first assignee loses it and the second gains it", opens("am_north_1") == 403 and opens("am_north_2") == 200 and handed["id"] in listed_for("am_north_2"))
+    check("the first assignee loses it - to open and to change - and the second gains it",
+          opens("am_north_1") == 403 and opens("am_north_2") == 200 and handed["id"] in listed_for("am_north_2")
+          and api("put", f"/orders/{handed['id']}", token["am_north_1"], json={"technical_notes": "Still mine?"}).status_code == 403
+          and api("put", f"/orders/{handed['id']}", token["am_north_2"], json={"technical_notes": "Now mine"}).status_code == 200)
 
     # A name is not a person: take the second assignee's name and see what it buys.
     first, last = sql("select first_name, last_name from users where id = :u", u=am1_id)[0]
     undo.append(("update users set first_name = :f, last_name = :l where id = :u", {"f": first, "l": last, "u": am1_id}))
     sql("update users set first_name = 'Deepa', last_name = 'Iyer' where id = :u", u=am1_id)
-    check("somebody who renames themselves to the assignee's name still cannot open it", opens("am_north_1") == 403 and handed["id"] not in listed_for("am_north_1"))
+    check("somebody who renames themselves to the assignee's name still cannot open it, or change it",
+          opens("am_north_1") == 403 and handed["id"] not in listed_for("am_north_1")
+          and api("put", f"/orders/{handed['id']}", token["am_north_1"], json={"technical_notes": "By name"}).status_code == 403)
     sql("delete from notifications where module = 'sales_order' and entity_id = :i", i=handed["id"])
     r = api("post", f"/orders/{handed['id']}/activities", token["zh_north"], json={"remarks": "Another note"})
     told = {str(row[0]) for row in sql("select distinct user_id from notifications where module = 'sales_order' and entity_id = :i", i=handed["id"])}
@@ -668,6 +708,120 @@ try:
     check("and a name two active people now share cannot be assigned to", r.status_code == 400 and "More than one person" in r.text, f"{r.status_code} {r.text[:120]}")
     sql("update users set first_name = :f, last_name = :l where id = :u", f=first, l=last, u=am1_id)
     undo.pop()
+
+    # --- what working an order does not give the assignee
+    banner("8b. The assignee fills it in as a draft - not to delete, not to sign off, not once it has gone on")
+
+    # Every way an order is given its assignee records the person.
+    for label, order in (
+        ("left to the default", make_order("am_north_1", "Default Id")),
+        ("sent as null", None),
+    ):
+        if order is None:
+            r = api("post", "/orders", owner, json={**order_body("Null Id"), "assigned_to": None})
+            order = r.json()["data"]
+            created_orders.append(order["id"])
+        check(f"an order whose Assigned To was {label} records the person, not only the name", order.get("assigned_to_id") == str(am1_id), str(order.get("assigned_to_id")))
+
+    # Delete: the creator and those above, not the person it was handed to.
+    gone = make_order("zh_north", "Handed To Delete", assigned=NAME["am_north_1"])
+    r = api("delete", f"/orders/{gone['id']}", token["am_north_1"])
+    check("the assignee cannot delete the order", r.status_code == 403 and "created this order" in r.text, f"{r.status_code} {r.text[:140]}")
+    check("and it is still there", api("get", f"/orders/{gone['id']}", token["zh_north"]).status_code == 200)
+    r = api("delete", f"/orders/{gone['id']}", token["am_north_2"])
+    check("nor can anybody else outside its line", r.status_code == 403, f"{r.status_code} {r.text[:140]}")
+    r = api("delete", f"/orders/{gone['id']}", token["zh_north"])
+    check("the Zonal Head who raised it can", r.status_code in (200, 204), f"{r.status_code} {r.text[:140]}")
+    check("and it is gone", api("get", f"/orders/{gone['id']}", admin).status_code == 404)
+
+    # Calling an order off is final: not for the assignee.
+    called_off = make_order("zh_north", "Handed To Cancel", assigned=NAME["am_north_1"])
+    r = api("put", f"/orders/{called_off['id']}/status", token["am_north_1"], json={"status": "CANCELLED"})
+    check("the assignee cannot cancel the order", r.status_code == 403 and "cancel" in r.text and status_of(called_off["id"]) == "DRAFT", f"{r.status_code} {r.text[:140]}")
+    r = api("post", f"/orders/{called_off['id']}/activities", token["am_north_1"], json={"remarks": "Calling it off", "status": "CANCELLED"})
+    check("nor by logging it as an activity", r.status_code == 403 and status_of(called_off["id"]) == "DRAFT", f"{r.status_code} {r.text[:140]}")
+    r = api("put", f"/orders/{called_off['id']}/status", token["zh_north"], json={"status": "CANCELLED"})
+    check("the Zonal Head who raised it can", r.status_code == 200 and status_of(called_off["id"]) == "CANCELLED", f"{r.status_code} {r.text[:140]}")
+
+    # Signatures: the assignee is held to what their own authority needs, never to
+    # less than the creator's.
+    def steps(approval):
+        return [step["role"] for step in approval["steps"]] if approval else None
+
+    boss = make_order("founder", "Founder Order", advance=30, assigned=NAME["am_north_1"])
+    r = send_up(boss, "founder")
+    check("a Founder sending their own order up is within their own authority (no chain)",
+          r.status_code == 200 and (r.json() or {}).get("data") is None, f"{r.status_code} {r.text[:140]}")
+    r = send_up(boss, "am_north_1")
+    sent = (r.json() or {}).get("data") if r.status_code == 200 else None
+    check("the Area Manager it is assigned to cannot use that: it asks for the AVP then the CEO",
+          sent is not None and steps(sent) == ["AVP", "CEO"], f"{r.status_code} {r.text[:200]}")
+    check("and recorded as the Area Manager's own request, so it is found up their line (and theirs to withdraw)",
+          sent is not None and sent["requested_by_name"] == NAME["am_north_1"], str(sent and sent["requested_by_name"]))
+
+    if sent is not None:
+        waiting_for = {n: [row["id"] for row in rows(api("get", "/approvals/pending", token[n]))] for n in ("avp", "ceo")}
+        check("the AVP has it waiting, the CEO not yet", sent["id"] in waiting_for["avp"] and sent["id"] not in waiting_for["ceo"], str(waiting_for))
+        step = None
+
+        for who in ("avp", "ceo"):
+            step = api("put", f"/approvals/{sent['id']}/decide", token[who], json={"approve": True, "remarks": "Signed for the test."})
+            check(f"the {who.upper()} can sign it - it does not fall to a super admin", step.status_code == 200, f"{step.status_code} {step.text[:140]}")
+
+        check("and the order is then confirmed", status_of(boss["id"]) == "CONFIRMED", status_of(boss["id"]))
+
+    boss2 = make_order("founder", "Founder Order Two", advance=30, assigned=NAME["am_north_1"])
+    r = api("put", f"/orders/{boss2['id']}/status", token["am_north_1"], json={"status": "CONFIRMED"})
+    check("and the Area Manager cannot confirm it without that approval", r.status_code == 409 and "approved" in r.text, f"{r.status_code} {r.text[:160]}")
+    check("it is still a draft", status_of(boss2["id"]) == "DRAFT", status_of(boss2["id"]))
+    r = api("put", f"/orders/{boss2['id']}/status", token["founder"], json={"status": "CONFIRMED"})
+    check("while the Founder, whose order it is, confirms it as before", r.status_code == 200 and status_of(boss2["id"]) == "CONFIRMED", f"{r.status_code} {r.text[:160]}")
+
+    chief = make_order("avp", "Avp Order", advance=30, assigned=NAME["am_north_1"])
+    r = send_up(chief, "avp")
+    sent = (r.json() or {}).get("data") if r.status_code == 200 else None
+    check("an AVP's own order goes to the CEO only", sent is not None and steps(sent) == ["CEO"], f"{r.status_code} {r.text[:160]}")
+    chief2 = make_order("avp", "Avp Order Two", advance=30, assigned=NAME["am_north_1"])
+    r = send_up(chief2, "am_north_1")
+    sent = (r.json() or {}).get("data") if r.status_code == 200 else None
+    check("the same order sent up by the Area Manager it is assigned to asks for the AVP as well",
+          sent is not None and steps(sent) == ["AVP", "CEO"], f"{r.status_code} {r.text[:160]}")
+
+    # The order an assignee did raise themselves is unchanged: their own chain.
+    r = send_up(make_order("am_north_1", "Own Order", advance=30), "am_north_1")
+    check("an Area Manager's own order is still the AVP then the CEO", (r.json() or {}).get("data") and steps(r.json()["data"]) == ["AVP", "CEO"], f"{r.status_code} {r.text[:120]}")
+
+    # Past the draft the assignee follows the order but does not work it.
+    invoiced = make_order("zh_north", "Handed Then Confirmed", advance=30, assigned=NAME["am_north_1"])
+    sign_off_order(invoiced, token["zh_north"])
+    api("put", f"/orders/{invoiced['id']}/status", token["zh_north"], json={"status": "CONFIRMED"})
+    check("the order is confirmed", status_of(invoiced["id"]) == "CONFIRMED", status_of(invoiced["id"]))
+    r = api("get", f"/orders/{invoiced['id']}", token["am_north_1"])
+    check("the assignee still opens it, and is told it is not theirs to change", r.status_code == 200 and r.json()["data"].get("can_edit") is False, f"{r.status_code} {r.text[:100]}")
+    check("it is refused when they try to change it", api("put", f"/orders/{invoiced['id']}", token["am_north_1"], json={"technical_notes": "x"}).status_code == 403)
+    made = api("post", "/proforma-invoices", token["am_north_1"], json={"sales_order_id": invoiced["id"], "status": "DRAFT", "advance_percent": 30})
+    check("and refused when they try to raise its proforma invoice", made.status_code == 403, f"{made.status_code} {made.text[:140]}")
+    made = api("post", "/proforma-invoices", token["zh_north"], json={"sales_order_id": invoiced["id"], "status": "DRAFT", "advance_percent": 30})
+    check("which the Zonal Head who raised it can", made.status_code < 400, f"{made.status_code} {made.text[:140]}")
+    if made.status_code < 400:
+        created_invoices.append(made.json()["data"]["id"])
+
+    # A coordinator reads an order from the moment it is confirmed; once it has gone
+    # to accounts it is not theirs to change, and the page is told so.
+    coordinator_view = api("get", f"/orders/{thirty['id']}", token["coordinator"])
+    check("an order the coordinator may only read says so (can_edit false), as the server enforces",
+          status_of(thirty["id"]) == "ORDER_PROCESSED"
+          and coordinator_view.status_code == 200 and coordinator_view.json()["data"].get("can_edit") is False
+          and api("put", f"/orders/{thirty['id']}", token["coordinator"], json={"technical_notes": "x"}).status_code == 403,
+          f"{coordinator_view.status_code} {coordinator_view.text[:120]}")
+
+    # An old order that carries only a name stays name-only until a person is chosen.
+    legacy = make_order("zh_north", "Old Typed Name", assigned=NAME["am_north_1"])
+    sql("update sales_order set assigned_to_id = null where id = :i", i=legacy["id"])
+    r = api("put", f"/orders/{legacy['id']}", token["zh_north"], json={"assigned_to": NAME["am_north_1"], "technical_notes": "Saved as it is"})
+    check("saving it as it is does not turn the typed name into access", r.status_code == 200 and r.json()["data"].get("assigned_to_id") is None, f"{r.status_code} {r.text[:140]}")
+    check("so the person named still cannot open or change it", opens("am_north_1", legacy["id"]) == 403
+          and api("put", f"/orders/{legacy['id']}", token["am_north_1"], json={"technical_notes": "By name"}).status_code == 403)
 
     # ============================================================ 9. the lookups
     banner("9. The user and role lookups are not open")
@@ -715,6 +869,128 @@ try:
     r = api("post", "/roles/", admin, json={"role_name": f"Access Test Role {TAG}", "description": "created by the access test"})
     created_roles.append(f"Access Test Role {TAG}")
     check("a super admin can", r.status_code == 200, f"{r.status_code} {r.text[:100]}")
+
+    # ============================================================ 9b. names
+    banner("9b. A person cannot take a colleague's name to be found as them")
+
+    # Older orders and every proforma invoice carry the assignee only as a name, and the bell
+    # finds a person by it. Anybody may rename themselves, so a name another active
+    # person holds is refused, whether typed as the full name or as the first name alone.
+    am2_first, am2_last = sql("select first_name, last_name from users where id = :u", u=am2_id)[0]
+    undo.append(("update users set first_name = :f, last_name = :l where id = :u", {"f": am2_first, "l": am2_last, "u": am2_id}))
+
+    def rename(first, last, who="am_north_2"):
+        return api("put", "/profile/", token[who], json={"first_name": first, "last_name": last})
+
+    def names_of(user_id):
+        return tuple(sql("select first_name, last_name from users where id = :u", u=user_id)[0])
+
+    r = rename("Anil", "Kumar")
+    check("taking the full name of an active colleague is refused, saying why", r.status_code == 400 and "already a name on file" in r.text, f"{r.status_code} {r.text[:160]}")
+    r = rename("  anil   KUMAR ", "")
+    check("however it is spaced or cased", r.status_code == 400, f"{r.status_code} {r.text[:120]}")
+    r = rename("Anil Kumar", "Zed")
+    check("and so is typing the colleague's whole name into the first-name box", r.status_code == 400, f"{r.status_code} {r.text[:120]}")
+    for label, first, last in (("a zero-width space", "Ani\u200bl", "Kumar"), ("full-width letters", "Ａｎｉｌ", "Ｋｕｍａｒ"), ("a no-break space", "Anil\u00a0", "Kumar")):
+        r = rename(first, last)
+        check(f"a name that only looks different is refused too ({label})", r.status_code == 400, f"{r.status_code} {r.text[:120]}")
+    check("nothing was changed by the refused tries", names_of(am2_id) == (am2_first, am2_last), str(names_of(am2_id)))
+
+    r = rename(am2_first, am2_last)
+    check("saving the name you already have is not refused (the form posts it back)", r.status_code == 200, f"{r.status_code} {r.text[:120]}")
+    r = rename("Anil", "Mehra")
+    check("sharing only a first name with somebody is not a clash", r.status_code == 200 and names_of(am2_id) == ("Anil", "Mehra"), f"{r.status_code} {r.text[:120]}")
+    r = rename(am2_first, am2_last)
+    check("and the name can be put back", r.status_code == 200 and names_of(am2_id) == (am2_first, am2_last), f"{r.status_code} {r.text[:120]}")
+
+    # Two people taking the same free name in the same instant: one of them gets it.
+    import threading
+
+    south_id = sql("select id from users where email = :e", e=email_for("am_south_1"))[0][0]
+    south_first, south_last = sql("select first_name, last_name from users where id = :u", u=south_id)[0]
+    undo.append(("update users set first_name = :f, last_name = :l where id = :u", {"f": south_first, "l": south_last, "u": south_id}))
+    both_won = []
+
+    for round_no in range(8):
+        wanted = (f"Racer{TAG}{round_no}", "Samename")
+        answers, gate = [], threading.Barrier(2)
+
+        def race(who):
+            gate.wait()
+            answers.append(rename(*wanted, who=who).status_code)
+
+        threads = [threading.Thread(target=race, args=(who,)) for who in ("am_north_2", "am_south_1")]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+
+        if answers.count(200) != 1:
+            both_won.append((round_no, answers))
+
+        rename(am2_first, am2_last, who="am_north_2")
+        rename(south_first, south_last, who="am_south_1")
+
+    check("when two people ask for the same free name at once, exactly one gets it - every time", not both_won, str(both_won))
+    check("and both are put back as they were", names_of(am2_id) == (am2_first, am2_last) and names_of(south_id) == (south_first, south_last))
+
+    # The Users routes are another door to the same name, open to roles that only read users.
+    def new_person(who, first, last, tag):
+        email = f"acc.{TAG.lower()}.{tag}@mailinator.com"
+        undo.append(("delete from users where email = :e", {"e": email}))
+        return api("post", "/users/", token[who], json={
+            "first_name": first, "last_name": last, "email": email, "phone_number": "+91 9812345670",
+            "employee_id": f"ACC-{TAG}-{tag.upper()}", "role_ids": [], "company_ids": [],
+        })
+
+    # Adding a person is its own permission: seeing Accounts is not enough.
+    r = new_person("zh_north", "Zed", "Newcomer", "noperm")
+    check("a Zonal Head, who can read users, cannot add one", r.status_code == 403 and "user.create" in r.text, f"{r.status_code} {r.text[:140]}")
+    r = new_person("am_north_1", "Zed", "Newcomer", "noperm2")
+    check("nor can an Area Manager", r.status_code == 403, f"{r.status_code} {r.text[:140]}")
+    check("and no account was made", not sql("select 1 from users where email like :e", e=f"acc.{TAG.lower()}.noperm%@mailinator.com"))
+
+    # Given that permission, they are still held to the name rule (a super admin is not).
+    zh_role = sql("select role_id from user_roles where user_id = :u limit 1", u=zh_id)[0][0]
+    create_perm = sql("select id from permissions where permission_name = 'user.create'")[0][0]
+    had_it = bool(sql("select 1 from role_permissions where role_id = :r and permission_id = :p", r=zh_role, p=create_perm))
+
+    if not had_it:
+        undo.append(("delete from role_permissions where role_id = :r and permission_id = :p", {"r": zh_role, "p": create_perm}))
+        sql("insert into role_permissions (id, role_id, permission_id, created_at, updated_at) values (cast(:i as uuid), :r, :p, now(), now())",
+            i=str(uuid.uuid4()), r=zh_role, p=create_perm)
+
+    r = new_person("zh_north", "Anil", "Kumar", "clash")
+    check("somebody who may add users but is not a super admin cannot add a second 'Anil Kumar'",
+          r.status_code == 400 and "already a name on file" in r.text, f"{r.status_code} {r.text[:160]}")
+    check("and no account was made", not sql("select 1 from users where email = :e", e=f"acc.{TAG.lower()}.clash@mailinator.com"))
+    r = new_person("zh_north", "Anil", "Verma", "share")
+    check("sharing only a first name is fine there too", r.status_code in (200, 201), f"{r.status_code} {r.text[:160]}")
+    r = new_person("admin", "Anil", "Kumar", "namesake")
+    check("a super admin can set up a namesake when the business has one", r.status_code in (200, 201), f"{r.status_code} {r.text[:160]}")
+
+    # What it protects: an order that carries only a name still tells that person, and nobody who tried to take it.
+    sql("delete from notifications where module = 'sales_order' and entity_id = :i", i=legacy["id"])
+    r = api("post", f"/orders/{legacy['id']}/activities", token["zh_north"], json={"remarks": "Name-only order"})
+    told = {str(row[0]) for row in sql("select distinct user_id from notifications where module = 'sales_order' and entity_id = :i", i=legacy["id"])}
+    check("an order carrying only the name 'Anil Kumar' still tells Anil Kumar, and not the person who tried to be him",
+          r.status_code == 200 and str(am1_id) in told and str(am2_id) not in told, f"{r.status_code} {sorted(told)}")
+
+    # ============================================================ 9c. stock on the desk's order view
+    banner("9c. The desk's order view does not hand the shelf to whoever raised the order")
+
+    def desk_view(who, order_id):
+        r = api("get", f"/fulfilment/orders/{order_id}", token[who])
+        return r.status_code, (r.json().get("data") if r.status_code == 200 else None)
+
+    for who in ("am_north_1", "zh_north", "avp"):
+        code, data = desk_view(who, over["id"])
+        check(f"{who} may open it, and is told there is no stock for them", code == 200 and data["stock_visible"] is False, f"{code} {str(data)[:120]}")
+        check(f"and is sent no stock, no movements - not even the keys ({who})", code == 200 and "stock" not in data and "stock_movements" not in data, str(list((data or {}).keys())))
+        check(f"but still the order itself and its history ({who})", code == 200 and data["order"]["id"] == over["id"] and "activities" in data)
+
+    for who in ("ceo", "founder", "admin"):
+        code, data = desk_view(who, over["id"])
+        check(f"{who} is shown the shelf behind the order", code == 200 and data["stock_visible"] is True and isinstance(data.get("stock"), list) and data["stock"], f"{code} {str(data)[:140]}")
+        check(f"and what it has taken off it ({who})", code == 200 and isinstance(data.get("stock_movements"), list))
 
 finally:
     banner("10. Putting everything back")

@@ -80,6 +80,10 @@ def update_profile(
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
         
+    from app.services.user_service import UserService
+
+    UserService.assert_name_not_taken(db, user, request.first_name, request.last_name)
+
     user.first_name = request.first_name
     user.last_name = request.last_name
     if request.phone_number is not None:

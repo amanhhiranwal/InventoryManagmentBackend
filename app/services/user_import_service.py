@@ -286,7 +286,7 @@ def _shortens(words: list[str], full: list[str]) -> bool:
 # ----------------------------------------------------------------------
 # Planning
 # ----------------------------------------------------------------------
-def plan(rows: list[dict], db: Session, *, test_emails: bool) -> list[Person]:
+def plan(rows: list[dict], db: Session, *, test_emails: bool, current_user: dict | None = None) -> list[Person]:
     roles = {r.role_name.lower(): r for r in db.query(Role).all()}
     departments = {d.name.lower(): d for d in db.query(Department).all()}
     companies = db.query(Company).filter(Company.is_active.is_(True)).all()
@@ -441,6 +441,7 @@ def plan(rows: list[dict], db: Session, *, test_emails: bool) -> list[Person]:
         if not u.is_active:
             p.changes.append("switched back on")
 
+    _plan_names(people, db, current_user)
     _plan_managers(people, db)
 
     for p in people:
@@ -448,6 +449,37 @@ def plan(rows: list[dict], db: Session, *, test_emails: bool) -> list[Person]:
             p.action = "skip"
             p.issues = p.issues or ["no change"]
     return people
+
+
+def _plan_names(people: list[Person], db: Session, current_user: dict | None) -> None:
+    """Hold the sheet to the same rule as the Users form: somebody who is not a
+    super admin may not add or rename a person to a name another person already
+    has (older orders and invoices find people by name). Said in the preview, so
+    it is not first found when the upload is applied."""
+
+    from app.services.user_service import UserService
+
+    for p in people:
+        if p.action not in ("create", "update"):
+            continue
+
+        renamed = p.action == "create" or "name" in p.changes
+        back_on = p.action == "update" and "switched back on" in p.changes
+
+        if not (renamed or back_on):
+            continue
+
+        # The name they would hold: the sheet's if it renames them, else their own.
+        first, last = (p.first_name, p.last_name) if renamed else (p.user.first_name, p.user.last_name)
+
+        try:
+            UserService.assert_name_free_for(
+                current_user, db, p.user if p.action == "update" else None,
+                first, last, reactivating=back_on and not renamed,
+                lock=False,   # a preview writes nothing, so it must not hold everyone else up
+            )
+        except HTTPException as error:
+            p.action, p.issues = "error", p.issues + [str(error.detail)]
 
 
 def _role_ids(who) -> set[str]:
@@ -543,6 +575,14 @@ def apply(people: list[Person], db: Session, current_user: dict, *, send_welcome
                 UserService._assert_can_manage_user(current_user, p.user, db)
                 if p.role is not None:
                     UserService._assert_can_assign_roles(current_user, [str(p.role.id)], db)
+                if "name" in p.changes or "switched back on" in p.changes:
+                    renamed = "name" in p.changes
+                    UserService.assert_name_free_for(
+                        current_user, db, p.user,
+                        p.first_name if renamed else p.user.first_name,
+                        p.last_name if renamed else p.user.last_name,
+                        reactivating=not renamed,
+                    )
                 _update(p, db)
             elif p.action == "deactivate":
                 UserService._assert_can_manage_user(current_user, p.user, db)
@@ -615,7 +655,7 @@ def run(content: bytes, filename: str, db: Session, current_user: dict, *, commi
     if start_password:
         PasswordService.assert_strong(start_password)
 
-    people = plan(read_rows(content, filename), db, test_emails=test_emails)
+    people = plan(read_rows(content, filename), db, test_emails=test_emails, current_user=current_user)
 
     if commit:
         apply(people, db, current_user, send_welcome=send_welcome, start_password=start_password)

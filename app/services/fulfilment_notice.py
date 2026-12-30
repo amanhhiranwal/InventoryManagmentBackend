@@ -279,9 +279,19 @@ def announce_stage(
         if remarks:
             facts.append(("Remarks", remarks))
 
-        # What left the shelf, and what is left on it. Inventory care, and
-        # so does anyone wondering whether the next order can be filled.
-        for line in stock_moved or []:
+        # Whose turn it is decides who is written to. An order that has
+        # landed on a desk is the desk's to act on; anything else - the
+        # salesperson's own delivered stage, on hold, cancelled, closed - is
+        # its owner's. The bell below still goes to the whole line.
+        next_desk = desk_for(stage)
+
+        # What left the shelf, and what is left on it - to the two desks that
+        # work from the shelf. The owner's letter (an order called off or put on
+        # hold goes back to whoever raised it) carries no stock lines: stock is
+        # not shown to the sales line (see stock_visibility_service).
+        shelf_desk = next_desk is not None and next_desk.role in (PRODUCTION, LOGISTICS)
+
+        for line in (stock_moved or []) if shelf_desk else []:
             facts.append((
                 ("Issued" if line["direction"] == "OUT" else "Returned")
                 + f" - {line['product']}",
@@ -292,12 +302,6 @@ def announce_stage(
         # The trail so far, so nobody has to open the CRM to see how far
         # along the order is.
         facts.append(("Fulfilment", _strip(stage)))
-
-        # Whose turn it is decides who is written to. An order that has
-        # landed on a desk is the desk's to act on; anything else - the
-        # salesperson's own delivered stage, on hold, cancelled, closed - is
-        # its owner's. The bell below still goes to the whole line.
-        next_desk = desk_for(stage)
 
         if next_desk is not None:
             mail_to = desk_recipients(next_desk.role, db)

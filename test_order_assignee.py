@@ -18,12 +18,19 @@ touched):
     rest of the app finds a person by name, so it would point at the wrong one);
   * the person an order is assigned to can open it - found by their account,
     never by a name, so renaming yourself or sharing a name gives nothing - in
-    the list and on the page alike, but cannot change it or send it up;
+    the list and on the page alike - and fills it in while it is a draft: edits it,
+    sends it for approval; once it has gone on it is read-only to them, it is
+    never theirs to delete or cancel, and who signs is never less than their own
+    authority needs - while somebody who only shares its name, or only reads it
+    to decide on it, cannot;
   * whose order it is: editing an order and sending it for approval ask one
     question, and differ only in that a desk holding the order may edit it
     but may not send it up;
   * the deploy step that gives orders raised with nobody assigned to the person
-    who raised them, once, and never over somebody's choice - and its dry run.
+    who raised them, once, and never over somebody's choice - and its dry run;
+  * a person cannot rename themselves to a colleague's name (or put it in the
+    first-name box), which is how a record that carries only a name would find
+    them instead.
 
 The create and update routes themselves, end to end, are in test_access_rules.py
 section 1 (live).
@@ -341,9 +348,11 @@ def the_assigned_person() -> None:
 
     check("the Zonal Head's order, assigned to the Area Manager, opens for the Area Manager",
           may(SalesOrderService.assert_can_view, given, am) is True)
-    check("but they cannot change it", may(SalesOrderService.assert_can_edit, given, am) == 403)
-    check("or send it up", may(SalesOrderService.assert_can_send_for_approval, given, am) == 403)
+    check("and they can change it - it is theirs to work", may(SalesOrderService.assert_can_edit, given, am) is True)
+    check("and send it up for approval", may(SalesOrderService.assert_can_send_for_approval, given, am) is True)
     check("an order assigned to somebody else does not open for them", may(SalesOrderService.assert_can_view, other, am) == 403)
+    check("nor can they change it, nor send it up",
+          may(SalesOrderService.assert_can_edit, other, am) == 403 and may(SalesOrderService.assert_can_send_for_approval, other, am) == 403)
     check("nor one assigned to nobody", may(SalesOrderService.assert_can_view, unassigned, am) == 403)
     check("the creator still opens it", may(SalesOrderService.assert_can_view, given, zonal) is True)
     check("so does somebody above the creator", may(SalesOrderService.assert_can_view, given, avp) is True)
@@ -354,22 +363,52 @@ def the_assigned_person() -> None:
     def page_can_edit(user_id):
         return SalesOrderController.get_by_id(given.id, world.db, reader(user_id))["data"]["can_edit"]
 
-    check("the page tells the assignee they may not edit it", page_can_edit(am) is False)
-    check("and the creator, and somebody above them, that they may", page_can_edit(zonal) is True and page_can_edit(avp) is True)
+    check("the page tells the assignee they may edit it, so its Edit controls show", page_can_edit(am) is True)
+    check("and the creator, and somebody above them, the same", page_can_edit(zonal) is True and page_can_edit(avp) is True)
+
+    # The form is the assignee's only while the order is a draft: once it has gone
+    # for approval, or is past it, they still open it but no longer change it.
+    for stage in ("PENDING_APPROVAL", "CONFIRMED", "ORDER_PROCESSED"):
+        given.status = stage
+        world.db.commit()
+        check(f"at {stage} the assignee still opens it", may(SalesOrderService.assert_can_view, given, am) is True)
+        check(f"but cannot change it, or send it up, and the page is told so ({stage})",
+              may(SalesOrderService.assert_can_edit, given, am) == 403
+              and may(SalesOrderService.assert_can_send_for_approval, given, am) == 403
+              and page_can_edit(am) is False, str(page_can_edit(am)))
+        check(f"while the creator and somebody above them still may ({stage})",
+              may(SalesOrderService.assert_can_edit, given, zonal) is True and may(SalesOrderService.assert_can_edit, given, avp) is True
+              and page_can_edit(zonal) is True)
+        check(f"and the list still carries it for the assignee ({stage})",
+              given.order_number in {o.order_number for o in SalesOrderService.visible_query(reader(am), world.db).all()})
+
+    try:
+        SalesOrderService.assert_can_edit(given, reader(am), world.db)
+        said = ""
+    except HTTPException as refused:
+        said = str(refused.detail)
+    check("the refusal tells the assignee why: it is no longer a draft", "no longer a draft" in said, said)
+    given.status = "DRAFT"
+    world.db.commit()
+    check("sent back to Draft, the assignee fills it in again", may(SalesOrderService.assert_can_edit, given, am) is True)
 
     # A name is not a person.
     legacy = order("zonal", assigned_to="Amit Verma", number="SO-AS-4")
-    check("an order that only carries the name (raised before the id) does not open for that person",
-          may(SalesOrderService.assert_can_view, legacy, am) == 403)
-    check("nor does an order assigned to the Area Manager open for somebody with the same name",
-          may(SalesOrderService.assert_can_view, given, twin.id) == 403)
+    check("an order that only carries the name (raised before the id) does not open, or change, for that person",
+          may(SalesOrderService.assert_can_view, legacy, am) == 403 and may(SalesOrderService.assert_can_edit, legacy, am) == 403)
+    check("nor does an order assigned to the Area Manager open - or change, or go up - for somebody with the same name",
+          may(SalesOrderService.assert_can_view, given, twin.id) == 403
+          and may(SalesOrderService.assert_can_edit, given, twin.id) == 403
+          and may(SalesOrderService.assert_can_send_for_approval, given, twin.id) == 403)
 
     accounts = world.users["accounts"]
     first, last = accounts.first_name, accounts.last_name
     accounts.first_name, accounts.last_name = "Amit", "Verma"
     world.db.commit()
-    check("or for somebody who renames themselves to it",
-          may(SalesOrderService.assert_can_view, given, world.id_of("accounts")) == 403)
+    check("or for somebody who renames themselves to it - to open it, change it or send it up",
+          may(SalesOrderService.assert_can_view, given, world.id_of("accounts")) == 403
+          and may(SalesOrderService.assert_can_edit, given, world.id_of("accounts")) == 403
+          and may(SalesOrderService.assert_can_send_for_approval, given, world.id_of("accounts")) == 403)
     accounts.first_name, accounts.last_name = first, last
     world.db.commit()
 
@@ -384,8 +423,9 @@ def the_assigned_person() -> None:
 
     given.assigned_to_id = world.id_of("avp")
     world.db.commit()
-    check("reassigned, the first person loses it and the new one gains it",
-          may(SalesOrderService.assert_can_view, given, am) == 403 and may(SalesOrderService.assert_can_view, given, avp) is True)
+    check("reassigned, the first person loses it - to open or to change - and the new one gains it",
+          may(SalesOrderService.assert_can_view, given, am) == 403 and may(SalesOrderService.assert_can_edit, given, am) == 403
+          and may(SalesOrderService.assert_can_view, given, avp) is True)
     given.assigned_to_id = am
     world.db.commit()
 
@@ -418,6 +458,59 @@ def the_assigned_person() -> None:
           _order_owner(renamed, world.db)[0] == str(am), str(_order_owner(renamed, world.db)))
     nameless = order("zonal", assigned_to_id=None, assigned_to=None, number="SO-AS-6")
     check("with nobody assigned it is the creator", _order_owner(nameless, world.db)[0] == str(zonal))
+
+    # Somebody who has since left is not replaced by whoever carries their name.
+    world.users["am"].is_active = False
+    world.db.commit()
+    check("an assignee who is no longer active does not hand the customer to a namesake: it falls to the creator",
+          _order_owner(given, world.db)[0] == str(zonal), str(_order_owner(given, world.db)))
+    world.users["am"].is_active = True
+    world.db.commit()
+
+    # Having the order by assignment alone, and what that does and does not carry.
+    check("the Area Manager has the order by assignment alone",
+          SalesOrderService.acts_as_assignee(given, reader(am), world.db) is True)
+    check("the creator, somebody above them, and a super admin do not - they have it in their own right",
+          SalesOrderService.acts_as_assignee(given, reader(zonal), world.db) is False
+          and SalesOrderService.acts_as_assignee(given, reader(avp), world.db) is False
+          and SalesOrderService.acts_as_assignee(given, reader(world.id_of("admin")), world.db) is False)
+    check("and somebody it is not assigned to does not either",
+          SalesOrderService.acts_as_assignee(other, reader(am), world.db) is False)
+
+    try:
+        SalesOrderService.delete(given.id, reader(am), world.db)
+        deleted_by_assignee = None
+    except HTTPException as refused:
+        deleted_by_assignee = refused.status_code
+    check("the assignee cannot delete it", deleted_by_assignee == 403 and SalesOrderService.get_by_id(given.id, world.db) is not None, str(deleted_by_assignee))
+
+    def may_move(target, user_id):
+        try:
+            SalesOrderService.assert_may_move_to(given, target, reader(user_id), world.db)
+            return True
+        except HTTPException as refused:
+            return refused.status_code
+
+    check("the assignee cannot call the order off; the creator, somebody above and a super admin can; any other move is not this rule's",
+          may_move("CANCELLED", am) == 403 and may_move("CANCELLED", zonal) is True and may_move("CANCELLED", avp) is True
+          and may_move("CANCELLED", world.id_of("admin")) is True and may_move("PENDING_APPROVAL", am) is True and may_move("ON_HOLD", am) is True)
+
+    from app.services.approval_service import ApprovalService
+
+    def chain(actor_id, creators_chain):
+        return ApprovalService.chain_if_assignee_acts(
+            creators_chain, "SALES_ORDER", given.id, reader(actor_id) if actor_id else None, world.db,
+            "ECP", 0.0, advance_percent=30,
+        )
+
+    check("an order whose creator needs nobody still asks the assignee for their own chain (AVP then CEO)",
+          chain(am, []) == ["AVP", "CEO"], str(chain(am, [])))
+    check("but not when the creator, somebody above, or a super admin is the one acting - theirs stands",
+          chain(zonal, []) == [] and chain(avp, []) == [] and chain(world.id_of("admin"), []) == [] and chain(None, []) == [])
+    check("and the longer chain is never shortened",
+          chain(am, ["AVP", "CEO"]) == ["AVP", "CEO"] and chain(am, ["Founder", "CEO", "AVP"]) == ["Founder", "CEO", "AVP"])
+    check("another document type is left alone",
+          ApprovalService.chain_if_assignee_acts([], "QUOTATION", given.id, reader(am), world.db, "ECP", 0.0, advance_percent=30) == [])
 
     # With the namesake out of the way the name is unambiguous again.
     twin.is_active = False
@@ -478,6 +571,148 @@ def the_release_step() -> None:
     check("afterwards the dry run says the step has already run", "yes - it will not run again" in out.getvalue(), out.getvalue())
 
 
+def a_name_cannot_be_taken() -> None:
+    banner("6. A person cannot rename themselves to a colleague's name")
+
+    from app.services.user_service import UserService
+
+    world = World()
+    am = world.users["am"]
+    accounts = world.users["accounts"]
+    taken = (accounts.first_name, accounts.last_name)
+
+    def refused(first, last, user=am):
+        try:
+            UserService.assert_name_not_taken(world.db, user, first, last)
+            return None
+        except HTTPException as error:
+            return error.status_code
+
+    check("the full name of an active colleague is refused", refused(*taken) == 400, str(refused(*taken)))
+    check("however it is spaced or cased", refused(f"  {taken[0].upper()} ", f" {taken[1].lower()}") == 400)
+    check("the whole name typed into the first-name box is refused too",
+          refused(f"{taken[0]} {taken[1]}", "Zed") == 400)
+    check("and so is the whole name with no surname at all", refused(f"{taken[0]} {taken[1]}", "") == 400)
+    check("sharing only a first name is not a clash", refused(taken[0], "Zed") is None, str(refused(taken[0], "Zed")))
+    check("nor sharing only a surname", refused("Zed", taken[1]) is None)
+    check("a name nobody has is fine", refused("Amit", "Verma-Singh") is None)
+    check("saving the name you already hold is not refused", refused(am.first_name, am.last_name) is None)
+
+    # The two accounts that already share a name can still save their profile.
+    twin = User(first_name=am.first_name, last_name=am.last_name, email="am.twin.name@example.test", password="x",
+                employee_id="EMP-twin3", is_active=True, is_super_admin=False, reports_to_id=world.users["founder"].id)
+    world.db.add(twin)
+    world.db.commit()
+    check("an account that already shares its name with another can save it back (the phone number changes)",
+          refused(am.first_name, am.last_name, user=twin) is None and refused(am.first_name, am.last_name) is None)
+
+    accounts.is_active = False
+    world.db.commit()
+    check("the name of somebody who has left is still theirs: an older record may name them", refused(*taken) == 400, str(refused(*taken)))
+    accounts.is_active = True
+    world.db.commit()
+
+    # However a name is written, it is the same name - and the bell and the customer's
+    # owner read it the same way, so nothing passes the guard that they then match.
+    for label, first, last in (
+        ("a zero-width space inside it", "Ani\u200bl", taken[1]),
+        ("full-width letters", "Ａｎｉｌ", "Ｇｕｐｔａ"),
+        ("a no-break space", f"{taken[0]}\u00a0", taken[1]),
+        ("the surname with an invisible character", taken[0], f"{taken[1]}\u200d"),
+        ("a Hangul filler", f"{taken[0]}\u3164", taken[1]),
+        ("a variation selector", f"{taken[0]}\ufe0f", taken[1]),
+        ("a combining grapheme joiner", f"{taken[0]}\u034f", taken[1]),
+    ):
+        check(f"a name that only looks different is refused ({label})", refused(first, last) == 400, f"{first!r} {last!r}")
+
+    dotted = ("An\u0130l", taken[1])
+    check("a different letter is a different name (the Turkish dotted capital I)", refused(*dotted) is None)
+    from app.routes.customer import _order_owner
+    from app.services.notification_service import NotificationService
+
+    legacy_record = SimpleNamespace(assigned_to=f"{taken[0]} {taken[1]}", assigned_to_id=None, creator_id=world.id_of("zonal"))
+    legacy_order = SalesOrder(order_number="SO-N-1", customer_name="Probe", status="DRAFT", items=[],
+                              assigned_to=f"{taken[0]} {taken[1]}", creator_id=world.users["zonal"].id)
+    world.db.add(legacy_order)
+    world.db.commit()
+    world.db.refresh(legacy_order)
+    am.first_name, am.last_name = dotted
+    world.db.commit()
+    check("so the bell, which reads names the same way, does not hand that person the colleague's notifications",
+          world.id_of("accounts") in NotificationService._recipients(world.db, legacy_record)
+          and world.id_of("am") not in NotificationService._recipients(world.db, legacy_record))
+    check("nor does the customer's owner", _order_owner(legacy_order, world.db)[0] == str(world.id_of("accounts")), str(_order_owner(legacy_order, world.db)))
+    am.first_name, am.last_name = "Amit", "Verma"
+    world.db.commit()
+
+    try:
+        UserService.assert_name_not_taken(world.db, am, *taken)
+        said = ""
+    except HTTPException as error:
+        said = str(error.detail)
+    check("the refusal says why and what to do, and names what was typed, not who else has it",
+          "already" in said and "super admin" in said and " ".join(taken) in said, said)
+
+    from app.core.names import name_key
+
+    check("a character removed from the middle of a name does not leave it written differently from the same name typed plainly",
+          name_key("Rene\u200b\u0301") == name_key("René") and name_key("Ａｎｉｌ  ＧＵＰＴＡ") == name_key("anil gupta"))
+
+    # The Users routes: creating, editing and switching back on.
+    def free_for(current_user, user, first, last, **kw):
+        try:
+            UserService.assert_name_free_for(current_user, world.db, user, first, last, **kw)
+            return None
+        except HTTPException as error:
+            return error.status_code
+
+    ordinary = {"user_id": str(world.id_of("zonal")), "is_super_admin": False}
+    admin = {"user_id": str(world.id_of("admin")), "is_super_admin": True}
+
+    check("somebody who is not a super admin cannot create an account under a colleague's name", free_for(ordinary, None, *taken) == 400)
+    check("nor edit one into it", free_for(ordinary, am, *taken) == 400)
+    check("but can create or edit under a name nobody has", free_for(ordinary, None, "Zed", "Zorro") is None and free_for(ordinary, am, "Zed", "Zorro") is None)
+    check("and saving an account's own name back unchanged is not refused", free_for(ordinary, am, am.first_name, am.last_name) is None)
+    check("a super admin may set up a namesake", free_for(admin, None, *taken) is None and free_for(admin, am, *taken) is None)
+    zonal = world.users["zonal"]
+    check("switching somebody back on is refused when another active person now has their name, though it is unchanged",
+          free_for(ordinary, am, am.first_name, am.last_name, reactivating=True) == 400
+          and free_for(ordinary, twin, twin.first_name, twin.last_name, reactivating=True) == 400)
+    check("and fine when nobody else does", free_for(ordinary, zonal, zonal.first_name, zonal.last_name, reactivating=True) is None)
+    check("a super admin switching them on is never asked", free_for(admin, am, am.first_name, am.last_name, reactivating=True) is None)
+
+    am.is_active = False
+    twin.is_active = False
+    world.db.commit()
+    check("somebody who has left does not clash with another who has left when one comes back",
+          free_for(ordinary, twin, twin.first_name, twin.last_name, reactivating=True) is None)
+    am.is_active = True
+    world.db.commit()
+    check("but does when the other one is back on and active",
+          free_for(ordinary, twin, twin.first_name, twin.last_name, reactivating=True) == 400)
+    twin.is_active = True
+    world.db.commit()
+
+    # The bulk upload is held to the same rule, in the preview and again when applied.
+    from app.services.user_import_service import Person, _plan_names
+
+    def sheet_row(action, first, last, user=None, changes=()):
+        return Person(row=2, cells={}, action=action, user=user, first_name=first, last_name=last, changes=list(changes))
+
+    clash = sheet_row("create", *taken)
+    own = sheet_row("update", "Zed", "Zorro", user=am, changes=["name"])
+    taking = sheet_row("update", *taken, user=am, changes=["name"])
+    unchanged = sheet_row("update", am.first_name, am.last_name, user=am, changes=["phone"])
+    namesake = sheet_row("create", *taken)
+    _plan_names([clash, own, taking, unchanged], world.db, ordinary)
+    _plan_names([namesake], world.db, admin)
+    check("a sheet row adding a colleague's name is turned into an error, saying why, by anyone who is not a super admin",
+          clash.action == "error" and any("already a name on file" in issue for issue in clash.issues), f"{clash.action} {clash.issues}")
+    check("so is a row renaming somebody to it", taking.action == "error")
+    check("a row renaming somebody to a free name, or changing something else, is left alone", own.action == "update" and unchanged.action == "update")
+    check("a super admin's sheet may carry a real namesake", namesake.action == "create")
+
+
 def main() -> int:
     who_may_be_assigned()
     what_a_posted_name_is_held_to()
@@ -486,6 +721,7 @@ def main() -> int:
     orders_raised_with_nobody_assigned()
     the_assigned_person()
     the_release_step()
+    a_name_cannot_be_taken()
 
     print()
 
