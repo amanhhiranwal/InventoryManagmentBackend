@@ -1,4 +1,5 @@
 import time
+from datetime import datetime
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -6,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.timezone import iso
 from app.core.fulfilment import desk_for, holds_desk
-from app.core.approvals import price_type_for
+from app.core.approvals import effective_advance, price_type_for
 from app.core.listing import page_of, search_clause
 from app.core.workflow_status import (
     SALES_ORDER_TRANSITIONS,
@@ -713,6 +714,61 @@ def _opportunity_from_quotation(quotation_id: str | None, db: Session) -> int | 
     return quotation.opportunity_id if quotation else None
 
 
+#: What an approval is given for. A change to any of these while the approval
+#: is live - the order waiting on its approvers, or approved and not yet
+#: taken up by the business coordinator - sends it back to Draft. Not the
+#: remarks, the attachments or who the order is assigned to: a note, an
+#: annexure or a change of salesperson is not a change to what was agreed.
+#: Once a desk has the order (the advance accepted, goods allocated, on the
+#: road) correcting a field is allowed as it always was; the lines and the
+#: charges, handled beside it where the figures are worked out again, still
+#: send it back at any stage, as they always did.
+APPROVAL_LIVE = (SalesOrderStatus.PENDING_APPROVAL, SalesOrderStatus.CONFIRMED)
+
+COMMITMENT_FIELDS = (
+    "customer_name", "opportunity_id", "company_name", "customer_type", "state",
+    "order_date", "quotation_id", "po_number", "po_date",
+    "customer_information", "billing_address",
+    "shipping_address", "aging_0_30", "aging_31_60", "aging_61_90",
+    "aging_91_120", "aging_121_180", "aging_above_180", "advance_percent",
+    "commercial_terms", "payment_terms", "technical_notes",
+)
+
+
+def _same_value(field: str, before, after) -> bool:
+    """Whether an edit left a field as it was.
+
+    A date is compared as a day: the same date posted back in another
+    format, or with a clock time on it, is not a change. Nothing and an
+    empty value are the same; and an order that does not state its advance
+    is on the standard 30%, so posting 30 to it changes nothing.
+    """
+
+    if field == "advance_percent":
+        return effective_advance(before) == effective_advance(after)
+
+    def plain(value):
+        if isinstance(value, datetime):
+            return value.date()
+
+        return None if value in ("", [], {}) else value
+
+    return plain(before) == plain(after)
+
+
+def _person_name(user: User) -> str:
+    """A person as the order screens write them: first and last name, or the
+    address when they have neither."""
+
+    return f"{user.first_name or ''} {user.last_name or ''}".strip() or user.email
+
+
+def _name_key(name) -> str:
+    """A name for comparing: spacing and case ignored."""
+
+    return " ".join(str(name or "").split()).lower()
+
+
 def _confirmed_onwards(target: str) -> bool:
     """Whether this status is past the point of being a draft.
 
@@ -997,7 +1053,9 @@ class SalesOrderService:
             )
         else:
             query = SalesOrderRepository.visible_query(
-                db, get_visible_creator_user_ids(current_user, db)
+                db,
+                get_visible_creator_user_ids(current_user, db),
+                current_user.get("user_id"),
             )
 
         from app.services.company_scope_service import CompanyScopeService
@@ -1120,7 +1178,10 @@ class SalesOrderService:
         waiting on, and the founder got it in their pending list and a
         permission error when they clicked it.
 
-        Reading is not editing: this grants no more than opening it.
+        Reading is not editing: this grants no more than opening it. That
+        includes the person the order is assigned to: somebody above them put
+        it in their hands, so they can open it, though only its creator and
+        those above can change it.
         """
 
         from app.services.approval_service import ApprovalService
@@ -1138,7 +1199,71 @@ class SalesOrderService:
         ):
             return
 
+        if SalesOrderService._assigned_to(order, current_user, db):
+            return
+
         SalesOrderService.assert_can_edit(order, current_user, db)
+
+    @staticmethod
+    def may_edit(order: SalesOrder, current_user: dict, db: Session) -> bool:
+        """Whether this person may change the order, as a yes or no for the
+        page to draw its Edit controls from.
+
+        It is the answer assert_can_edit gives - the one the server enforces on
+        every change - so the page and the server cannot disagree. Only that
+        refusal is read as "no"; anything else going wrong is still an error.
+        """
+
+        try:
+            SalesOrderService.assert_can_edit(order, current_user, db)
+        except HTTPException:
+            return False
+
+        return True
+
+    @staticmethod
+    def _assigned_to(order: SalesOrder, current_user: dict, db: Session) -> bool:
+        """Whether this person is the one the order is assigned to - by their
+        account, not by a name.
+
+        Like a lead, an opportunity or a proposal assigned to somebody, it is
+        theirs whichever company it is filed under: the company limit on the
+        sales lists (CompanyScopeService.narrow_sales) already lets through
+        what is "raised by or assigned to" the person asking, and this is the
+        same rule for one order, so the list and the page cannot disagree.
+        """
+
+        return order.assigned_to_id is not None and str(order.assigned_to_id) == str(current_user.get("user_id"))
+
+    @staticmethod
+    def _in_reach(order: SalesOrder, current_user: dict, db: Session) -> bool:
+        """Whether the order is this person's to act on: they created it, or
+        its creator is below them in the reporting line (within a sales
+        company they work for), or they are a super admin.
+
+        One rule, asked by editing an order and by sending it for approval,
+        so the two cannot disagree about whose order it is.
+        """
+
+        if current_user.get("is_super_admin", False):
+            return True
+
+        # Orders migrated from Mongo may have no creator recorded.
+        if order.creator_id is None:
+            return True
+
+        if str(order.creator_id) == str(current_user.get("user_id")):
+            return True
+
+        from app.services.company_scope_service import CompanyScopeService
+
+        visible_ids = get_visible_creator_user_ids(current_user, db)
+
+        return bool(
+            visible_ids
+            and str(order.creator_id) in visible_ids
+            and CompanyScopeService.works_for_sales_company(order.company_id, current_user, db)
+        )
 
     @staticmethod
     def assert_can_edit(
@@ -1146,27 +1271,7 @@ class SalesOrderService:
         current_user: dict,
         db: Session,
     ) -> None:
-        if current_user.get("is_super_admin", False):
-            return
-
-        user_id = current_user.get("user_id")
-
-        # Orders migrated from Mongo may have no creator recorded.
-        if order.creator_id is None:
-            return
-
-        if str(order.creator_id) == user_id:
-            return
-
-        from app.services.company_scope_service import CompanyScopeService
-
-        visible_ids = get_visible_creator_user_ids(current_user, db)
-
-        if (
-            visible_ids
-            and str(order.creator_id) in visible_ids
-            and CompanyScopeService.works_for_sales_company(order.company_id, current_user, db)
-        ):
+        if SalesOrderService._in_reach(order, current_user, db):
             return
 
         # A desk holding the order stands outside the sales reporting line:
@@ -1302,6 +1407,19 @@ class SalesOrderService:
         last_name = current_user.get("last_name", "")
         creator_name = f"{first_name} {last_name}".strip() or "User"
 
+        # Assigned To is never left empty. Not sent at all, it is the person
+        # raising the order - the same default the screen starts on. Sent
+        # blank, or naming somebody they may not assign to, it is refused.
+        if request.assigned_to is None:
+            assignee = next(
+                (p for p in SalesOrderService.assignees(current_user, db) if p["is_me"]),
+                {"id": str(current_user.get("user_id")), "name": creator_name},
+            )
+        else:
+            assignee = SalesOrderService.resolve_assignee(request.assigned_to, current_user, db)
+
+        request.assigned_to = assignee["name"]
+
         from app.services.company_scope_service import CompanyScopeService
 
         order = SalesOrder(
@@ -1325,6 +1443,7 @@ class SalesOrderService:
             po_number=request.po_number,
             po_date=request.po_date,
             assigned_to=request.assigned_to,
+            assigned_to_id=_to_uuid(assignee["id"]),
             sales_executive=request.sales_executive,
             customer_information=request.customer_information,
             billing_address=request.billing_address,
@@ -1392,6 +1511,117 @@ class SalesOrderService:
         return order
 
     @staticmethod
+    def assert_can_send_for_approval(
+        order: SalesOrder,
+        current_user: dict,
+        db: Session,
+    ) -> None:
+        """Only the person who created the order, or somebody above them in
+        the reporting line (or a super admin), may send it for approval.
+
+        The same reach as editing it, without the exception editing makes for
+        the desk holding the order: accounts or production work an approved
+        order, they do not ask for its approval. An order with no creator
+        recorded (migrated from the old system) cannot be placed, so, as for
+        editing, it is not held to this.
+        """
+
+        if SalesOrderService._in_reach(order, current_user, db):
+            return
+
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Only the person who created this order, or somebody above them "
+                "in the reporting line, can send it for approval."
+            ),
+        )
+
+    @staticmethod
+    def assignees(current_user: dict, db: Session) -> list[dict]:
+        """The people an order can be assigned to by this person: themselves
+        and everyone below them in the reporting line, however many steps
+        down - and, for a super admin, everyone. Active people only, the
+        person asking first, then by name.
+
+        The one list the New Sales Order screen offers and the one the server
+        checks a posted name against, so the two cannot disagree.
+        """
+
+        from app.services.hierarchy_service import HierarchyService
+
+        visible = HierarchyService.visible_user_ids(current_user, db)
+        query = db.query(User).filter(User.is_active.is_(True))
+
+        if visible is not None:
+            query = query.filter(User.id.in_([UUID(str(v)) for v in visible]))
+
+        me = str(current_user.get("user_id") or "")
+
+        people = [
+            {"id": str(user.id), "name": _person_name(user), "is_me": str(user.id) == me}
+            for user in query.all()
+        ]
+
+        return sorted(people, key=lambda p: (not p["is_me"], p["name"].lower()))
+
+    @staticmethod
+    def resolve_assignee(name, current_user: dict, db: Session) -> dict:
+        """The person an order is assigned to - ``{"id", "name", "is_me"}``, the
+        name as that person is recorded - or a 400 saying why not.
+
+        Required: a blank is refused, not defaulted - who it is assigned to
+        is chosen. It has to be a person this one may assign to (see
+        assignees), matched without regard to case or extra spaces.
+        """
+
+        wanted = " ".join(str(name or "").split())
+
+        if not wanted:
+            raise HTTPException(
+                status_code=400,
+                detail="Assigned To is required: choose who this order is assigned to.",
+            )
+
+        for person in SalesOrderService.assignees(current_user, db):
+            if _name_key(person["name"]) != _name_key(wanted):
+                continue
+
+            # Elsewhere the app finds the person behind an order's Assigned To
+            # by their name alone (who is told about it, who owns the customer
+            # it creates). A name two active people share would point at the
+            # wrong one half the time, so it is not accepted for somebody else;
+            # for yourself it is the same name the order has always carried.
+            if not person["is_me"]:
+                sharing = sum(
+                    1
+                    for (first, last, email) in db.query(User.first_name, User.last_name, User.email)
+                    .filter(User.is_active.is_(True))
+                    .all()
+                    if _name_key(f"{first or ''} {last or ''}".strip() or email) == _name_key(wanted)
+                )
+
+                if sharing > 1:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"More than one person is called {person['name']}, so an order "
+                            "cannot be assigned to that name. Ask an admin to make the names "
+                            "different first."
+                        ),
+                    )
+
+            return person
+
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{wanted} is not someone you can assign an order to. Choose yourself "
+                "or somebody below you in the reporting line."
+            ),
+        )
+
+    @staticmethod
     def update(
         order_id: int,
         request,
@@ -1401,6 +1631,20 @@ class SalesOrderService:
         order = SalesOrderService.get_by_id(order_id, db)
 
         SalesOrderService.assert_can_edit(order, current_user, db)
+
+        # Who it is assigned to is required, and chosen from the people this
+        # person may assign to. Not sent, or sent back unchanged, it is not
+        # asked again: an order raised before this was a free-text field, and
+        # what it carries stays. A blank that is sent is always refused.
+        posted_assignee = getattr(request, "assigned_to", None)
+        new_assignee = None
+
+        if posted_assignee is not None:
+            posted = _name_key(posted_assignee)
+
+            if not posted or posted != _name_key(order.assigned_to):
+                new_assignee = SalesOrderService.resolve_assignee(posted_assignee, current_user, db)
+                request.assigned_to = new_assignee["name"]
 
         check_order_details(
             getattr(request, "customer_information", None),
@@ -1440,10 +1684,31 @@ class SalesOrderService:
             "attachments",
         ]
 
+        before = {field: getattr(order, field) for field in COMMITMENT_FIELDS}
+
         for field in simple_fields:
             value = getattr(request, field, None)
             if value is not None:
                 setattr(order, field, value)
+
+        if new_assignee is not None:
+            order.assigned_to_id = _to_uuid(new_assignee["id"])
+
+        # An order is approved as it stood. Whoever signed, signed for that
+        # customer, those terms and those lines, so a change to any of it -
+        # who it is for, where it goes, the PO, the payment terms and the
+        # advance (an AVP and a CEO cannot stand in for the Founder on an
+        # order that now has no advance), the conditions, the scope - sends
+        # an order that has gone up for approval back to Draft to be sent
+        # again, as a change to its lines or figures does below. A note or an
+        # annexure is not a change to what was agreed and leaves it alone.
+        changed = [
+            field for field in COMMITMENT_FIELDS
+            if not _same_value(field, before[field], getattr(order, field))
+        ]
+
+        if changed and order.status in APPROVAL_LIVE:
+            SalesOrderService._reopen_for_approval(order, current_user, db, changed=changed)
 
         # Checked after the fields are applied, so a change to either
         # date is measured against the other as it now stands.
@@ -1506,8 +1771,8 @@ class SalesOrderService:
         return SalesOrderRepository.save(db, order)
 
     @staticmethod
-    def _reopen_for_approval(order, current_user: dict, db: Session) -> None:
-        """Send a priced-up order back to Draft after its figures change.
+    def _reopen_for_approval(order, current_user: dict, db: Session, changed: list[str] | None = None) -> None:
+        """Send an order that has gone for approval back to Draft after it is changed.
 
         Nothing happens to an order that is still a draft - it has not
         been approved, so there is nothing to withdraw and nothing to
@@ -1538,6 +1803,7 @@ class SalesOrderService:
                     [ApprovalStatus.PENDING, ApprovalStatus.APPROVED]
                 ),
             )
+            .with_for_update()
             .all()
         )
 
@@ -1573,6 +1839,11 @@ class SalesOrderService:
             description=(
                 "The order was changed after approval, so it goes back up "
                 "the chain."
+                + (
+                    " Changed: " + ", ".join(sorted(name.replace("_", " ") for name in changed)) + "."
+                    if changed
+                    else ""
+                )
                 + (
                     f" {len(stale)} proforma invoice(s) cancelled."
                     if stale
@@ -1739,6 +2010,17 @@ class SalesOrderService:
 
             assert_desk_allows(order, target, current_user, db)
 
+            # The same two questions the status endpoint asks. This route is
+            # how the New Sales Order screen confirms an order that needs
+            # nobody; asked of nothing, it confirmed one that did.
+            SalesOrderService._assert_discount_signed_off(order, target, db, current_status)
+
+            if current_status == SalesOrderStatus.DRAFT and target in (
+                SalesOrderStatus.PENDING_APPROVAL,
+                SalesOrderStatus.CONFIRMED,
+            ):
+                assert_ready_to_send(order)
+
             order.status = target
 
             if not action:
@@ -1779,21 +2061,35 @@ class SalesOrderService:
         return order, activity
 
     @staticmethod
-    def _assert_discount_signed_off(order, target: str, db) -> None:
-        """An order cannot be committed to before the discount is signed.
+    def _assert_discount_signed_off(order, target: str, db, previous: str | None = None) -> None:
+        """An order cannot be committed to before it is signed off.
 
         This is the point the approval moved to. A proposal is a price put
         in front of a customer to see what they say; the order is the
         commitment, so the chain runs here and nothing past Draft happens
-        until it has cleared.
+        until it has cleared. Who signs follows from the advance in the
+        order's payment terms (see app.core.approvals).
 
         Draft, Pending Approval and Cancelled are all reachable without
         it: the first two are where an order sits while it is being
-        decided, and an order nobody wants should not need three
-        signatures before it can be called off.
+        decided, and an order nobody wants should not need signatures
+        before it can be called off.
+
+        Asked only of an order leaving Draft or Pending Approval - the step
+        that commits the company. An order already past Confirmed got there
+        under the rule of its day, and moving it from one desk to the next
+        is not a new commitment: re-asking it here would stop every order
+        that was in flight when the rule changed, at whichever desk it was
+        sitting on. ``previous`` None asks it regardless.
         """
 
         if not _confirmed_onwards(target):
+            return
+
+        if previous is not None and previous not in (
+            SalesOrderStatus.DRAFT,
+            SalesOrderStatus.PENDING_APPROVAL,
+        ):
             return
 
         from app.core.approvals import price_type_for
@@ -1824,19 +2120,23 @@ class SalesOrderService:
             above_list_price=ApprovalService.above_list_price(
                 ApprovalDocument.SALES_ORDER, order.id, db
             ),
+            advance_percent=order.advance_percent,
         )
 
-        if not chain:
+        waiting = ApprovalService.open_for(
+            ApprovalDocument.SALES_ORDER, order.id, db
+        )
+
+        # A request that is still open holds the order whatever the rules say
+        # now: it keeps the steps it was given, and the lists may have been
+        # changed on Masters since.
+        if not chain and waiting is None:
             return
 
         if ApprovalService.is_approved(
             ApprovalDocument.SALES_ORDER, order.id, db
         ):
             return
-
-        waiting = ApprovalService.open_for(
-            ApprovalDocument.SALES_ORDER, order.id, db
-        )
 
         if waiting is not None:
             role = waiting.steps[waiting.current_step]["role"]
@@ -1905,7 +2205,9 @@ class SalesOrderService:
                 ),
             )
 
-        SalesOrderService._assert_discount_signed_off(order, target, db)
+        SalesOrderService._assert_discount_signed_off(
+            order, target, db, previous_status
+        )
 
         if previous_status == SalesOrderStatus.DRAFT and target in (
             SalesOrderStatus.PENDING_APPROVAL,
@@ -1993,6 +2295,7 @@ def serialize_sales_order(order: SalesOrder) -> dict:
         "po_number": order.po_number,
         "po_date": iso(order.po_date) if order.po_date else None,
         "assigned_to": order.assigned_to,
+        "assigned_to_id": str(order.assigned_to_id) if order.assigned_to_id else None,
         "sales_executive": order.sales_executive,
         "customer_information": order.customer_information,
         "billing_address": order.billing_address,

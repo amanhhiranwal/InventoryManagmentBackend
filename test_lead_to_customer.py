@@ -621,6 +621,7 @@ finally:
 
         if created_orders:
             run("delete from notifications where module = 'sales_order' and entity_id = any(:ids)", ids=created_orders)
+            run("delete from sales_approval where document_type = 'SALES_ORDER' and document_id = any(:ids)", ids=created_orders)
             run("delete from sales_order_activity where sales_order_id = any(:ids)", ids=created_orders)
             run("delete from sales_order where id = any(:ids)", ids=created_orders)
 

@@ -68,6 +68,11 @@ class SalesOrder(Base):
     po_date = Column(DateTime, nullable=True)
 
     assigned_to = Column(String(200), nullable=True)
+    #: Who it is assigned to, as a person. The name above is what the screens
+    #: show; this is what decides who may open the order and who is told about
+    #: it, because a name can be shared or changed and an id cannot. Empty on an
+    #: order raised before Assigned To was a choice from the people below you.
+    assigned_to_id = Column(UUID(as_uuid=True), nullable=True)
     sales_executive = Column(String(200), nullable=True)
 
     # Structured payload the Mongo implementation dropped on the floor.

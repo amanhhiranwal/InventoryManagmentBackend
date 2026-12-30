@@ -24,62 +24,10 @@ What it does NOT do, on purpose:
     dry run in front of them. See migrations/drop_warranty_term_rates.py.
 """
 
-import json
 import sys
 
-from app.core.approvals import DEFAULT_DISCOUNT_BANDS
 from app.database.postgres import SessionLocal
 from app.models.app_setting import AppSetting
-
-
-def discount_bands(db) -> str:
-    """The bands the approval chain reads, which live in a setting.
-
-    Not in code: a super admin can change them from Masters, so the code
-    only holds the starting point. A database carrying the old 15% keeps
-    using it however many times the new default is deployed, which is
-    exactly the sort of thing nobody notices until an order goes to the
-    wrong desk.
-    """
-
-    wanted = [
-        {"role": role, "to_percent": bound}
-        for bound, role in DEFAULT_DISCOUNT_BANDS
-    ]
-
-    row = db.query(AppSetting).filter(AppSetting.key == "discount_bands").first()
-
-    if row is None:
-        db.add(AppSetting(key="discount_bands", value=json.dumps(wanted)))
-        db.commit()
-        return f"set for the first time: {json.dumps(wanted)}"
-
-    try:
-        held = json.loads(row.value or "[]")
-    except Exception:  # noqa: BLE001 - a bad value is replaced
-        held = None
-
-    if held == wanted:
-        return "already correct"
-
-    # Only replaced when it still matches a set we shipped. Somebody who
-    # has tuned their own bands keeps them.
-    known_old = [
-        [{"role": "AVP", "to_percent": 15.0},
-         {"role": "CEO", "to_percent": 20.0},
-         {"role": "Founder", "to_percent": None}],
-    ]
-
-    if held not in known_old:
-        return (
-            f"left alone - it has been changed from a shipped default "
-            f"({row.value[:60]})"
-        )
-
-    row.value = json.dumps(wanted)
-    db.commit()
-
-    return f"moved off the old default to {json.dumps(wanted)}"
 
 
 def founder_role(db) -> str:
@@ -344,6 +292,161 @@ def master_access(db) -> str:
     return f"{made} permission(s) added, {granted} grant(s) made to roles that already could"
 
 
+UNASSIGNED_MARKER = "unassigned_orders_given_to_their_creator"
+
+
+def _orders_with_no_assignee(db):
+    """Every sales order whose Assigned To is empty, with those that can be
+    given to somebody (their creator is recorded) separated from those that
+    cannot."""
+
+    from sqlalchemy import func
+
+    from app.models.sales_order import SalesOrder
+
+    empty = (
+        db.query(SalesOrder)
+        .filter(func.coalesce(func.trim(SalesOrder.assigned_to), "") == "")
+        .order_by(SalesOrder.id)
+        .all()
+    )
+
+    giveable = [o for o in empty if (o.creator_name or "").strip()]
+    return giveable, [o for o in empty if not (o.creator_name or "").strip()]
+
+
+def preview_unassigned(db) -> int:
+    """What the "Unassigned orders" step would do, changing nothing. Run with
+    ``--preview-unassigned`` on the database the deploy will run against."""
+
+    done = db.query(AppSetting).filter(AppSetting.key == UNASSIGNED_MARKER).first()
+    giveable, left = _orders_with_no_assignee(db)
+
+    print("Orders with nobody assigned\n")
+    print(f"  step already run (marker set): {'yes - it will not run again' if done else 'no'}")
+    print(f"  would be given to their creator: {len(giveable)}")
+    print(f"  left as they are (no creator recorded): {len(left)}")
+
+    for order in giveable[:8]:
+        print(f"    {order.order_number or order.id}: -> {order.creator_name.strip()}")
+
+    if len(giveable) > 8:
+        print(f"    ... and {len(giveable) - 8} more")
+
+    print("\nNothing was changed.")
+    return 0
+
+
+def unassigned_orders(db) -> str:
+    """No sales order says "Unassigned" any more.
+
+    Assigned To is required on a new order and starts as the person raising
+    it. An order raised before that, with the field left empty, is given to
+    the person who raised it - the one who has been looking after it - so the
+    list, the filters and the order page name somebody. Once, on the first
+    deploy with this release (a marker setting); only orders whose Assigned To
+    is empty and whose creator is known are touched, and nobody's choice is
+    overwritten.
+    """
+
+    if db.query(AppSetting).filter(AppSetting.key == UNASSIGNED_MARKER).first():
+        return "already done"
+
+    blank, _ = _orders_with_no_assignee(db)
+
+    for order in blank:
+        order.assigned_to = order.creator_name.strip()
+        # As a person too, so notifications and the customer's owner follow the
+        # account. The creator already sees the order: nothing is widened. A
+        # name somebody once typed on an older order is not turned into an id -
+        # that would give access on a guess.
+        order.assigned_to_id = order.creator_id
+
+    db.add(AppSetting(key=UNASSIGNED_MARKER, value="1"))
+    db.commit()
+
+    return f"{len(blank)} order(s) with no one assigned given to the person who raised them"
+
+
+def sales_approval_access(db) -> str:
+    """Sales Order Approval gets a tick of its own on Roles & Access.
+
+    Masters > Sales Order Approval - who signs a sales order, by its advance
+    payment - was a page only a super admin could open. It now opens, and
+    saves, for whoever holds sales_approval.manage, which a super admin
+    always does and Roles & Access hands to anyone else. Nobody is given it
+    here: the page was super-admin-only, so nobody loses anything and nobody
+    gains approval power by a deploy.
+
+    The menu entry moves onto the new key in the Menus step. Safe to run
+    again: the row is only made if it is not there.
+    """
+
+    from app.models.permission import Permission
+
+    name = "sales_approval.manage"
+
+    if db.query(Permission).filter(Permission.permission_name == name).first():
+        return "already there"
+
+    db.add(Permission(
+        permission_name=name,
+        module="approval",
+        description="Set who signs a sales order, by its advance payment (Masters > Sales Order Approval)",
+    ))
+    db.commit()
+
+    return "permission added; nobody is given it - a super admin has it, Roles & Access hands it out"
+
+
+def pending_sales_approvals(db) -> str:
+    """Sales orders already waiting for approval follow the advance rule too.
+
+    Once, on the first deploy with the advance rule: every order still with
+    an approver is worked out again from its own advance (see
+    ApprovalService.realign_pending) - an order sent up under the old
+    customer-type and discount rule no longer waits on the Founder for a
+    reason the business has dropped. Whoever the order is now with is
+    written to if it changed. A marker setting stops a later deploy from
+    moving orders again after somebody has changed the lists on Masters;
+    that change is for orders sent up afterwards.
+
+    Not marked done, and the step fails, if any order failed. An order that
+    was saved before its failure (the letter that could not be sent, say) is
+    no longer waiting, so a second run will not pick it up again; the
+    message says which and what to look at.
+    """
+
+    from app.services.approval_service import ApprovalService
+
+    marker = "pending_sales_approvals_realigned"
+
+    if db.query(AppSetting).filter(AppSetting.key == marker).first():
+        return "already done"
+
+    report = ApprovalService.realign_pending(db)
+    failed = [line for line in report if str(line["outcome"]).startswith("FAILED")]
+
+    for line in report:
+        print(f"     {line['order']}: {line['outcome']}  [{', '.join(line['before'])}] -> [{', '.join(line['after'])}]")
+
+    if failed:
+        # Raised, so the release script counts it as a failed step instead of
+        # ending on "All release setup applied".
+        raise RuntimeError(
+            f"{len(failed)} of {len(report)} pending order(s) could not be moved onto the advance rule: "
+            + "; ".join(f"{line['order']} ({line['outcome']})" for line in failed)
+            + ". Not marked done; fix and run again."
+        )
+
+    db.add(AppSetting(key=marker, value="1"))
+    db.commit()
+
+    moved = [line for line in report if line["outcome"] != "unchanged" and not line["outcome"].startswith("skipped")]
+
+    return f"{len(report)} pending order(s) looked at, {len(moved)} moved onto the advance rule"
+
+
 def product_categories(db) -> str:
     """The Product Categories master, filled from the stock item list.
     Only names it does not have yet are added, so edits made under
@@ -397,18 +500,45 @@ STEPS = [
     ("Org setup", departments_and_roles),
     ("Warranty terms", warranty_terms),
     ("Founder role", founder_role),
-    ("Discount bands", discount_bands),
     ("Orphan approvals", orphan_approvals),
     ("Product categories", product_categories),
     ("Pending approvals", coordinator_pending_approvals),
     ("Master access", master_access),
+    ("Sales approval", sales_approval_access),
+    ("Unassigned orders", unassigned_orders),
+    ("Pending orders", pending_sales_approvals),
     ("Warehouses", warehouses),
 ]
+
+
+def preview_pending(db) -> int:
+    """Look at what the "Pending orders" step would do, and change nothing:
+    no order moves and no letter is sent. Run with ``--preview-pending``,
+    before a deploy, on the database it will run against."""
+
+    from app.services.approval_service import ApprovalService
+
+    report = ApprovalService.realign_pending(db, apply=False)
+    db.rollback()
+
+    print(f"{len(report)} sales order(s) waiting for approval. Nothing has been changed.\n")
+
+    for line in report:
+        print(f"  {line['order']:10s} raised by {str(line['raised_by'])[:20]:20s} {line['outcome']}")
+        print(f"             [{', '.join(line['before'])}] -> [{', '.join(line['after'])}]")
+
+    return 0
 
 
 def main() -> int:
     db = SessionLocal()
     failures = 0
+
+    if "--preview-pending" in sys.argv:
+        return preview_pending(db)
+
+    if "--preview-unassigned" in sys.argv:
+        return preview_unassigned(db)
 
     print("Applying release setup\n")
 

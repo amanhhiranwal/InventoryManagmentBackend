@@ -13,8 +13,3 @@ class RoleRepository:
         db.refresh(role)
 
         return role
-
-    @staticmethod
-    def get_all(db: Session):
-
-        return db.query(Role).all()

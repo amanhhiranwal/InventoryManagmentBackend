@@ -17,8 +17,9 @@ This checks, on the numbers of that order:
   * the rates endpoint the forms used to add cover up from is gone;
   * an approval carries the order's own value and discount, whatever the
     form posted with the request;
-  * and that a dealer order is priced and approved as one - the founder's
-    alone - even when the form posts ECP with it.
+  * and that a dealer order is priced as one - on the dealer list - even
+    when the form posts ECP with it. Who signs it follows from its advance
+    payment, like every other order's (see test_advance_approval_chain.py).
 
 It runs against a throwaway in-memory database and a stand-in price
 catalogue, so the office database and Mongo are never touched, nothing needs
@@ -291,20 +292,24 @@ def approval_carries_the_order() -> None:
 # 5. Dealer orders
 # ----------------------------------------------------------------------
 def dealer_orders() -> None:
-    banner("5. A dealer order is priced and approved as one, whatever the form posts")
+    banner("5. A dealer order is priced as one, whatever the form posts")
 
     for customer_type in ("Dealer", "dealer", " Dealer ", "Distributor"):
         world = World()
         approval = raise_it(world, make_order(world, customer_type), price_type="ECP")
         got = (approval.price_type, [s["role"] for s in approval.steps]) if approval else None
-        check(f"{customer_type!r}: dealer price, the founder alone", got == ("DP", ["Founder"]), str(got))
+        check(
+            f"{customer_type!r}: dealer price; the 30% advance sends it to the AVP then the CEO, not the founder",
+            got == ("DP", ["AVP", "CEO"]),
+            str(got),
+        )
 
     world = World()
     approval = raise_it(world, make_order(world, "End Customer"), price_type="DP")
     got = (approval.price_type, [s["role"] for s in approval.steps]) if approval else None
     check(
-        "an end customer is end customer price, up the line, even if the form posts DP",
-        got == ("ECP", ["AVP", "CEO", "Founder"]),
+        "an end customer is end customer price, even if the form posts DP; same signatures as a dealer",
+        got == ("ECP", ["AVP", "CEO"]),
         str(got),
     )
 
@@ -313,7 +318,7 @@ def dealer_orders() -> None:
     got = (approval.price_type, [s["role"] for s in approval.steps]) if approval else None
     check(
         "an order with no customer type is treated as an end customer",
-        got == ("ECP", ["AVP", "CEO", "Founder"]),
+        got == ("ECP", ["AVP", "CEO"]),
         str(got),
     )
 

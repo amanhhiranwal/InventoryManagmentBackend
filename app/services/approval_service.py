@@ -23,6 +23,7 @@ from app.core.approvals import (
     PriceType,
     chain_for_raiser,
     describe_chain,
+    effective_advance,
 )
 from app.models.approval import ApprovalDocument, ApprovalStatus, SalesApproval
 from app.models.user import User
@@ -101,6 +102,22 @@ def _header_discount(row) -> float:
 
 def _role_names(user: User) -> set[str]:
     return {role.role_name for role in user.roles}
+
+
+def _basis(approval: SalesApproval) -> dict:
+    """What to say an approval was raised on, for describe_chain.
+
+    An approval raised under the advance rule records the advance on its
+    steps. One raised before that did not, and is explained as the
+    customer-type and discount rule it was raised under.
+    """
+
+    steps = approval.steps or []
+
+    if steps and isinstance(steps[0], dict) and "advance_percent" in steps[0]:
+        return {"advance_percent": steps[0]["advance_percent"], "by_advance": True}
+
+    return {"advance_percent": None, "by_advance": False}
 
 
 class ApprovalService:
@@ -240,6 +257,33 @@ class ApprovalService:
         return price_type_for(getattr(row, "customer_type", None))
 
     @staticmethod
+    def advance_percent_for(
+        document_type: str,
+        document_id: int,
+        db: Session,
+    ) -> float | None:
+        """The advance in a sales order's payment terms, as the order holds it.
+
+        Read off the order itself, never from the form: who has to sign
+        follows from this figure, so it cannot be something the request
+        gets to say. None - an order that cannot be read, or one that does
+        not state an advance - is the standard split to the chain (see
+        approvals.effective_advance), not "no advance".
+        """
+
+        if document_type != ApprovalDocument.SALES_ORDER:
+            return None
+
+        from app.models.sales_order import SalesOrder
+
+        row = db.query(SalesOrder).filter(SalesOrder.id == document_id).first()
+
+        if row is None:
+            return None
+
+        return row.advance_percent
+
+    @staticmethod
     def _deepest_discount(document_type: str, document_id: int, db: Session) -> float | None:
         """The largest discount given anywhere on the document.
 
@@ -317,6 +361,52 @@ class ApprovalService:
         )
 
     @staticmethod
+    def _assert_may_raise(
+        document_type: str,
+        document_id: int,
+        current_user: dict,
+        db: Session,
+    ) -> None:
+        """Refuse an approval raised by somebody with no say over the document.
+
+        A sales order: its creator or somebody above them. A proposal: the
+        same people it may be modified by (its creator, the person it is
+        assigned to, and their superiors). A super admin may raise either.
+        """
+
+        if document_type == ApprovalDocument.SALES_ORDER:
+            from app.models.sales_order import SalesOrder
+            from app.services.sales_order_service import SalesOrderService
+
+            order = db.query(SalesOrder).filter(SalesOrder.id == document_id).first()
+
+            if order is None:
+                raise HTTPException(status_code=404, detail="Sales order not found.")
+
+            SalesOrderService.assert_can_send_for_approval(order, current_user, db)
+            return
+
+        from app.models.quotation import Quotation
+        from app.services.quotation_service import QuotationService
+
+        quotation = db.query(Quotation).filter(Quotation.id == document_id).first()
+
+        if quotation is None:
+            raise HTTPException(status_code=404, detail="Proposal not found.")
+
+        try:
+            QuotationService.assert_can_modify(quotation, current_user, db)
+        except HTTPException:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Only the person who created this proposal, the person it is "
+                    "assigned to, or somebody above them in the reporting line "
+                    "can send it for approval."
+                ),
+            )
+
+    @staticmethod
     def request(
         document_type: str,
         document_id: int,
@@ -341,6 +431,12 @@ class ApprovalService:
 
         if document_type not in ApprovalDocument.ALL:
             raise HTTPException(status_code=400, detail="Unknown document type.")
+
+        # Whose it is decides who may send it up: the person who made it, or
+        # somebody above them. Checked first - an approval on a document the
+        # caller has no hand in must not be started, nor say what is wrong
+        # with it.
+        ApprovalService._assert_may_raise(document_type, document_id, current_user, db)
 
         if document_type == ApprovalDocument.SALES_ORDER:
             from app.models.sales_order import SalesOrder
@@ -384,30 +480,43 @@ class ApprovalService:
         if deepest is not None:
             discount_percent = max(float(discount_percent or 0), deepest)
 
-        requester = (
+        sender = (
             db.query(User)
             .filter(User.id == UUID(str(current_user["user_id"])))
             .first()
         )
 
+        # Whose order it is decides who has to sign, not who pressed the
+        # button. A superior may send a subordinate's order up (see
+        # _assert_may_raise); the chain is then the creator's, exactly as the
+        # guard that stops the order being confirmed works it out - the
+        # superior simply signs their own step when it comes to them. Were it
+        # built for the superior, a CEO sending an Area Manager's order up
+        # would be told it "needs no approval" and the order would still be
+        # refused at Confirmed.
+        requester = ApprovalService._owner_of(document_type, document_id, sender, db)
+
         marked_up = ApprovalService.above_list_price(document_type, document_id, db)
 
-        # Who actually has to sign, given who is asking. Each level owns
-        # discount up to its own ceiling, and anything past that goes to
-        # everyone above them, finishing with the founder. A line sold
-        # above its list price goes to everyone above them whatever the
-        # discount - except on a dealer order, which is the founder's alone.
+        # Who actually has to sign, given who is asking: the advance in the
+        # order's payment terms decides it - the AVP then the CEO for an
+        # order with an advance, the Founder for one with none - whatever
+        # the customer type or the discount. Whoever raised the order is
+        # taken off the list for the levels they already hold.
+        advance = ApprovalService.advance_percent_for(document_type, document_id, db)
+
         chain = ApprovalService.chain_for(
             price_type, discount_percent, requester, db, document_type,
             above_list_price=marked_up,
+            advance_percent=advance,
         )
 
         if not chain:
-            # Nobody to ask: the discount is inside the raiser's own
-            # authority, or there is no discount at all. No record is
-            # written, and the guard that stops an order being confirmed
-            # asks the same question of the same person - so an order
-            # needing nobody is simply confirmable rather than stuck
+            # Nobody to ask: everyone the advance names is the raiser or
+            # below them, or the raiser is the Founder or a super admin. No
+            # record is written, and the guard that stops an order being
+            # confirmed asks the same question of the same person - so an
+            # order needing nobody is simply confirmable rather than stuck
             # waiting for an approval it was never allowed to raise.
             return None
 
@@ -443,6 +552,10 @@ class ApprovalService:
                     "decision": None,
                     "remarks": None,
                     "decided_at": None,
+                    # What the chain was worked out from. It stays with the
+                    # approval, so it is explained by the advance it was
+                    # raised on however the lists are changed afterwards.
+                    "advance_percent": effective_advance(advance),
                 }
                 for role in chain
             ],
@@ -455,10 +568,259 @@ class ApprovalService:
         db.commit()
         db.refresh(approval)
 
+        if sender is not None and requester is not None and sender.id != requester.id:
+            # Said on the order, so who actually sent it up is not lost behind
+            # the name the approval is recorded under.
+            from app.models.sales_order import SalesOrder
+            from app.services.sales_order_service import SalesOrderService
+
+            order = db.query(SalesOrder).filter(SalesOrder.id == document_id).first()
+
+            if order is not None:
+                SalesOrderService.record_activity(
+                    db,
+                    order,
+                    action="Sent For Approval",
+                    description=f"Sent for approval by {_name(sender)} on behalf of {_name(requester)}.",
+                    user_id=str(sender.id),
+                )
+
         ApprovalService._hold_document(approval, db)
         ApprovalService._announce(approval, db, event="raised")
 
         return approval
+
+    @staticmethod
+    def _owner_of(document_type: str, document_id: int, sender, db: Session):
+        """The person a sales order's approval is worked out for: the one who
+        created it. Anything else (a proposal, an order with no creator
+        recorded) is worked out for whoever sent it."""
+
+        if document_type != ApprovalDocument.SALES_ORDER or sender is None:
+            return sender
+
+        from app.models.sales_order import SalesOrder
+
+        order = db.query(SalesOrder).filter(SalesOrder.id == document_id).first()
+
+        if order is None or order.creator_id is None or str(order.creator_id) == str(sender.id):
+            return sender
+
+        return db.query(User).filter(User.id == order.creator_id).first() or sender
+
+    @staticmethod
+    def realign_pending(db: Session, apply: bool = True) -> list[dict]:
+        """Move every sales order still waiting on an approval onto the
+        advance rule, and say what happened to each.
+
+        Run once when the advance rule goes live (apply_release_setup), so an
+        order that was sent up under the customer-type and discount rule is
+        not left on steps nobody asks for any more. For each one the chain is
+        worked out again for the person who raised it, from the order's own
+        advance:
+
+          * a step already signed that the new chain still asks for keeps its
+            signature and stays first;
+          * a step not yet signed that the new chain does not ask for goes;
+          * a role the new chain asks for that is not there yet is added;
+          * so the order waits on the first step nobody has signed - and that
+            person is written to if it is not the one it was waiting on;
+          * if everything the new chain asks for is already signed, the order
+            is approved and released, exactly as the last signature would have;
+          * if the new chain asks for nobody (the CEO's own order, with an
+            advance), the approval is withdrawn and the order released.
+
+        A signature the new chain does not ask for is dropped from the steps
+        but written, with who gave it and when, to the order's Activity
+        History - nothing a person did disappears without a trace.
+
+        ``apply=False`` changes nothing and returns the same report, to look
+        before acting. A request that fails is rolled back and reported, and
+        the rest carry on.
+        """
+
+        from app.core.workflow_status import SalesOrderStatus
+        from app.models.sales_order import SalesOrder
+        from app.services.sales_order_service import SalesOrderService
+
+        pending = (
+            db.query(SalesApproval)
+            .filter(
+                SalesApproval.document_type == ApprovalDocument.SALES_ORDER,
+                SalesApproval.status == ApprovalStatus.PENDING,
+            )
+            .order_by(SalesApproval.id)
+            .all()
+        )
+
+        report: list[dict] = []
+
+        for approval in pending:
+            order = db.query(SalesOrder).filter(SalesOrder.id == approval.document_id).first()
+            before = [
+                f"{step['role']} ({'signed' if step.get('decision') == 'APPROVED' else 'waiting'})"
+                for step in (approval.steps or [])
+            ]
+            line = {
+                "approval_id": approval.id,
+                "order": getattr(order, "order_number", None) or f"#{approval.document_id}",
+                "raised_by": approval.requested_by_name,
+                "before": before,
+            }
+
+            if order is None:
+                report.append({**line, "after": before, "outcome": "skipped: the order is gone"})
+                continue
+
+            try:
+                requester = (
+                    db.query(User).filter(User.id == approval.requested_by).first()
+                    if approval.requested_by
+                    else None
+                )
+                advance = order.advance_percent
+                required = ApprovalService.chain_for(
+                    approval.price_type,
+                    approval.discount_percent,
+                    requester,
+                    db,
+                    ApprovalDocument.SALES_ORDER,
+                    above_list_price=bool(approval.above_list_price),
+                    advance_percent=advance,
+                )
+
+                old_steps = [dict(step) for step in (approval.steps or [])]
+                signed = {s["role"]: s for s in old_steps if s.get("decision") == "APPROVED"}
+                waiting = {s["role"]: s for s in old_steps if not s.get("decision")}
+                kept = [signed[role] for role in required if role in signed]
+                dropped = [s for s in old_steps if s.get("decision") == "APPROVED" and s["role"] not in required]
+                rest = [
+                    waiting.get(role)
+                    or {
+                        "role": role,
+                        "approver_id": None,
+                        "approver_name": None,
+                        "decision": None,
+                        "remarks": None,
+                        "decided_at": None,
+                    }
+                    for role in required
+                    if role not in signed
+                ]
+                steps = [{**step, "advance_percent": effective_advance(advance)} for step in kept + rest]
+                after = [
+                    f"{step['role']} ({'signed' if step.get('decision') == 'APPROVED' else 'waiting'})"
+                    for step in steps
+                ]
+                was_with = old_steps[approval.current_step]["role"] if old_steps else None
+
+                def route(listed):
+                    return [(step["role"], step.get("decision")) for step in listed]
+
+                if route(steps) == route(old_steps):
+                    # Already asking exactly what the rule asks. Only the
+                    # advance it was worked out from is recorded, so it is
+                    # explained by it from now on.
+                    if apply:
+                        approval.steps = steps
+                        db.commit()
+
+                    report.append({**line, "after": after, "outcome": "unchanged"})
+                    continue
+
+                if not required:
+                    outcome = "withdrawn - needs nobody, order released"
+                elif not rest:
+                    outcome = "approved - everything the advance rule asks for is signed, order released"
+                elif steps[len(kept)]["role"] == was_with:
+                    outcome = f"still with the {was_with}; steps now {' then '.join(step['role'] for step in steps)}"
+                else:
+                    outcome = f"now with the {steps[len(kept)]['role']}"
+
+                if not apply:
+                    report.append({**line, "after": after, "outcome": outcome})
+                    continue
+
+                approval.steps = steps
+
+                if not required:
+                    approval.status = ApprovalStatus.WITHDRAWN
+                    approval.decided_at = datetime.utcnow()
+                elif not rest:
+                    approval.status = ApprovalStatus.APPROVED
+                    approval.decided_at = datetime.utcnow()
+                    approval.current_step = len(steps) - 1
+                else:
+                    approval.current_step = len(kept)
+
+                trail = (
+                    "The approval was moved onto the advance payment rule "
+                    f"({effective_advance(advance):g}% advance): "
+                    + (", ".join(after) if after else "nobody is asked")
+                    + "."
+                )
+
+                if dropped:
+                    trail += " No longer asked for, but signed earlier: " + "; ".join(
+                        f"{s['role']} - {s.get('approver_name') or 'unknown'} on {str(s.get('decided_at') or '')[:10]}"
+                        for s in dropped
+                    ) + "."
+
+                SalesOrderService.record_activity(
+                    db, order, action="Approval Re-aligned", description=trail,
+                    from_status=order.status, to_status=order.status, user_id=None, commit=False,
+                )
+                db.commit()
+                db.refresh(approval)
+
+                # Saved. What follows - releasing the order, writing to the next
+                # approver - can fail without undoing it, and must not be
+                # reported as if the approval had been left as it was.
+                try:
+                    if approval.status in (ApprovalStatus.APPROVED, ApprovalStatus.WITHDRAWN):
+                        if approval.status == ApprovalStatus.WITHDRAWN and order.status == SalesOrderStatus.PENDING_APPROVAL:
+                            # Nobody to ask: released the way an order that needs
+                            # nobody is on Send For Approval.
+                            order.status = SalesOrderStatus.CONFIRMED
+                            SalesOrderService.record_activity(
+                                db, order, action="Order Approved",
+                                description="The advance payment rule asks nobody to approve this, so it moves on to accounts for payment verification.",
+                                from_status=SalesOrderStatus.PENDING_APPROVAL, to_status=SalesOrderStatus.CONFIRMED,
+                                user_id=None, commit=True,
+                            )
+
+                            from app.services.fulfilment_notice import record_stage_change
+
+                            record_stage_change(order, db, previous=SalesOrderStatus.PENDING_APPROVAL, actor_name=None, actor_id=None)
+                        else:
+                            last = next((s for s in reversed(steps) if s.get("approver_name")), None)
+                            ApprovalService._apply_to_document(
+                                approval, db, actor=(last or {}).get("approver_name") or "The approvers"
+                            )
+                            db.refresh(order)
+
+                            if order.status != SalesOrderStatus.CONFIRMED:
+                                raise RuntimeError(f"the order is still {order.status}, not released")
+                            ApprovalService._announce(
+                                approval, db, event="approved",
+                                actor=(last or {}).get("approver_name"),
+                            )
+                    elif steps[approval.current_step]["role"] != was_with:
+                        ApprovalService._announce(approval, db, event="raised")
+
+                except Exception as error:  # noqa: BLE001 - reported truthfully below
+                    db.rollback()
+                    logger.exception("Approval %s was re-aligned but the follow-up failed", approval.id)
+                    report.append({**line, "after": after, "outcome": f"FAILED after saving the new steps (the order may not have been released, or the letter not sent): {str(error)[:80]}"})
+                    continue
+
+                report.append({**line, "after": after, "outcome": outcome})
+            except Exception as error:  # noqa: BLE001 - reported, and the rest carry on
+                db.rollback()
+                logger.exception("Could not re-align approval %s", approval.id)
+                report.append({**line, "after": before, "outcome": f"FAILED - {str(error)[:90]}"})
+
+        return report
 
     @staticmethod
     def _hold_document(approval: SalesApproval, db: Session) -> None:
@@ -556,6 +918,7 @@ class ApprovalService:
         db: Session,
         document_type: str | None = None,
         above_list_price: bool = False,
+        advance_percent: float | None = None,
     ) -> list[str]:
         """Who must approve this, given who raised it.
 
@@ -564,6 +927,10 @@ class ApprovalService:
         approval asks it about the person raising - and if those two ever
         disagreed, an order would be refused for wanting an approval it
         was not allowed to raise.
+
+        ``advance_percent`` is the advance in the order's payment terms, and
+        it alone decides who signs (see app.core.approvals). The other
+        arguments are kept for callers that pass what they know.
         """
 
         return chain_for_raiser(
@@ -574,6 +941,7 @@ class ApprovalService:
             db,
             document_type,
             above_list_price,
+            advance_percent,
         )
 
     @staticmethod
@@ -665,7 +1033,10 @@ class ApprovalService:
         # Find active users with that role in the DB:
         holders = [
             user
-            for user in db.query(User).filter(User.is_active.is_(True)).all()
+            for user in db.query(User)
+            .filter(User.is_active.is_(True))
+            .order_by(User.created_at, User.id)
+            .all()
             if role in _role_names(user)
             and str(user.id) != str(approval.requested_by)
         ]
@@ -837,7 +1208,15 @@ class ApprovalService:
         current_user: dict,
         db: Session,
     ) -> SalesApproval:
-        approval = db.query(SalesApproval).filter(SalesApproval.id == approval_id).first()
+        # Locked while it is decided, so an edit that withdraws it at the
+        # same moment cannot be written over by an approval of what the
+        # approver is no longer looking at.
+        approval = (
+            db.query(SalesApproval)
+            .filter(SalesApproval.id == approval_id)
+            .with_for_update()
+            .first()
+        )
 
         if approval is None:
             raise HTTPException(status_code=404, detail="Approval request not found.")
@@ -976,6 +1355,24 @@ class ApprovalService:
                 user_id=None,
                 commit=True,
             )
+
+            if approved:
+                # Confirmed by the chain is still Confirmed: the business
+                # coordinator's desk is told, exactly as when an order that
+                # needs nobody is confirmed from the status endpoint. The
+                # order used to reach their desk unannounced, and now that
+                # nearly every order is signed first, most would have.
+                try:
+                    from app.services.fulfilment_notice import record_stage_change
+
+                    record_stage_change(
+                        document, db, previous=previous, actor_name=actor, actor_id=None
+                    )
+                except Exception:  # noqa: BLE001 - the approval stands; the letter is logged
+                    logger.exception(
+                        "Order %s was approved but its desk could not be told",
+                        approval.document_id,
+                    )
         except Exception:  # noqa: BLE001 - the decision itself already stands
             db.rollback()
             logger.exception(
@@ -1234,6 +1631,7 @@ class ApprovalService:
                         [step["role"] for step in (approval.steps or [])],
                         approval.requested_by_name,
                         bool(approval.above_list_price),
+                        **_basis(approval),
                     ),
                 ]
                 note = None
@@ -1267,6 +1665,7 @@ class ApprovalService:
                         [step["role"] for step in (approval.steps or [])],
                         approval.requested_by_name,
                         bool(approval.above_list_price),
+                        **_basis(approval),
                     ),
                 ]
                 note = None
@@ -1366,6 +1765,9 @@ class ApprovalService:
         to the next approver - so each approver has the whole order in
         hand. The decision notices go without it. A PDF that cannot be
         drawn leaves the mail as it was.
+
+        The copy asked of the CEO or of the Founder also says what the shelf
+        holds; every other step's copy goes without stock.
         """
 
         if approval.document_type != ApprovalDocument.SALES_ORDER:
@@ -1376,8 +1778,13 @@ class ApprovalService:
 
         try:
             from app.services.sales_order_pdf_service import sales_order_attachment
+            from app.services.stock_visibility_service import approval_step_sees_stock
 
-            return sales_order_attachment(approval.document_id, db)
+            return sales_order_attachment(
+                approval.document_id,
+                db,
+                include_stock=approval_step_sees_stock(approval),
+            )
         except Exception:  # noqa: BLE001 - the mail still goes without it
             logger.exception("Could not attach the sales order to approval %s", approval.id)
             return None
@@ -1473,6 +1880,7 @@ def serialize_approval(approval: SalesApproval, db=None) -> dict:
             [step["role"] for step in (approval.steps or [])],
             approval.requested_by_name,
             bool(approval.above_list_price),
+            **_basis(approval),
         ),
         "above_list_price": bool(approval.above_list_price),
     }

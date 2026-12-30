@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.controllers.sales_order_controller import SalesOrderController
+from app.services.sales_order_service import SalesOrderService
 from app.database.dependencies import get_db
 from app.middleware.auth_middleware import get_current_user
 from app.middleware.permission_middleware import require_permission
@@ -55,6 +56,19 @@ def next_order_number(
     }
 
 
+@router.get("/assignees")
+def order_assignees(
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("order.write")),
+):
+    """Who this person can assign a sales order to: themselves and everyone
+    below them in the reporting line (everyone, for a super admin). Declared
+    above /{order_id}. The server checks a posted Assigned To against the same
+    list."""
+
+    return {"success": True, "data": SalesOrderService.assignees(current_user, db)}
+
+
 @router.get("")
 @router.get("/")
 def get_orders(
@@ -91,13 +105,16 @@ def download_order_pdf(
 ):
     """The sales order as a PDF - for the raiser's AVP, the CEO, the
     Founder, Accounts and the business coordinator (and a super admin).
-    Everyone else is refused."""
+    Everyone else is refused.
+
+    The CEO's, the Founder's and a super admin's copy also says how many
+    of each product are on the shelf; nobody else's does."""
 
     from fastapi import HTTPException
     from fastapi.responses import Response
 
     from app.services.sales_order_pdf_service import SalesOrderPDFService, can_download
-    from app.services.sales_order_service import SalesOrderService
+    from app.services.stock_visibility_service import user_sees_stock
 
     order = SalesOrderService.get_by_id(order_id, db)
 
@@ -113,7 +130,9 @@ def download_order_pdf(
     filename = SalesOrderPDFService.filename(order)
 
     return Response(
-        content=SalesOrderPDFService.render(order, db),
+        content=SalesOrderPDFService.render(
+            order, db, include_stock=user_sees_stock(current_user, db)
+        ),
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

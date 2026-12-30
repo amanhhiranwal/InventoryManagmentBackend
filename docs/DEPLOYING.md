@@ -108,15 +108,161 @@ The pipeline runs, in order:
 | `sync_schema.py` | before switchover | tables and columns - `sales_warranty_term`, `users.location` |
 | `apply_crm_workflow_schema.py` | before switchover | the workflow tables |
 | `check_and_seed_db.py` | after | the sales roles and the super admin |
-| `apply_release_setup.py` | after | **menus, warranty terms, the Founder role and its place above the CEO, the discount bands** |
+| `apply_release_setup.py` | after | **menus, warranty terms, the Founder role and its place above the CEO, the `sales_approval.manage` permission, and - once - the sales orders already waiting for approval and the orders with nobody assigned** |
 
 So the Reporting Chart and Warranty Terms appear in Masters, the Founder
-exists and outranks the CEO, and the bands move to 10 / 20 / Founder -
-all from the push, with nothing to remember.
+exists and outranks the CEO, Sales Order Approval gets its own tick on
+Roles & Access (given to nobody), and every sales order still waiting for
+approval is moved onto the advance payment rule - all from the push, with
+nothing to remember.
 
-`apply_release_setup.py` is idempotent and reports what it did. It will
-not overwrite bands somebody has tuned themselves: it only moves a set
-that still matches a default we shipped.
+`apply_release_setup.py` is idempotent and reports what it did.
+
+**Order matters: deploy the frontend first, then the backend - and do the
+two back to back, outside working hours.**
+
+- The backend no longer sends `instock` to anyone who may not see it, and a
+  browser tab still running the old frontend reads a missing figure as zero
+  and shows every product as out of stock until it is reloaded. That is why
+  the frontend goes first.
+- The new order form reads `/orders/assignees` and will not save without
+  Assigned To. Until the backend is live that call fails, so **nobody can save a
+  new or edited sales order between the frontend going live and the backend going
+  live** (a few minutes). Merge the backend as soon as the frontend pipeline is
+  green.
+- A tab that was open on the old frontend posts a free-text Assigned To that the
+  new backend refuses ("Assigned To is required..."). Tell people to refresh the
+  page after the deploy; nothing is lost, the order just has to be saved again.
+
+**The "Pending orders" step writes to real people.** It works out again, from
+each order's own advance, who an order waiting for approval is with now; an
+order whose steps change is written to the approver it is now with, and one
+whose every required step is already signed is approved and released. It runs
+once (a marker setting stops a later deploy from doing it again after somebody
+has changed the lists on Masters). To see what it would do first, change
+nothing and send nothing, see "Looking before you deploy" just below.
+
+If any order fails the step fails, is not marked done, and says which.
+
+### Looking before you deploy
+
+The two dry runs, `--preview-pending` and `--preview-unassigned`, exist only in
+the new code. **Never run `apply_release_setup.py` on the live container before
+the deploy** (`saas_backend` is still the old code: it does not know the flags,
+ignores them, and runs its release steps for real).
+
+*The quick look - works on the live database today, changes nothing.* On the
+server, as the postgres user:
+
+```bash
+sudo -u postgres psql -d <database name>   # POSTGRES_DB in /var/www/saas/backend/.env
+```
+
+```sql
+-- orders waiting for approval: the ones the "Pending orders" step will re-route
+SELECT count(*) FROM sales_approval WHERE document_type = 'SALES_ORDER' AND status = 'PENDING';
+-- orders with nobody assigned: the ones the "Unassigned orders" step will give to their creator
+SELECT count(*) FILTER (WHERE coalesce(trim(creator_name), '') <> '') AS will_be_given,
+       count(*) FILTER (WHERE coalesce(trim(creator_name), '') = '')  AS left_as_they_are
+FROM sales_order WHERE coalesce(trim(assigned_to), '') = '';
+```
+
+*The exact dry run - from the new code, without touching the live container.* This
+builds the new image on the side and runs the script in a throwaway container
+with the live container's own settings (it mirrors how the pipeline runs
+`sync_schema.py`):
+
+```bash
+cd /var/www/saas/backend
+git fetch origin vikas                       # fetch only: the working folder is not changed
+rm -rf /tmp/crm-new && mkdir /tmp/crm-new && git archive origin/vikas | tar -x -C /tmp/crm-new
+docker build -t crm-preview /tmp/crm-new
+( umask 077; docker inspect saas_backend --format '{{range .Config.Env}}{{println .}}{{end}}' > /tmp/crm.env )   # holds the live passwords: only you can read it
+NET=$(docker inspect saas_backend --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}')
+docker run --rm --env-file /tmp/crm.env --network "$NET" --add-host host.docker.internal:host-gateway \
+  crm-preview python apply_release_setup.py --preview-pending
+docker run --rm --env-file /tmp/crm.env --network "$NET" --add-host host.docker.internal:host-gateway \
+  crm-preview python apply_release_setup.py --preview-unassigned
+rm -f /tmp/crm.env; rm -rf /tmp/crm-new; docker rmi crm-preview
+```
+
+Both print what they would do and end with "Nothing was changed" (the first
+sends no mail). Neither has been run against the live server from here - they
+were run against the development database - so read the first lines of output
+before relying on them, and stop if anything looks unfamiliar.
+
+**Assigned To.** The order form now starts on the person signed in and offers
+only them and the people below them; it is required, and the server refuses a
+name outside that list. Orders raised before this have the old free-text value,
+often empty ("Unassigned" on every list). The "Unassigned orders" step gives
+each of those to the person who raised it, once (a marker setting), and never
+over a name somebody typed. An order whose raiser is not recorded is left as it
+is. Nothing to run by hand; it reports how many it gave. To see first, see
+"Looking before you deploy" above.
+
+Assigned To is stored as a name, and other parts of the app find the person
+behind it by that name. So the server refuses to assign an order to somebody
+whose name another active person also has, and asks for the names to be made
+different first. Check the live database for such pairs before the deploy:
+
+```sql
+SELECT lower(trim(coalesce(first_name,'') || ' ' || coalesce(last_name,''))) AS name, count(*)
+FROM users WHERE is_active GROUP BY 1 HAVING count(*) > 1;
+```
+
+(None on the development database.)
+
+**The person an order is assigned to can open it.** An order's assignee is
+stored as a person, in a new nullable column `sales_order.assigned_to_id`
+(added by `sync_schema.py` before the switchover, like any new column - see the
+table-ownership notes at the top if a deploy ever stops there). The assignee
+sees the order in their list and on its page, reads its history and
+attachments, and is told about what happens on it. They cannot change it or
+send it for approval: that stays with its creator and those above. Access
+follows the account, never the name, so sharing or taking somebody's name gives
+nothing. Orders raised before this have no id and stay as they were (creator and
+those above only): the deploy step gives an order its creator's id only where it
+fills in a blank assignee, and a name somebody once typed is not turned into
+access on a guess.
+
+**Three lookup routes are gone and two are narrowed.** `GET /users/by-roles`,
+`GET /users/{id}/role-ids` and `GET /users/names` answered anybody, with or
+without a login, and nothing in the frontend, the microservice folders or the
+scripts calls them, so they were removed. `GET /roles/` now returns only the
+roles below the caller (the same answer as `GET /rbac/roles`; a super admin
+still sees every role), and `POST /roles/` is the super admin's, as
+`POST /rbac/roles` already was. If something outside this repository called any
+of them, it will now get a 404 or 403.
+
+**Access now follows the account, not the login token.** Every request reads
+the person's permissions and super-admin flag from the database (one extra
+query), so a tick taken off a role - or a super admin made ordinary - stops
+working on the next click rather than when their token runs out, and a tick
+given works at once. Nobody has to sign in again. Check Roles & Access once
+after the deploy: anything that only ever worked because an old token carried
+it is gone.
+
+**The Inventory page needs its own tick.** The stock list, the pictures and the
+labels (`GET /inventory/items` and its `/image` and `/label`) now require
+`inventory.read` as ticked on Roles & Access. Having the sales menu no longer
+reads them. The Add Product pickers (`/inventory/catalogue`) are unchanged.
+Before deploying, look at which roles should have the Inventory page and tick it
+for them; on the development database only the Inventory role holds it. On the
+live database:
+
+```sql
+SELECT r.role_name, bool_or(p.permission_name = 'inventory.read') AS has_inventory_page,
+       bool_or(p.permission_name = 'sales.menu') AS has_sales_menu
+FROM roles r
+LEFT JOIN role_permissions rp ON rp.role_id = r.id
+LEFT JOIN permissions p ON p.id = rp.permission_id
+GROUP BY r.role_name ORDER BY r.role_name;
+```
+
+A role with `has_sales_menu` and not `has_inventory_page` is one that used to read
+stock this way and will not now. Tick `inventory.read` on Roles & Access for the
+ones that should keep it, before or straight after the deploy; nothing else needs
+signing in again.
 
 ---
 
@@ -180,10 +326,14 @@ the Founder role from Users.
 
 ---
 
-## 3. The discount bands — handled on deploy
+## 3. The discount bands — no longer used
 
-`apply_release_setup.py` moves a database still carrying the old 15% set
-onto 10 / 20 / Founder. Only if you want to set them by hand:
+Who signs a sales order now follows from the advance payment in its payment
+terms (the AVP then the CEO with an advance, the Founder with none), and the
+two lists are set on Masters › Sales Order Approval by whoever holds the
+`sales_approval.manage` tick. The discount bands below are no longer read to
+route an order and nothing seeds them; `GET /approvals/matrix` still shows
+what is stored. Kept for reference in case a database still carries them:
 
 ```bash
 docker exec -w /app backend_app python -c "
@@ -208,7 +358,7 @@ print('now:', json.dumps(bands))
 "
 ```
 
-Or set it from Masters › Proposal Approval, which writes the same thing.
+There is no longer a screen that writes them.
 
 ---
 
@@ -327,3 +477,18 @@ If you would rather not have it, the buttons disappear by removing the
 - Raise a dealer order with no discount and confirm it is held for the
   founder.
 - A proposal at any discount should save as a draft and need no approval.
+- On a new sales order, Assigned To starts on you and lists only you and the
+  people below you. As an Area Manager it lists only you.
+- As the CEO, the Founder or a super admin, open an approved order: the
+  products table has an In Stock column. As an AVP it does not.
+- As the business coordinator: an order on 30% terms cannot be accepted
+  until the full advance is entered; an order on 0% accepts 0 and goes on to
+  Accounts.
+- Try to send somebody else's order for approval as their peer: it is refused.
+  As their Zonal Head, AVP or the CEO it goes up with the Area Manager's chain
+  (AVP then CEO) and the order's history says who sent it.
+- Open an order as the CEO, change a quantity: the In Stock column and the
+  Download button are still there afterwards.
+- As a Zonal Head, assign a new order to one of their Area Managers: that Area
+  Manager finds it in their list, opens it and reads its history, and is refused
+  if they try to edit it. The Area Manager's colleague cannot open it.

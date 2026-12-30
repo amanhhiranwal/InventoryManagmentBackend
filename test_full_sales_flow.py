@@ -427,7 +427,23 @@ try:
         if r.status_code == 200:
             granted.append((area_role["id"], permissions["inventory.create"]))
 
-    # The permissions travel in the sign-in token, so they sign in again.
+    # The stock list (the Inventory page) takes its own tick from Roles &
+    # Access - the sales menu does not read it - and this section reads that
+    # list as each of these roles to see which company's copy they are shown.
+    # So they are given inventory.read for the run, where they lack it.
+    for role in (area_role, zh_role, ceo_role):
+        held_by_role = {
+            p.get("permission_name") or p.get("name")
+            for p in rows(api("get", f"/rbac/roles/{role['id']}/permissions", admin))
+        }
+
+        if "inventory.read" not in held_by_role:
+            r = api("post", f"/rbac/roles/{role['id']}/permissions/{permissions['inventory.read']}", admin)
+            if r.status_code == 200:
+                granted.append((role["id"], permissions["inventory.read"]))
+
+    # Permissions are read from the account on every request, so a tick given
+    # just now already works; they sign in again only to start the section fresh.
     for key in ("am_north_1", "am_north_2", "am_south_1"):
         token[key] = login(email_for(key), TEAM_PASSWORD)
 

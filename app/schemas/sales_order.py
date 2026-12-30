@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class SalesOrderItem(BaseModel):
@@ -99,7 +99,7 @@ class CreateSalesOrderRequest(BaseModel):
 
     #: Share of the total expected up front. Drives the Advance / Balance
     #: split on the Order Summary.
-    advance_percent: Optional[float] = 30.0
+    advance_percent: Optional[float] = Field(default=30.0, ge=0, le=100, allow_inf_nan=False)
 
     #: Commercial conditions, one string per bullet, and the agreed scope.
     commercial_terms: Optional[List[str]] = None
@@ -162,7 +162,7 @@ class UpdateSalesOrderRequest(BaseModel):
 
     #: Share of the total expected up front. Drives the Advance / Balance
     #: split on the Order Summary.
-    advance_percent: Optional[float] = None
+    advance_percent: Optional[float] = Field(default=None, ge=0, le=100, allow_inf_nan=False)
 
     #: Commercial conditions, one string per bullet, and the agreed scope.
     commercial_terms: Optional[List[str]] = None

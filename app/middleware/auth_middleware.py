@@ -48,36 +48,53 @@ def get_current_user(
     # somewhere else to keep it.
     user_id = payload.get("user_id")
 
-    if user_id:
-        user = db.query(User).filter(User.id == user_id).first()
+    # Every token this app issues carries a user. One that does not is not
+    # one of ours, and is not read as "somebody with no checks to make".
+    if not user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid Token",
+        )
 
-        if user is None or not user.is_active:
-            raise HTTPException(
-                status_code=401,
-                detail="This account has been deactivated. Sign in again.",
-            )
+    user = db.query(User).filter(User.id == user_id).first()
 
-        # Signed in before the account's sessions were ended (a welcome
-        # email with a new password does that). A token from before this
-        # check existed carries no version and reads as 0. Only older
-        # tokens are refused: a service whose copy of the user missed the
-        # bump must not lock out the sign-in that came after it.
-        if int(payload.get("sv") or 0) < int(user.session_version or 0):
-            raise HTTPException(
-                status_code=401,
-                detail="You have been signed out. Sign in again.",
-            )
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=401,
+            detail="This account has been deactivated. Sign in again.",
+        )
 
-        if user.must_change_password and not str(
-            request.url.path
-        ).endswith(WHILE_PASSWORD_IS_TEMPORARY):
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    "Choose your own password before using the CRM. The "
-                    "one you signed in with was emailed to you and is "
-                    "temporary."
-                ),
-            )
+    # Signed in before the account's sessions were ended (a welcome
+    # email with a new password does that). A token from before this
+    # check existed carries no version and reads as 0. Only older
+    # tokens are refused: a service whose copy of the user missed the
+    # bump must not lock out the sign-in that came after it.
+    if int(payload.get("sv") or 0) < int(user.session_version or 0):
+        raise HTTPException(
+            status_code=401,
+            detail="You have been signed out. Sign in again.",
+        )
+
+    if user.must_change_password and not str(
+        request.url.path
+    ).endswith(WHILE_PASSWORD_IS_TEMPORARY):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Choose your own password before using the CRM. The "
+                "one you signed in with was emailed to you and is "
+                "temporary."
+            ),
+        )
+
+    # What the person may do is read from the account, not from the
+    # token. The token was written when they signed in, so a super admin
+    # made an ordinary user kept every right until it expired. The flag
+    # is refreshed here, once, for everything that asks (the super admin
+    # checks, the services). The token's list of permissions is dropped
+    # rather than refreshed: require_permission reads them from the
+    # database itself, and nothing should be able to read a stale copy.
+    payload["is_super_admin"] = bool(user.is_super_admin)
+    payload.pop("permissions", None)
 
     return payload

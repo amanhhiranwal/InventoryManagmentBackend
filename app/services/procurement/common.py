@@ -61,17 +61,12 @@ def is_super_admin(current_user: dict) -> bool:
 def permissions_of(current_user: dict, db: Session) -> set[str]:
     """What this person's roles grant, read fresh, as require_permission does."""
 
-    held = set(current_user.get("permissions") or [])
-    user = user_row(current_user.get("user_id"), db)
+    from app.repositories.rbac_repository import RBACRepository
 
-    if user is not None:
-        from app.repositories.rbac_repository import RBACRepository
-
-        for role in user.roles or []:
-            for permission in RBACRepository.get_role_permissions(db, role.id):
-                held.add(permission.permission_name)
-
-    return held
+    # Only what the account's roles grant. Somebody the database does not know
+    # holds nothing - there is no list carried on the request to fall back on,
+    # and one a caller wrote for itself would be believed.
+    return RBACRepository.permission_names_for_user(db, current_user.get("user_id"))
 
 
 def grant_raise_requisition(db: Session, role_ids: list | None = None) -> tuple[bool, int]:

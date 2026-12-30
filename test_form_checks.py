@@ -42,7 +42,7 @@ try:
     owner = login(email_for("am_north_1"), TEAM_PASSWORD)
     now = datetime.now(timezone.utc).isoformat()
 
-    def order(**overrides):
+    def order(who=None, **overrides):
         body = {
             "customer_name": f"Checks {TAG}",
             "company_name": f"Checks School {TAG}",
@@ -50,7 +50,7 @@ try:
             "items": [{"product": "Panel", "qty": 1, "rate": 1000, "tax_rate": 18}],
             **overrides,
         }
-        r = api("post", "/orders", owner, json=body)
+        r = api("post", "/orders", who or owner, json=body)
 
         if r.status_code == 200:
             created_orders.append(r.json()["data"]["id"])
@@ -102,8 +102,23 @@ try:
     })
     check("but not sent for approval", refused(sent, "PAN is required"), f"{sent.status_code} {sent.text[:120]}")
 
+    # An order with an advance cannot be confirmed before it has been sent up
+    # and signed (the AVP then the CEO), so for the Area Manager the approval
+    # refusal comes ahead of the PAN one on this route; the PAN is what stops
+    # it being sent. It is reached directly where nobody has to sign: the CEO's
+    # own order, with an advance.
     confirmed = api("put", f"/orders/{draft['id']}/status", owner, json={"status": "CONFIRMED"})
-    check("nor confirmed", refused(confirmed, "PAN is required"), f"{confirmed.status_code} {confirmed.text[:120]}")
+    still = api("get", f"/orders/{draft['id']}", owner).json()["data"]["status"]
+    check("nor confirmed", confirmed.status_code == 409 and "not been approved" in confirmed.text and still == "DRAFT", f"{confirmed.status_code} {still} {confirmed.text[:120]}")
+
+    ceo = login(email_for("ceo"), TEAM_PASSWORD)
+    r = order(who=ceo, customer_information={"registration": "Registered"})
+    check("a registered organisation with no PAN is saved as a draft by the CEO too", r.status_code == 200, f"{r.status_code} {r.text[:120]}")
+    own = r.json()["data"]
+    confirmed = api("put", f"/orders/{own['id']}/status", ceo, json={"status": "CONFIRMED"})
+    check("and where nobody has to sign, it is the PAN that stops it being confirmed", refused(confirmed, "PAN is required"), f"{confirmed.status_code} {confirmed.text[:120]}")
+    through_log = api("post", f"/orders/{own['id']}/activities", ceo, json={"status": "CONFIRMED"})
+    check("whichever way it is tried", refused(through_log, "PAN is required"), f"{through_log.status_code} {through_log.text[:120]}")
 
     fixed = api("put", f"/orders/{draft['id']}", owner, json={
         "customer_information": {"registration": "Registered", "pan": "AAACQ7899Q"},

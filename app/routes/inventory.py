@@ -1,13 +1,14 @@
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.database.dependencies import get_db
-from app.middleware.permission_middleware import require_permission
+from app.middleware.permission_middleware import require_granted, require_permission
 from app.services.company_scope_service import CompanyScopeService
 from app.services.inventory_service import InventoryService
+from app.services.stock_visibility_service import user_sees_stock
 
 router = APIRouter(
     prefix="/inventory",
@@ -188,16 +189,31 @@ def get_scope_companies(
 
 @router.get("/catalogue")
 def picker_catalogue(
+    purpose: Optional[Literal["order"]] = None,
     current_user=Depends(require_permission("product_picker.read")),
+    db: Session = Depends(get_db),
 ):
     """What the Add Product pickers offer: every product on the shelf, by model.
 
     For whoever can add a product to an opportunity, proposal or sales
     order, or keeps inventory. Unlike /items it is not narrowed to the
     caller's companies, and carries no serial numbers.
+
+    No stock comes with it, except to the CEO, the Founder and a super
+    admin asking for ``purpose=order`` - the sales order page, where they
+    see what the shelf holds beside what is being ordered. Everybody else,
+    and every other page, is sent the products and their rates only;
+    ``stock_visible`` says which of the two this is, so a page never has
+    to guess from a missing number.
     """
 
-    return {"success": True, "data": InventoryService.picker_catalogue()}
+    stock_visible = purpose == "order" and user_sees_stock(current_user, db)
+
+    return {
+        "success": True,
+        "data": InventoryService.picker_catalogue(include_stock=stock_visible),
+        "stock_visible": stock_visible,
+    }
 
 
 @router.get("/stock-out")
@@ -229,6 +245,11 @@ def stock_out(
     return {"success": True, "data": result.pop("rows"), **result}
 
 
+# The three routes below are the Inventory page itself: its stock figures, its
+# pictures and its labels. They take the Inventory page's own tick from Roles &
+# Access (require_granted) and none of the stand-ins ALIAS_MAP lets through for
+# dropdowns - a role that can only use the sales menu reads no stock here. The
+# Add Product pickers have their own route, /catalogue, with its own rules.
 @router.get("/items")
 def get_items(
     product_type_code: Optional[str] = None,
@@ -237,7 +258,7 @@ def get_items(
     page: Optional[int] = None,
     size: Optional[int] = None,
     grouped: Optional[bool] = True,
-    current_user=Depends(require_permission("inventory.read")),
+    current_user=Depends(require_granted("inventory.read")),
     db: Session = Depends(get_db),
 ):
     """The catalogue, a page at a time when a page is asked for.
@@ -291,7 +312,7 @@ def get_items(
 @router.get("/items/{item_id}/image")
 def get_item_image(
     item_id: str,
-    current_user=Depends(require_permission("inventory.read")),
+    current_user=Depends(require_granted("inventory.read")),
     db: Session = Depends(get_db),
 ):
     """One product's picture.
@@ -310,7 +331,7 @@ def get_item_image(
 def item_label(
     item_id: str,
     serial: Optional[str] = None,
-    current_user=Depends(require_permission("inventory.read")),
+    current_user=Depends(require_granted("inventory.read")),
     db: Session = Depends(get_db),
 ):
     """The sticker that goes on the box: a barcode, a QR and what they say.

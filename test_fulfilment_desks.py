@@ -816,6 +816,7 @@ finally:
             # Every stage rings the bell, so those rows go too - otherwise a
             # test run leaves stale orders in real people's notifications.
             run("delete from notifications where module = 'sales_order' and entity_id = any(:ids)", ids=created_orders)
+            run("delete from sales_approval where document_type = 'SALES_ORDER' and document_id = any(:ids)", ids=created_orders)
             run("delete from sales_order_activity where sales_order_id = any(:ids)", ids=created_orders)
             from seed_sales_team import drop_customers_from
 

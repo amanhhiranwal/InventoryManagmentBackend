@@ -42,6 +42,7 @@ class SalesOrderRepository:
     def visible_query(
         db: Session,
         visible_creator_ids: list[str],
+        assignee_user_id: str | None = None,
     ) -> list[SalesOrder]:
         """Return sales orders the caller may see.
 
@@ -49,6 +50,9 @@ class SalesOrderRepository:
         matching ``get_visible_creator_user_ids``. Rows with no creator (rows
         migrated over from the previous Mongo collection) stay visible so the
         migration does not hide historical orders.
+
+        ``assignee_user_id`` adds the orders assigned to that person, whoever
+        raised them: somebody above them gave them the order to look after.
         """
 
         from uuid import UUID
@@ -59,12 +63,15 @@ class SalesOrderRepository:
 
         if visible_creator_ids:
             creator_uuids = [UUID(uid) for uid in visible_creator_ids]
-            query = query.filter(
-                or_(
-                    SalesOrder.creator_id.in_(creator_uuids),
-                    SalesOrder.creator_id.is_(None),
-                )
-            )
+            reach = [
+                SalesOrder.creator_id.in_(creator_uuids),
+                SalesOrder.creator_id.is_(None),
+            ]
+
+            if assignee_user_id:
+                reach.append(SalesOrder.assigned_to_id == UUID(str(assignee_user_id)))
+
+            query = query.filter(or_(*reach))
 
         return query.order_by(SalesOrder.id.desc())
 

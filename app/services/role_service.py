@@ -13,8 +13,3 @@ class RoleService:
         )
 
         return RoleRepository.create(db, role)
-
-    @staticmethod
-    def list(db):
-
-        return RoleRepository.get_all(db)

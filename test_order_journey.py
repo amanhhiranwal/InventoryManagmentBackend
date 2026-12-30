@@ -8,8 +8,8 @@
              -> logistics upload the invoice, insurance and docket copies,
                 dispatch it, mark it out for delivery, then delivered
 
-Before that, a rejected order resent at list price: its rejection shows
-while it is a draft and not once it is approved. After it, the
+Before that, a rejected order resent: its rejection shows while it is a
+draft and not once the new request is approved. After it, the
 coordinator's view - every approved order on the Sales Order pages, to
 read and track, never to change.
 
@@ -179,13 +179,21 @@ try:
     check("a rejected order goes back to draft", status_of(rejected["id"]) == "DRAFT", status_of(rejected["id"]))
     check("and the draft shows the rejection", bool(standing) and standing["status"] == "REJECTED", str(standing and standing["status"]))
 
-    resent = send_up(rejected, 0)
-    check("resent at list price, it needs no signature", (resent.json() or {}).get("data") is None, resent.text[:120])
+    # It has an advance, so resending it asks for the AVP then the CEO again.
+    resent = (send_up(rejected, 0).json() or {}).get("data")
+    check("resent, it goes up the chain again: the AVP then the CEO",
+          [s["role"] for s in (resent or {}).get("steps", [])] == ["AVP", "CEO"], str(resent and resent.get("steps")))
+
+    for _ in range(2):
+        api("put", f"/approvals/{resent['id']}/decide", admin, json={"approve": True, "remarks": "Signed off for the test."})
+
     api("put", f"/orders/{rejected['id']}/status", owner, json={"status": "CONFIRMED"})
     check("so it is approved", status_of(rejected["id"]) == "CONFIRMED", status_of(rejected["id"]))
 
     standing = api("get", f"/approvals/document/SALES_ORDER/{rejected['id']}", owner).json()["data"]
-    check("and the old rejection no longer shows on it", standing is None, str(standing and standing["status"]))
+    check("and the old rejection no longer shows on it: the standing request is the new, approved one",
+          bool(standing) and standing["status"] == "APPROVED" and standing["id"] == resent["id"],
+          str(standing and (standing["id"], standing["status"])))
 
     # ============================================ 1. the coordinator's desk
     banner("1. An approved order goes to the business coordinator")

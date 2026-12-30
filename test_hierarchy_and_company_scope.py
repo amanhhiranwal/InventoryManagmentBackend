@@ -87,6 +87,10 @@ def rows(response):
 created_users, created_leads, created_items, created_companies = [], [], [], []
 created_opportunities = []
 temp_type_id = None
+#: Roles given inventory.read for the run, as (role id, permission id) - only
+#: where Roles & Access had not, so the clear-up never takes away a tick that
+#: was there before.
+ticked_for_run = []
 
 try:
     admin = login(*ADMIN)
@@ -341,6 +345,22 @@ try:
         category = types[0].get("category") or "General"
         serial = f"SN-{TAG}"
 
+        # The stock list is the Inventory page's, and takes that page's own tick
+        # from Roles & Access - the sales menu does not read it. This section is
+        # about which company's copy a person who can read it is shown, so the
+        # two roles it reads as are given the tick for the run.
+        permission_ids = {p["permission_name"]: p["id"] for p in rows(api("get", "/rbac/permissions", admin))}
+
+        for role_name in ("Area Manager", "CEO"):
+            role = by_name[role_name]
+            held = {p.get("permission_name") or p.get("name") for p in rows(api("get", f"/rbac/roles/{role['id']}/permissions", admin))}
+
+            if "inventory.read" not in held:
+                given = api("post", f"/rbac/roles/{role['id']}/permissions/{permission_ids['inventory.read']}", admin)
+
+                if given.status_code == 200:
+                    ticked_for_run.append((role["id"], permission_ids["inventory.read"]))
+
         # The catalogue is the Inventory role's now, not the sales floor's;
         # the super admin files these, which is all the scoping rule needs.
         def make_product(who, company_id, label):
@@ -541,6 +561,8 @@ finally:
         admin = login(*ADMIN)
         for item_id in created_items:
             api("delete", f"/inventory/items/{item_id}", admin)
+        for role_id, permission_id in ticked_for_run:
+            api("delete", f"/rbac/roles/{role_id}/permissions/{permission_id}", admin)
         if temp_type_id:
             api("delete", f"/product-types/{temp_type_id}", admin)
 
