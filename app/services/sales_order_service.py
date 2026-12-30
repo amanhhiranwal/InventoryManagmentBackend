@@ -1178,10 +1178,10 @@ class SalesOrderService:
         waiting on, and the founder got it in their pending list and a
         permission error when they clicked it.
 
-        Reading is not editing: this grants no more than opening it. That
-        includes the person the order is assigned to: somebody above them put
-        it in their hands, so they can open it, though only its creator and
-        those above can change it.
+        Reading is not editing: the approver and the coordinator below get no
+        more than opening it, and the person it is assigned to may open it at
+        every stage but change it only while it is a draft. Whoever may change
+        the order (see _in_reach) may of course open it.
         """
 
         from app.services.approval_service import ApprovalService
@@ -1199,6 +1199,8 @@ class SalesOrderService:
         ):
             return
 
+        # The person it is assigned to opens it at every stage, to follow it
+        # on; changing it is only for the draft (see _assigned_and_draft).
         if SalesOrderService._assigned_to(order, current_user, db):
             return
 
@@ -1236,14 +1238,39 @@ class SalesOrderService:
         return order.assigned_to_id is not None and str(order.assigned_to_id) == str(current_user.get("user_id"))
 
     @staticmethod
+    def _assigned_and_draft(order: SalesOrder, current_user: dict, db: Session) -> bool:
+        """Whether this person is the one the order is assigned to, and it is
+        still a draft - the stage at which they fill it in and send it up.
+
+        Once it has gone for approval, or on from there, the form is not theirs
+        to change: that is the creator's, and those above, as for any order.
+        """
+
+        return order.status == SalesOrderStatus.DRAFT and SalesOrderService._assigned_to(
+            order, current_user, db
+        )
+
+    @staticmethod
     def _in_reach(order: SalesOrder, current_user: dict, db: Session) -> bool:
         """Whether the order is this person's to act on: they created it, or
-        its creator is below them in the reporting line (within a sales
-        company they work for), or they are a super admin.
+        it is assigned to them and still a draft (somebody above them put it in
+        their hands to fill in and send up), or its creator is below them in the
+        reporting line (within a sales company they work for), or they are a
+        super admin.
 
         One rule, asked by editing an order and by sending it for approval,
         so the two cannot disagree about whose order it is.
         """
+
+        return SalesOrderService._in_creators_line(
+            order, current_user, db
+        ) or SalesOrderService._assigned_and_draft(order, current_user, db)
+
+    @staticmethod
+    def _in_creators_line(order: SalesOrder, current_user: dict, db: Session) -> bool:
+        """Whether this person has the order by being its creator, above its
+        creator in the reporting line, or a super admin - everything in
+        _in_reach except being the person it is assigned to."""
 
         if current_user.get("is_super_admin", False):
             return True
@@ -1266,6 +1293,36 @@ class SalesOrderService:
         )
 
     @staticmethod
+    def acts_as_assignee(order: SalesOrder, current_user: dict, db: Session) -> bool:
+        """Whether this person has the order only because it was assigned to
+        them: not its creator, not above its creator, not a super admin.
+
+        They work it on the authority they hold themselves, not on the
+        creator's - see ApprovalService.request and _assert_discount_signed_off
+        - and it is not theirs to delete.
+        """
+
+        return SalesOrderService._assigned_to(
+            order, current_user, db
+        ) and not SalesOrderService._in_creators_line(order, current_user, db)
+
+    @staticmethod
+    def assert_may_move_to(order: SalesOrder, target: str, current_user: dict, db: Session) -> None:
+        """Calling an order off is final, and is not something being handed it
+        to fill in carries: only its creator, those above, and a super admin."""
+
+        if target == SalesOrderStatus.CANCELLED and SalesOrderService.acts_as_assignee(
+            order, current_user, db
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Only the person who created this order, or somebody above "
+                    "them in the reporting line, can cancel it."
+                ),
+            )
+
+    @staticmethod
     def assert_can_edit(
         order: SalesOrder,
         current_user: dict,
@@ -1279,6 +1336,16 @@ class SalesOrderService:
         # for everybody. Refusing them here would leave orders stuck.
         if _staffs_the_desk(order, current_user, db):
             return
+
+        if SalesOrderService._assigned_to(order, current_user, db):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "This order is no longer a draft, so it can no longer be "
+                    "changed by the person it is assigned to. Its creator, or "
+                    "somebody above them, can change it."
+                ),
+            )
 
         raise HTTPException(
             status_code=403,
@@ -1516,8 +1583,9 @@ class SalesOrderService:
         current_user: dict,
         db: Session,
     ) -> None:
-        """Only the person who created the order, or somebody above them in
-        the reporting line (or a super admin), may send it for approval.
+        """Only the person who created the order, the person it is assigned
+        to (while it is still a draft), or somebody above the creator in the
+        reporting line (or a super admin), may send it for approval.
 
         The same reach as editing it, without the exception editing makes for
         the desk holding the order: accounts or production work an approved
@@ -1529,11 +1597,22 @@ class SalesOrderService:
         if SalesOrderService._in_reach(order, current_user, db):
             return
 
+        if SalesOrderService._assigned_to(order, current_user, db):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "This order is no longer a draft, so it can no longer be sent "
+                    "for approval by the person it is assigned to. Its creator, or "
+                    "somebody above them, can."
+                ),
+            )
+
         raise HTTPException(
             status_code=403,
             detail=(
-                "Only the person who created this order, or somebody above them "
-                "in the reporting line, can send it for approval."
+                "Only the person who created this order, the person it is assigned "
+                "to, or somebody above its creator in the reporting line, can send "
+                "it for approval."
             ),
         )
 
@@ -2009,11 +2088,14 @@ class SalesOrderService:
             )
 
             assert_desk_allows(order, target, current_user, db)
+            SalesOrderService.assert_may_move_to(order, target, current_user, db)
 
             # The same two questions the status endpoint asks. This route is
             # how the New Sales Order screen confirms an order that needs
             # nobody; asked of nothing, it confirmed one that did.
-            SalesOrderService._assert_discount_signed_off(order, target, db, current_status)
+            SalesOrderService._assert_discount_signed_off(
+                order, target, db, current_status, current_user
+            )
 
             if current_status == SalesOrderStatus.DRAFT and target in (
                 SalesOrderStatus.PENDING_APPROVAL,
@@ -2061,7 +2143,9 @@ class SalesOrderService:
         return order, activity
 
     @staticmethod
-    def _assert_discount_signed_off(order, target: str, db, previous: str | None = None) -> None:
+    def _assert_discount_signed_off(
+        order, target: str, db, previous: str | None = None, actor: dict | None = None
+    ) -> None:
         """An order cannot be committed to before it is signed off.
 
         This is the point the approval moved to. A proposal is a price put
@@ -2117,6 +2201,25 @@ class SalesOrderService:
             raiser,
             db,
             ApprovalDocument.SALES_ORDER,
+            above_list_price=ApprovalService.above_list_price(
+                ApprovalDocument.SALES_ORDER, order.id, db
+            ),
+            advance_percent=order.advance_percent,
+        )
+
+        # Somebody working the order only because it is assigned to them is
+        # held to what their own authority needs, not the creator's.
+        chain = ApprovalService.chain_if_assignee_acts(
+            chain,
+            ApprovalDocument.SALES_ORDER,
+            order.id,
+            actor,
+            db,
+            price_type_for(order.customer_type),
+            ApprovalService._deepest_discount(
+                ApprovalDocument.SALES_ORDER, order.id, db
+            )
+            or 0.0,
             above_list_price=ApprovalService.above_list_price(
                 ApprovalDocument.SALES_ORDER, order.id, db
             ),
@@ -2190,6 +2293,7 @@ class SalesOrderService:
         )
 
         assert_desk_allows(order, target, current_user, db)
+        SalesOrderService.assert_may_move_to(order, target, current_user, db)
 
         # Nobody - not even a super admin standing in for the desk - sends
         # an order out for delivery without naming the vehicle and driver.
@@ -2206,7 +2310,7 @@ class SalesOrderService:
             )
 
         SalesOrderService._assert_discount_signed_off(
-            order, target, db, previous_status
+            order, target, db, previous_status, current_user
         )
 
         if previous_status == SalesOrderStatus.DRAFT and target in (
@@ -2254,6 +2358,16 @@ class SalesOrderService:
         order = SalesOrderService.get_by_id(order_id, db)
 
         SalesOrderService.assert_can_edit(order, current_user, db)
+
+        # Being handed an order to work does not make it theirs to throw away.
+        if SalesOrderService.acts_as_assignee(order, current_user, db):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Only the person who created this order, or somebody above "
+                    "them in the reporting line, can delete it."
+                ),
+            )
 
         # The approvals go with it. They were outliving the order and the
         # ids are handed out by a sequence, so an approval left behind is

@@ -65,9 +65,11 @@ def _order_for_reader(order, db: Session, current_user: dict | None) -> dict:
         "can_download_pdf": bool(
             current_user is not None and can_download(order, current_user, db)
         ),
-        # Whether this reader may change the order. Somebody it is only
-        # assigned to, or who is let in to read it to decide on it, may open it
-        # but not edit it: the page hides its Edit controls for them, and the
+        # Whether this reader may change the order: its creator, those above the
+        # creator, and the person it is assigned to while it is still a draft.
+        # Somebody let in only to read it - an approver deciding on it, a desk
+        # that tracks it, the assignee once it has gone for approval - may open
+        # it but not edit it: the page hides its Edit controls for them, and the
         # server refuses the change whatever the page shows.
         "can_edit": bool(
             current_user is not None and SalesOrderService.may_edit(order, current_user, db)

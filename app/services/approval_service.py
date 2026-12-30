@@ -369,7 +369,8 @@ class ApprovalService:
     ) -> None:
         """Refuse an approval raised by somebody with no say over the document.
 
-        A sales order: its creator or somebody above them. A proposal: the
+        A sales order: its creator, the person it is assigned to (while it is
+        a draft), or somebody above its creator. A proposal: the
         same people it may be modified by (its creator, the person it is
         assigned to, and their superiors). A super admin may raise either.
         """
@@ -510,6 +511,23 @@ class ApprovalService:
             above_list_price=marked_up,
             advance_percent=advance,
         )
+
+        creators_chain = chain
+
+        chain = ApprovalService.chain_if_assignee_acts(
+            chain, document_type, document_id, current_user, db,
+            price_type, discount_percent,
+            above_list_price=marked_up,
+            advance_percent=advance,
+        )
+
+        if chain is not creators_chain and sender is not None:
+            # The assignee's own, longer chain is the one asked for, so the
+            # request is theirs: its approvers are found up their line, and it
+            # is theirs to withdraw. Left in the creator's name, a CEO's order
+            # handed to an Area Manager asked the CEO to sign with nobody in
+            # the CEO's line to find, and fell to a super admin.
+            requester = sender
 
         if not chain:
             # Nobody to ask: everyone the advance names is the raiser or
@@ -943,6 +961,56 @@ class ApprovalService:
             above_list_price,
             advance_percent,
         )
+
+    @staticmethod
+    def chain_if_assignee_acts(
+        chain: list[str],
+        document_type: str,
+        document_id: int,
+        actor: dict | None,
+        db: Session,
+        price_type: str,
+        discount_percent: float,
+        above_list_price: bool = False,
+        advance_percent: float | None = None,
+    ) -> list[str]:
+        """The chain an order must clear when the person working it is only
+        its assignee, never fewer signatures than the creator's.
+
+        The chain is worked out for the order's creator (see _owner_of). That
+        is right while the creator, or somebody above them, is the one acting.
+        But the assignee may work the order too, and they may rank below a
+        creator whose own authority needs nobody - a Founder or CEO's order
+        handed to an Area Manager. Left alone, the Area Manager could change
+        the terms and confirm it on the Founder's authority. So when the
+        person acting has the order only by assignment, the chain is the
+        longer of the creator's and their own.
+
+        The same question is asked when sending an order up and when
+        confirming it (SalesOrderService._assert_discount_signed_off), so the
+        two cannot disagree.
+        """
+
+        if document_type != ApprovalDocument.SALES_ORDER or actor is None:
+            return chain
+
+        from app.models.sales_order import SalesOrder
+        from app.services.sales_order_service import SalesOrderService
+
+        order = db.query(SalesOrder).filter(SalesOrder.id == document_id).first()
+
+        if order is None or not SalesOrderService.acts_as_assignee(order, actor, db):
+            return chain
+
+        person = db.query(User).filter(User.id == UUID(str(actor["user_id"]))).first()
+
+        theirs = ApprovalService.chain_for(
+            price_type, discount_percent, person, db, document_type,
+            above_list_price=above_list_price,
+            advance_percent=advance_percent,
+        )
+
+        return theirs if len(theirs) > len(chain) else chain
 
     @staticmethod
     def _above_requester(chain: list[str], requester, db: Session) -> list[str]:

@@ -212,27 +212,39 @@ FROM users WHERE is_active GROUP BY 1 HAVING count(*) > 1;
 
 (None on the development database.)
 
-**The person an order is assigned to can open it.** An order's assignee is
-stored as a person, in a new nullable column `sales_order.assigned_to_id`
-(added by `sync_schema.py` before the switchover, like any new column - see the
-table-ownership notes at the top if a deploy ever stops there). The assignee
-sees the order in their list and on its page, reads its history and
-attachments, and is told about what happens on it. They cannot change it or
-send it for approval: that stays with its creator and those above. Access
-follows the account, never the name, so sharing or taking somebody's name gives
-nothing. Orders raised before this have no id and stay as they were (creator and
-those above only): the deploy step gives an order its creator's id only where it
-fills in a blank assignee, and a name somebody once typed is not turned into
-access on a guess.
+**The person an order is assigned to can open it, and fill it in while it is a
+draft.** An order's assignee is stored as a person, in a new nullable column
+`sales_order.assigned_to_id` (added by `sync_schema.py` before the switchover,
+like any new column - see the table-ownership notes at the top if a deploy ever
+stops there). The assignee sees the order in their list and on its page at every
+stage, reads its history and attachments, and is told about what happens on it.
+While it is a draft they work it as its creator would: edit it, log on it and
+send it for approval. Once it has been sent for approval, or is past it, it is
+read-only to them (the page leaves its Edit controls off): the creator, and
+those above, still change it, and an edit sends it back to Draft as ever. It is
+never theirs to delete: only its creator, those above the creator and a super
+admin can. Who has to sign is worked out for the person who raised it, and the
+history says who sent it up - but never fewer signatures than the assignee's own
+authority needs, so a Founder's or CEO's order handed to an Area Manager cannot
+be changed and confirmed by the Area Manager alone. They can hand it on only to
+themselves or the people below them. Access follows
+the account, never the name, so sharing or taking somebody's name gives nothing.
+Orders raised before this have no id and stay as they were (creator and those
+above only): the deploy step gives an order its creator's id only where it fills
+in a blank assignee, and a name somebody once typed is not turned into access on
+a guess.
 
 **Three lookup routes are gone and two are narrowed.** `GET /users/by-roles`,
 `GET /users/{id}/role-ids` and `GET /users/names` answered anybody, with or
-without a login, and nothing in the frontend, the microservice folders or the
-scripts calls them, so they were removed. `GET /roles/` now returns only the
+without a login, and nothing in the frontend or the scripts calls them, so they
+were removed. (The only mention left is the fallback in
+`app/utils/user_names.py`, written for a split deployment with a separate auth
+service; this deployment reads names straight from its own users table and
+never reaches it, and in a split one it now silently finds no name.) `GET /roles/` now returns only the
 roles below the caller (the same answer as `GET /rbac/roles`; a super admin
 still sees every role), and `POST /roles/` is the super admin's, as
 `POST /rbac/roles` already was. If something outside this repository called any
-of them, it will now get a 404 or 403.
+of them, it will now get a 404 or a 405.
 
 **Access now follows the account, not the login token.** Every request reads
 the person's permissions and super-admin flag from the database (one extra

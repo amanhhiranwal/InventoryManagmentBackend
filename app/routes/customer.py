@@ -527,6 +527,10 @@ def _order_owner(order: SalesOrder, db: Session) -> tuple[str | None, str | None
         if assignee:
             return str(assignee.id), _full_name(assignee)
 
+        # Somebody who has since left is not replaced by whoever now carries
+        # the same name: the customer falls to the order's creator.
+        return (str(order.creator_id) if order.creator_id else None), order.creator_name
+
     wanted = _clean(order.assigned_to).lower()
     if wanted:
         full = func.lower(func.trim(func.concat(User.first_name, " ", User.last_name)))
