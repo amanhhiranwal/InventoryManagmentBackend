@@ -870,6 +870,128 @@ try:
     created_roles.append(f"Access Test Role {TAG}")
     check("a super admin can", r.status_code == 200, f"{r.status_code} {r.text[:100]}")
 
+    # ============================================================ 9b. names
+    banner("9b. A person cannot take a colleague's name to be found as them")
+
+    # Older orders and every proforma invoice carry the assignee only as a name, and the bell
+    # finds a person by it. Anybody may rename themselves, so a name another active
+    # person holds is refused, whether typed as the full name or as the first name alone.
+    am2_first, am2_last = sql("select first_name, last_name from users where id = :u", u=am2_id)[0]
+    undo.append(("update users set first_name = :f, last_name = :l where id = :u", {"f": am2_first, "l": am2_last, "u": am2_id}))
+
+    def rename(first, last, who="am_north_2"):
+        return api("put", "/profile/", token[who], json={"first_name": first, "last_name": last})
+
+    def names_of(user_id):
+        return tuple(sql("select first_name, last_name from users where id = :u", u=user_id)[0])
+
+    r = rename("Anil", "Kumar")
+    check("taking the full name of an active colleague is refused, saying why", r.status_code == 400 and "already a name on file" in r.text, f"{r.status_code} {r.text[:160]}")
+    r = rename("  anil   KUMAR ", "")
+    check("however it is spaced or cased", r.status_code == 400, f"{r.status_code} {r.text[:120]}")
+    r = rename("Anil Kumar", "Zed")
+    check("and so is typing the colleague's whole name into the first-name box", r.status_code == 400, f"{r.status_code} {r.text[:120]}")
+    for label, first, last in (("a zero-width space", "Ani\u200bl", "Kumar"), ("full-width letters", "Ａｎｉｌ", "Ｋｕｍａｒ"), ("a no-break space", "Anil\u00a0", "Kumar")):
+        r = rename(first, last)
+        check(f"a name that only looks different is refused too ({label})", r.status_code == 400, f"{r.status_code} {r.text[:120]}")
+    check("nothing was changed by the refused tries", names_of(am2_id) == (am2_first, am2_last), str(names_of(am2_id)))
+
+    r = rename(am2_first, am2_last)
+    check("saving the name you already have is not refused (the form posts it back)", r.status_code == 200, f"{r.status_code} {r.text[:120]}")
+    r = rename("Anil", "Mehra")
+    check("sharing only a first name with somebody is not a clash", r.status_code == 200 and names_of(am2_id) == ("Anil", "Mehra"), f"{r.status_code} {r.text[:120]}")
+    r = rename(am2_first, am2_last)
+    check("and the name can be put back", r.status_code == 200 and names_of(am2_id) == (am2_first, am2_last), f"{r.status_code} {r.text[:120]}")
+
+    # Two people taking the same free name in the same instant: one of them gets it.
+    import threading
+
+    south_id = sql("select id from users where email = :e", e=email_for("am_south_1"))[0][0]
+    south_first, south_last = sql("select first_name, last_name from users where id = :u", u=south_id)[0]
+    undo.append(("update users set first_name = :f, last_name = :l where id = :u", {"f": south_first, "l": south_last, "u": south_id}))
+    both_won = []
+
+    for round_no in range(8):
+        wanted = (f"Racer{TAG}{round_no}", "Samename")
+        answers, gate = [], threading.Barrier(2)
+
+        def race(who):
+            gate.wait()
+            answers.append(rename(*wanted, who=who).status_code)
+
+        threads = [threading.Thread(target=race, args=(who,)) for who in ("am_north_2", "am_south_1")]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+
+        if answers.count(200) != 1:
+            both_won.append((round_no, answers))
+
+        rename(am2_first, am2_last, who="am_north_2")
+        rename(south_first, south_last, who="am_south_1")
+
+    check("when two people ask for the same free name at once, exactly one gets it - every time", not both_won, str(both_won))
+    check("and both are put back as they were", names_of(am2_id) == (am2_first, am2_last) and names_of(south_id) == (south_first, south_last))
+
+    # The Users routes are another door to the same name, open to roles that only read users.
+    def new_person(who, first, last, tag):
+        email = f"acc.{TAG.lower()}.{tag}@mailinator.com"
+        undo.append(("delete from users where email = :e", {"e": email}))
+        return api("post", "/users/", token[who], json={
+            "first_name": first, "last_name": last, "email": email, "phone_number": "+91 9812345670",
+            "employee_id": f"ACC-{TAG}-{tag.upper()}", "role_ids": [], "company_ids": [],
+        })
+
+    # Adding a person is its own permission: seeing Accounts is not enough.
+    r = new_person("zh_north", "Zed", "Newcomer", "noperm")
+    check("a Zonal Head, who can read users, cannot add one", r.status_code == 403 and "user.create" in r.text, f"{r.status_code} {r.text[:140]}")
+    r = new_person("am_north_1", "Zed", "Newcomer", "noperm2")
+    check("nor can an Area Manager", r.status_code == 403, f"{r.status_code} {r.text[:140]}")
+    check("and no account was made", not sql("select 1 from users where email like :e", e=f"acc.{TAG.lower()}.noperm%@mailinator.com"))
+
+    # Given that permission, they are still held to the name rule (a super admin is not).
+    zh_role = sql("select role_id from user_roles where user_id = :u limit 1", u=zh_id)[0][0]
+    create_perm = sql("select id from permissions where permission_name = 'user.create'")[0][0]
+    had_it = bool(sql("select 1 from role_permissions where role_id = :r and permission_id = :p", r=zh_role, p=create_perm))
+
+    if not had_it:
+        undo.append(("delete from role_permissions where role_id = :r and permission_id = :p", {"r": zh_role, "p": create_perm}))
+        sql("insert into role_permissions (id, role_id, permission_id, created_at, updated_at) values (cast(:i as uuid), :r, :p, now(), now())",
+            i=str(uuid.uuid4()), r=zh_role, p=create_perm)
+
+    r = new_person("zh_north", "Anil", "Kumar", "clash")
+    check("somebody who may add users but is not a super admin cannot add a second 'Anil Kumar'",
+          r.status_code == 400 and "already a name on file" in r.text, f"{r.status_code} {r.text[:160]}")
+    check("and no account was made", not sql("select 1 from users where email = :e", e=f"acc.{TAG.lower()}.clash@mailinator.com"))
+    r = new_person("zh_north", "Anil", "Verma", "share")
+    check("sharing only a first name is fine there too", r.status_code in (200, 201), f"{r.status_code} {r.text[:160]}")
+    r = new_person("admin", "Anil", "Kumar", "namesake")
+    check("a super admin can set up a namesake when the business has one", r.status_code in (200, 201), f"{r.status_code} {r.text[:160]}")
+
+    # What it protects: an order that carries only a name still tells that person, and nobody who tried to take it.
+    sql("delete from notifications where module = 'sales_order' and entity_id = :i", i=legacy["id"])
+    r = api("post", f"/orders/{legacy['id']}/activities", token["zh_north"], json={"remarks": "Name-only order"})
+    told = {str(row[0]) for row in sql("select distinct user_id from notifications where module = 'sales_order' and entity_id = :i", i=legacy["id"])}
+    check("an order carrying only the name 'Anil Kumar' still tells Anil Kumar, and not the person who tried to be him",
+          r.status_code == 200 and str(am1_id) in told and str(am2_id) not in told, f"{r.status_code} {sorted(told)}")
+
+    # ============================================================ 9c. stock on the desk's order view
+    banner("9c. The desk's order view does not hand the shelf to whoever raised the order")
+
+    def desk_view(who, order_id):
+        r = api("get", f"/fulfilment/orders/{order_id}", token[who])
+        return r.status_code, (r.json().get("data") if r.status_code == 200 else None)
+
+    for who in ("am_north_1", "zh_north", "avp"):
+        code, data = desk_view(who, over["id"])
+        check(f"{who} may open it, and is told there is no stock for them", code == 200 and data["stock_visible"] is False, f"{code} {str(data)[:120]}")
+        check(f"and is sent no stock, no movements - not even the keys ({who})", code == 200 and "stock" not in data and "stock_movements" not in data, str(list((data or {}).keys())))
+        check(f"but still the order itself and its history ({who})", code == 200 and data["order"]["id"] == over["id"] and "activities" in data)
+
+    for who in ("ceo", "founder", "admin"):
+        code, data = desk_view(who, over["id"])
+        check(f"{who} is shown the shelf behind the order", code == 200 and data["stock_visible"] is True and isinstance(data.get("stock"), list) and data["stock"], f"{code} {str(data)[:140]}")
+        check(f"and what it has taken off it ({who})", code == 200 and isinstance(data.get("stock_movements"), list))
+
 finally:
     banner("10. Putting everything back")
 

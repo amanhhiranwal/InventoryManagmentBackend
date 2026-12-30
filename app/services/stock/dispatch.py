@@ -123,6 +123,33 @@ def _order(order_id: int, db: Session, lock: bool = False) -> SalesOrder:
     return order
 
 
+def _order_for(order_id: int, current_user: dict, db: Session, lock: bool = False) -> SalesOrder:
+    """The order, if this person may work on it from a warehouse.
+
+    Whoever holds the dispatch ticks works the orders that have been approved
+    for their warehouse's company - that is the job. An order still a draft,
+    waiting for approval or called off is not yet anything for a warehouse, and
+    its customer and lines are not theirs to read: it is as if it did not exist,
+    unless they could open it as a salesperson anyway (their own team's, or a
+    super admin).
+    """
+
+    order = _order(order_id, db, lock=lock)
+
+    if current_user.get("is_super_admin"):
+        return order
+
+    from app.services.sales_order_service import NOT_FOR_COORDINATOR, SalesOrderService
+
+    if order.status in NOT_FOR_COORDINATOR:
+        try:
+            SalesOrderService.assert_can_view(order, current_user, db)
+        except HTTPException:
+            raise HTTPException(status_code=404, detail="Sales order not found.")
+
+    return order
+
+
 def _reserved_open(line_id: int, db: Session, warehouse_id=None) -> Decimal:
     query = db.query(func.coalesce(func.sum(StockReservation.qty - StockReservation.qty_consumed), 0)).filter(
         StockReservation.so_line_id == line_id, StockReservation.status == RES_ACTIVE,
@@ -186,8 +213,10 @@ def eway_threshold(db: Session) -> Decimal:
 class ReservationService:
 
     @staticmethod
-    def availability(order_id: int, warehouse_id: str | None, current_user: dict, db: Session) -> dict:
-        order = _order(order_id, db)
+    def availability(
+        order_id: int, warehouse_id: str | None, current_user: dict, db: Session, *, gated: bool = True
+    ) -> dict:
+        order = _order_for(order_id, current_user, db) if gated else _order(order_id, db)
         chosen = warehouse_id or order.dispatch_warehouse_id
         if not chosen:
             raise HTTPException(status_code=400, detail="Choose the warehouse this order will ship from.")
@@ -243,7 +272,7 @@ class ReservationService:
         available - both refused, nothing changed.
         """
 
-        order = _order(order_id, db, lock=True)
+        order = _order_for(order_id, current_user, db, lock=True)
         warehouse = CompanyScopeService.assert_warehouse_allowed(current_user, payload.warehouse_id, db)
         if order.dispatch_warehouse_id and order.dispatch_warehouse_id != warehouse.id:
             active = (
@@ -293,6 +322,8 @@ class ReservationService:
     def release(order_id: int, so_line_id: int | None, reason: str, current_user: dict, db: Session) -> dict:
         """Give back what is reserved and not yet on an open dispatch order."""
 
+        # Not held to the order being approved: an order sent back for approval after stock
+        # was reserved still holds that stock, and the clerk must be able to give it back.
         order = _order(order_id, db, lock=True)
         if not order.dispatch_warehouse_id:
             raise HTTPException(status_code=400, detail="Nothing is reserved for this order.")
@@ -301,7 +332,9 @@ class ReservationService:
         if not released:
             raise HTTPException(status_code=400, detail="Nothing can be released: it is all on dispatch orders or already gone.")
         db.commit()
-        return ReservationService.availability(order.id, str(order.dispatch_warehouse_id), current_user, db)
+        return ReservationService.availability(
+            order.id, str(order.dispatch_warehouse_id), current_user, db, gated=False
+        )
 
     @staticmethod
     def release_open(order: SalesOrder, so_line_id: int | None, reason: str, db: Session, include_dispatch: bool = False) -> Decimal:
@@ -457,7 +490,7 @@ class DispatchService:
     @staticmethod
     def create(payload, current_user: dict, db: Session) -> dict:
         _assert_ledger_live(db)
-        order = _order(payload.sales_order_id, db, lock=True)
+        order = _order_for(payload.sales_order_id, current_user, db, lock=True)
         if not order.dispatch_warehouse_id:
             raise HTTPException(status_code=400, detail="Reserve stock for this order first; that fixes the warehouse it ships from.")
         warehouse = CompanyScopeService.assert_warehouse_allowed(current_user, order.dispatch_warehouse_id, db)
@@ -597,6 +630,18 @@ class DispatchService:
             raise HTTPException(status_code=409, detail=f"{do.do_number} has already been dispatched.")
         if do.status != DO_PACKED:
             raise HTTPException(status_code=409, detail="Pick and pack it before dispatching.")
+
+        from app.services.sales_order_service import NOT_FOR_COORDINATOR
+
+        held = _order(do.sales_order_id, db)
+        if held.status in NOT_FOR_COORDINATOR:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{held.order_number or held.id} is {held.status.replace('_', ' ').lower()} "
+                    "at the moment, so its goods cannot leave. They can go once it is approved again."
+                ),
+            )
 
         # The gate pass number is generated at commit when none was typed.
         missing = [label for label, value in (("delivery challan number", do.challan_no),

@@ -463,6 +463,36 @@ def fulfilment_stage_letters() -> None:
     )
 
 
+def stage_letters_and_the_shelf() -> None:
+    banner("4b. The shelf figures in a stage letter go to the desks that work from the shelf, not to the owner")
+
+    world = World()
+    moved = [{"direction": "OUT", "product": "Shelf Probe Panel", "quantity": 2.0, "stock_before": 4721.0, "stock_after": 4719.0}]
+    returned = [{"direction": "IN", "product": "Shelf Probe Panel", "quantity": 2.0, "stock_before": 4719.0, "stock_after": 4721.0}]
+
+    def letter(stage, lines):
+        with tapped() as tap:
+            fulfilment_notice.announce_stage(
+                world.order(stage), world.db, previous="SOMETHING_ELSE", actor_name="Test Actor", stock_moved=lines
+            )
+            return (tap.last_mail() or {}).get("text") or ""
+
+    for stage in (SalesOrderStatus.PROCUREMENT, SalesOrderStatus.READY, SalesOrderStatus.DISPATCHED):
+        check(f"{stage.replace('_', ' ').title()} goes to a desk that works from the shelf: it says what was issued and what is left",
+              "left in stock" in letter(stage, moved) and "4719" in letter(stage, moved))
+
+    for stage in (SalesOrderStatus.ON_HOLD, SalesOrderStatus.CANCELLED):
+        text = letter(stage, returned)
+        check(f"{stage.replace('_', ' ').title()} goes back to whoever raised the order: no shelf figure, however much was returned",
+              "left in stock" not in text and "4721" not in text and "Shelf Probe Panel" not in text, text[:200])
+
+    for stage in (SalesOrderStatus.CONFIRMED, SalesOrderStatus.ADVANCE_ACCEPTED, SalesOrderStatus.DELIVERED, SalesOrderStatus.INSTALLED):
+        check(f"{stage.replace('_', ' ').title()} goes to the coordinator, the owner or accounts: no shelf figure",
+              "left in stock" not in letter(stage, moved))
+
+    check("the letter still goes out and still says where the order is", "Fulfilment" in letter(SalesOrderStatus.CANCELLED, returned))
+
+
 def fulfilment_fallbacks() -> None:
     banner("5. A desk nobody can be written to on still reaches someone who can act")
 
@@ -555,6 +585,7 @@ def main() -> int:
     rejection_goes_to_the_raiser_only()
     approval_fallbacks()
     fulfilment_stage_letters()
+    stage_letters_and_the_shelf()
     fulfilment_fallbacks()
     processing_letter()
 

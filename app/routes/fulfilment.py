@@ -232,16 +232,27 @@ def desk_order(
 
     FulfilmentDeskService.assert_can_view(order, current_user, db)
 
-    return {
-        "success": True,
-        "data": {
-            "order": serialize_sales_order(order),
+    # Opening the order is not the same as being told the shelf: whoever
+    # raised it may open it, and is not sent a number (there is not even a key
+    # for it), exactly as on the sales order page.
+    stock = {"stock_visible": False}
+
+    if FulfilmentDeskService.may_read_stock(current_user, db):
+        stock = {
+            "stock_visible": True,
             "stock": FulfilmentDeskService.stock_for(order, db),
             # What the order actually took off the shelf. The desk queues
             # carry this too, but an order drops out of them the moment it
             # moves on - and "what did we issue against this?" is asked
             # most often afterwards, when the customer queries a delivery.
             "stock_movements": stock_movements_for(order.id),
+        }
+
+    return {
+        "success": True,
+        "data": {
+            "order": serialize_sales_order(order),
+            **stock,
             "can_decide": FulfilmentDeskService.can_decide(order, current_user, db),
             "activities": SalesOrderService.get_activities(
                 order_id, current_user, db, access_checked=True

@@ -20,7 +20,9 @@ documents themselves, not what a page would draw:
     read that fails (said on the page, never drawn as an empty shelf);
   * the approval mail: stock only on the CEO's and the Founder's asks;
   * the download: stock only for the CEO, the Founder and a super admin;
-  * the letters after approval go out without it, as they did.
+  * the letters after approval go out without it, as they did;
+  * the desk's own view of one order: the shelf only for those who may see it and
+    the two desks that work from it (production, logistics).
 
 It runs on a throwaway in-memory database with the inventory read replaced
 by a stand-in, so the office database and Mongo are never touched, nothing
@@ -615,6 +617,49 @@ def the_order_page() -> None:
     check("and the failure is logged", any("Could not read stock" in m for m in tap.errors), str(tap.errors))
 
 
+def the_desk_order_view() -> None:
+    banner("9. The desk's view of one order: the shelf for those who may see it, and the desks that work from it")
+
+    from app.services.fulfilment_desk_service import FulfilmentDeskService
+
+    world = World()
+
+    def may(key: str, **extra) -> bool:
+        return FulfilmentDeskService.may_read_stock(as_user(world, key, **extra), world.db)
+
+    for key in ("ceo", "founder", "admin"):
+        check(f"the {key} may be sent the shelf behind an order", may(key) is True)
+
+    for key in ("am", "zonal", "avp", "coordinator", "accounts"):
+        check(f"the {key} may not - opening the order is not being told the shelf", may(key) is False)
+
+    lie = {"user_id": str(world.id_of("am")), "is_super_admin": True, "roles": ["Production Tech Head", "CEO"]}
+    check("an Area Manager whose token claims super admin and a desk may not", FulfilmentDeskService.may_read_stock(lie, world.db) is False)
+    check("a token with no user may not", FulfilmentDeskService.may_read_stock({}, world.db) is False)
+
+    gone = World(inactive=("production", "logistics", "ceo"))
+    check("a deactivated production, logistics or CEO account may not",
+          not any(FulfilmentDeskService.may_read_stock(as_user(gone, key), gone.db) for key in ("production", "logistics", "ceo")))
+
+    # The desk's tick on Roles & Access as well as its role: untick it and the shelf stops.
+    from unittest.mock import patch
+
+    from app.repositories.rbac_repository import RBACRepository
+
+    def with_ticks(*ticks):
+        return patch.object(RBACRepository, "permission_names_for_user", staticmethod(lambda db, user_id: set(ticks)))
+
+    with with_ticks("production_desk.read", "logistics_desk.read"):
+        check("with its tick on, the production and the logistics desk are sent the shelf",
+              may("production") is True and may("logistics") is True)
+
+    with with_ticks():
+        check("with the tick taken off, neither is", may("production") is False and may("logistics") is False)
+
+    with with_ticks("logistics_desk.read"):
+        check("the other desk's tick does not stand in for it", may("production") is False and may("logistics") is True)
+
+
 def main() -> int:
     who_may_see_stock()
     the_catalogue()
@@ -624,6 +669,7 @@ def main() -> int:
     the_download()
     after_approval_is_unchanged()
     the_order_page()
+    the_desk_order_view()
 
     print()
 

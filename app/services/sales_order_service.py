@@ -5,6 +5,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from app.core.names import name_key
 from app.core.timezone import iso
 from app.core.fulfilment import desk_for, holds_desk
 from app.core.approvals import effective_advance, price_type_for
@@ -764,9 +765,10 @@ def _person_name(user: User) -> str:
 
 
 def _name_key(name) -> str:
-    """A name for comparing: spacing and case ignored."""
+    """A name for comparing, as everywhere else a person is found by name
+    (app.core.names.name_key)."""
 
-    return " ".join(str(name or "").split()).lower()
+    return name_key(name)
 
 
 def _confirmed_onwards(target: str) -> bool:

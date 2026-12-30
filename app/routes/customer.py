@@ -20,6 +20,7 @@ from pymongo import ReturnDocument
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from app.core.names import name_key
 from app.database.dependencies import get_db
 from app.database.mongodb import sync_mongo_db
 from app.core.field_checks import (
@@ -531,12 +532,15 @@ def _order_owner(order: SalesOrder, db: Session) -> tuple[str | None, str | None
         # the same name: the customer falls to the order's creator.
         return (str(order.creator_id) if order.creator_id else None), order.creator_name
 
-    wanted = _clean(order.assigned_to).lower()
+    # An order raised before the id: the name it carries, compared as the bell
+    # and the rename guard compare names. Active people only, oldest account
+    # first, so a leaver is never handed the customer and a namesake cannot
+    # displace the person the order was meant for.
+    wanted = name_key(order.assigned_to)
     if wanted:
-        full = func.lower(func.trim(func.concat(User.first_name, " ", User.last_name)))
-        user = db.query(User).filter(full == wanted).first()
-        if user:
-            return str(user.id), _full_name(user)
+        for user in db.query(User).filter(User.is_active.is_(True)).order_by(User.created_at, User.id).all():
+            if name_key(user.first_name, user.last_name) == wanted:
+                return str(user.id), _full_name(user)
 
     return (str(order.creator_id) if order.creator_id else None), order.creator_name
 

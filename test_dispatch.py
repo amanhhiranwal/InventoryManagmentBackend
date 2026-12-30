@@ -186,6 +186,29 @@ try:
     r = api("get", f"/dispatch/orders/{order_id}/availability", salesperson, params={"warehouse_id": a1["id"]})
     check("without the dispatch permission it is refused", r.status_code == 403, str(r.status_code))
 
+    # An order is nothing to a warehouse until it has been approved: a draft, one waiting
+    # for approval, or one called off is not theirs to read.
+    for stage in ("DRAFT", "PENDING_APPROVAL", "CANCELLED"):
+        session = SessionLocal()
+        # Raised by a salesperson, as a real one is - an order with no creator at all (old, migrated)
+        # is open to everyone by the sales rules.
+        raiser = session.execute(text("select id from users where email = :e"), {"e": email_for("am_north_1")}).scalar()
+        early_id = session.execute(text(
+            "insert into sales_order (customer_name, status, order_number, items, creator_id, created_at, updated_at) "
+            "values (:n, :s, :o, cast(:items as json), :c, now(), now()) returning id"),
+            {"n": f"Dispatch Early {TAG}", "s": stage, "o": f"SO-EARLY-{TAG}-{stage[:3]}", "c": raiser,
+             "items": __import__("json").dumps([{"product": "Panel", "sku": PANEL, "qty": 1, "quantity_case": 1}])}).scalar()
+        session.commit()
+        session.close()
+        order_ids.append(early_id)
+        r = api("get", f"/dispatch/orders/{early_id}/availability", clerk, params={"warehouse_id": a1["id"]})
+        check(f"a warehouse clerk finds no availability for an order that is {stage.replace('_', ' ').lower()} (not found, as if it did not exist)",
+              r.status_code == 404 and f"Dispatch Early {TAG}" not in r.text, f"{r.status_code} {r.text[:120]}")
+        r = api("post", f"/dispatch/orders/{early_id}/reserve", clerk, json={"warehouse_id": a1["id"], "lines": [{"so_line_id": 1, "qty": 1}]})
+        check(f"nor can they reserve against it ({stage.replace('_', ' ').lower()})", r.status_code == 404 and "Sales order not found" in r.text, f"{r.status_code} {r.text[:120]}")
+        r = api("get", f"/dispatch/orders/{early_id}/availability", admin, params={"warehouse_id": a1["id"]})
+        check(f"while a super admin still can ({stage.replace('_', ' ').lower()})", r.status_code == 200, f"{r.status_code} {r.text[:120]}")
+
     print("\nReserving")
     panel_line, cable_line = lines[PANEL]["so_line_id"], lines[CABLE]["so_line_id"]
 
@@ -248,6 +271,13 @@ try:
     r = api("post", f"/dispatch/{first['id']}/commit", manager)
     check("above the limit it needs an e-way bill", r.status_code == 400 and "e-way bill" in r.text, r.text[:160])
     api("put", f"/dispatch/{first['id']}/documents", clerk, json={"eway_bill_no": "331000123456", "eway_valid_until": "2026-12-31"})
+
+    # An order sent back for approval after stock was reserved and packed: the goods wait.
+    sql("update sales_order set status = 'DRAFT' where id = :i", i=order_id)
+    r = api("post", f"/dispatch/{first['id']}/commit", manager)
+    check("goods do not leave under an order whose approval has been withdrawn", r.status_code == 409 and "approved again" in r.text, f"{r.status_code} {r.text[:160]}")
+    check("and nothing was taken off the shelf by trying", dispatch_rows(first["id"]) == 0)
+    sql("update sales_order set status = 'PROCUREMENT' where id = :i", i=order_id)
     results = []
 
     def commit_it():
@@ -304,9 +334,13 @@ try:
     check("and puts the picked serials back on the shelf", scalar(
         "select count(*) from stock_serial where company_id=:c and status='IN_STOCK'", c=a) == 2)
     check("the reservation stays for the order", balance(a, a1["id"], PANEL) == (2.0, 2.0))
+    # Sent back for approval after the stock was reserved: the clerk can still give it back, and is answered.
+    sql("update sales_order set status = 'DRAFT' where id = :i", i=order_id)
     r = api("post", f"/dispatch/orders/{order_id}/release", clerk, json={"reason": "Order on hold"})
-    check("releasing gives the stock back to available", r.status_code == 200 and balance(a, a1["id"], PANEL) == (2.0, 0.0)
+    check("releasing gives the stock back to available, even for an order sent back for approval",
+          r.status_code == 200 and balance(a, a1["id"], PANEL) == (2.0, 0.0)
           and balance(a, a1["id"], CABLE) == (7.0, 0.0), r.text[:160])
+    sql("update sales_order set status = 'PROCUREMENT' where id = :i", i=order_id)
 
     print("\nScope and books")
     listed = api("get", "/dispatch/", manager).json()

@@ -246,6 +246,49 @@ still sees every role), and `POST /roles/` is the super admin's, as
 `POST /rbac/roles` already was. If something outside this repository called any
 of them, it will now get a 404 or a 405.
 
+**Older leaks are closed.**
+
+- *Names.* Older orders and every proforma invoice find a person by name (the bell,
+  the customer's owner), so taking a colleague's name used to hand over their
+  notifications and customers. A name is now refused when it equals another
+  person's full name (somebody who has left counts: an older record may still name
+  them), or when a colleague's whole name is typed into the first-name box.
+  Two people sharing only a first name is fine. It is asked on `PUT /profile/`, and
+  - for anyone who is not a super admin - when creating or editing a user, in the
+  bulk upload (said in the preview, and again when applied) and when switching
+  somebody back on. A super admin can still set up a real namesake. Saving the name
+  you already have is never refused, so the two accounts on live called "Super
+  Admin" can still change their phone; the profile page now shows the reason.
+  The guard, the bell and the customer's owner compare names one way
+  (`app/core/names.py`: Unicode-folded, case-folded, invisible characters and spacing
+  removed), so a spelling trick that passes the guard does not then match in the bell.
+  Other lookups by name (the lead and customer imports, the proforma invoice's free-text
+  Assigned To) are older and unchanged. The check and the write run under one database
+  lock, so two people cannot take the same free name at once (a bulk-upload preview does
+  not take it). There is no unique
+  index on names: it would also stop a super admin's namesake, and live already holds
+  two accounts called "Super Admin".
+- *Adding a user.* `POST /users/` needs `user.create` itself. The permission map
+  used to read `user.read` as `user.create`, so any role that could see Accounts
+  could add people, although the Add User button is only offered to a super admin.
+  Roles that merely read users can no longer. (The same "create includes read"
+  shape remains for workflows, product types and category groups.)
+- *Stock.* `GET /fulfilment/orders/{id}` no longer sends the shelf figures
+  (`stock`, `stock_movements`) to whoever raised the order: they are sent to the
+  CEO, the Founder, a super admin and holders of the Production or Logistics desk
+  role while that desk's tick (`production_desk.read`, `logistics_desk.read`) is on;
+  everybody else gets `stock_visible: false` and no stock keys. The stage letter
+  that goes back to an order's owner (on hold, cancelled, delivered...) no longer
+  carries "left in stock" lines - only the letters to the Production and Logistics
+  desks do. A warehouse clerk holding `dispatch.read` gets "not found" for an
+  order that is still a draft, waiting for approval or cancelled (availability,
+  reserve, create dispatch); approved orders are unchanged. A clerk can still release
+  stock reserved for an order that has since been sent back for approval, and a
+  dispatch order cannot be committed - goods cannot leave - while its order is a
+  draft, waiting for approval or cancelled. Not changed: any clerk with the dispatch
+  ticks can open an approved order of any company, and a reopened order keeps its
+  reservations and open dispatch orders until somebody releases or cancels them.
+
 **Access now follows the account, not the login token.** Every request reads
 the person's permissions and super-admin flag from the database (one extra
 query), so a tick taken off a role - or a super admin made ordinary - stops

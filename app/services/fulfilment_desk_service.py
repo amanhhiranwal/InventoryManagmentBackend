@@ -14,6 +14,7 @@ in here.
 
 import logging
 from datetime import date, datetime
+from uuid import UUID
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
@@ -26,6 +27,7 @@ from app.core.fulfilment import (
     DESKS,
     DISPATCH_DOCUMENTS,
     LOGISTICS,
+    PRODUCTION,
     desk_for,
     holds_desk,
 )
@@ -404,6 +406,46 @@ class FulfilmentDeskService:
     # ------------------------------------------------------------------
     # Stock
     # ------------------------------------------------------------------
+    @staticmethod
+    def may_read_stock(current_user: dict, db: Session) -> bool:
+        """Whether this person may be sent the shelf figures behind an order.
+
+        The CEO, the Founder and a super admin (user_sees_stock - the rule the
+        sales order page and its PDF follow), and the two desks that work from
+        the shelf - production names a serial for every unit and logistics sends
+        them out - while their desk tick (production_desk.read, logistics_desk.read)
+        is on. Somebody who can only open the order because they raised it
+        - an Area Manager, a Zonal Head, an AVP - is not, as on the order page;
+        left out, the desk's order view told them what the shelf holds anyway.
+        """
+
+        from app.services.stock_visibility_service import user_sees_stock
+
+        if user_sees_stock(current_user, db):
+            return True
+
+        try:
+            user_id = UUID(str(current_user.get("user_id")))
+        except ValueError:
+            # Not an id at all, so not anybody's account.
+            return False
+
+        user = db.query(User).filter(User.id == user_id).first()
+
+        if user is None or not user.is_active:
+            return False
+
+        # The desk's role and its tick on Roles & Access, as the desk's own
+        # queue asks for both: a role whose tick has been taken off is not
+        # sent the shelf by this route either.
+        from app.repositories.rbac_repository import RBACRepository
+
+        granted = RBACRepository.permission_names_for_user(db, user.id)
+
+        return (holds_desk(user, PRODUCTION) and "production_desk.read" in granted) or (
+            holds_desk(user, LOGISTICS) and "logistics_desk.read" in granted
+        )
+
     @staticmethod
     def stock_for(order: SalesOrder, db: Session) -> list[dict]:
         """What the order asks for against what is actually on the shelf.
