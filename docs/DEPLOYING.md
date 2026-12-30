@@ -139,14 +139,57 @@ each order's own advance, who an order waiting for approval is with now; an
 order whose steps change is written to the approver it is now with, and one
 whose every required step is already signed is approved and released. It runs
 once (a marker setting stops a later deploy from doing it again after somebody
-has changed the lists on Masters). To see what it would do first, on the
-database it will run against, change nothing and send nothing:
-
-```bash
-docker exec -w /app backend_app python apply_release_setup.py --preview-pending
-```
+has changed the lists on Masters). To see what it would do first, change
+nothing and send nothing, see "Looking before you deploy" just below.
 
 If any order fails the step fails, is not marked done, and says which.
+
+### Looking before you deploy
+
+The two dry runs, `--preview-pending` and `--preview-unassigned`, exist only in
+the new code. **Never run `apply_release_setup.py` on the live container before
+the deploy** (`saas_backend` is still the old code: it does not know the flags,
+ignores them, and runs its release steps for real).
+
+*The quick look - works on the live database today, changes nothing.* On the
+server, as the postgres user:
+
+```bash
+sudo -u postgres psql -d <database name>   # POSTGRES_DB in /var/www/saas/backend/.env
+```
+
+```sql
+-- orders waiting for approval: the ones the "Pending orders" step will re-route
+SELECT count(*) FROM sales_approval WHERE document_type = 'SALES_ORDER' AND status = 'PENDING';
+-- orders with nobody assigned: the ones the "Unassigned orders" step will give to their creator
+SELECT count(*) FILTER (WHERE coalesce(trim(creator_name), '') <> '') AS will_be_given,
+       count(*) FILTER (WHERE coalesce(trim(creator_name), '') = '')  AS left_as_they_are
+FROM sales_order WHERE coalesce(trim(assigned_to), '') = '';
+```
+
+*The exact dry run - from the new code, without touching the live container.* This
+builds the new image on the side and runs the script in a throwaway container
+with the live container's own settings (it mirrors how the pipeline runs
+`sync_schema.py`):
+
+```bash
+cd /var/www/saas/backend
+git fetch origin vikas                       # fetch only: the working folder is not changed
+rm -rf /tmp/crm-new && mkdir /tmp/crm-new && git archive origin/vikas | tar -x -C /tmp/crm-new
+docker build -t crm-preview /tmp/crm-new
+( umask 077; docker inspect saas_backend --format '{{range .Config.Env}}{{println .}}{{end}}' > /tmp/crm.env )   # holds the live passwords: only you can read it
+NET=$(docker inspect saas_backend --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}')
+docker run --rm --env-file /tmp/crm.env --network "$NET" --add-host host.docker.internal:host-gateway \
+  crm-preview python apply_release_setup.py --preview-pending
+docker run --rm --env-file /tmp/crm.env --network "$NET" --add-host host.docker.internal:host-gateway \
+  crm-preview python apply_release_setup.py --preview-unassigned
+rm -f /tmp/crm.env; rm -rf /tmp/crm-new; docker rmi crm-preview
+```
+
+Both print what they would do and end with "Nothing was changed" (the first
+sends no mail). Neither has been run against the live server from here - they
+were run against the development database - so read the first lines of output
+before relying on them, and stop if anything looks unfamiliar.
 
 **Assigned To.** The order form now starts on the person signed in and offers
 only them and the people below them; it is required, and the server refuses a
@@ -154,12 +197,8 @@ name outside that list. Orders raised before this have the old free-text value,
 often empty ("Unassigned" on every list). The "Unassigned orders" step gives
 each of those to the person who raised it, once (a marker setting), and never
 over a name somebody typed. An order whose raiser is not recorded is left as it
-is. Nothing to run by hand; it reports how many it gave. To see first, on the
-live database, changing nothing:
-
-```bash
-docker exec -w /app backend_app python apply_release_setup.py --preview-unassigned
-```
+is. Nothing to run by hand; it reports how many it gave. To see first, see
+"Looking before you deploy" above.
 
 Assigned To is stored as a name, and other parts of the app find the person
 behind it by that name. So the server refuses to assign an order to somebody
@@ -171,10 +210,29 @@ SELECT lower(trim(coalesce(first_name,'') || ' ' || coalesce(last_name,''))) AS 
 FROM users WHERE is_active GROUP BY 1 HAVING count(*) > 1;
 ```
 
-(None on the development database.) Someone assigned an order who did not
-create it cannot open it: orders are visible by their creator. That is how it
-already worked for the free-text field; say so to the team, or ask for the
-assignee to be given access.
+(None on the development database.)
+
+**The person an order is assigned to can open it.** An order's assignee is
+stored as a person, in a new nullable column `sales_order.assigned_to_id`
+(added by `sync_schema.py` before the switchover, like any new column - see the
+table-ownership notes at the top if a deploy ever stops there). The assignee
+sees the order in their list and on its page, reads its history and
+attachments, and is told about what happens on it. They cannot change it or
+send it for approval: that stays with its creator and those above. Access
+follows the account, never the name, so sharing or taking somebody's name gives
+nothing. Orders raised before this have no id and stay as they were (creator and
+those above only): the deploy step gives an order its creator's id only where it
+fills in a blank assignee, and a name somebody once typed is not turned into
+access on a guess.
+
+**Three lookup routes are gone and two are narrowed.** `GET /users/by-roles`,
+`GET /users/{id}/role-ids` and `GET /users/names` answered anybody, with or
+without a login, and nothing in the frontend, the microservice folders or the
+scripts calls them, so they were removed. `GET /roles/` now returns only the
+roles below the caller (the same answer as `GET /rbac/roles`; a super admin
+still sees every role), and `POST /roles/` is the super admin's, as
+`POST /rbac/roles` already was. If something outside this repository called any
+of them, it will now get a 404 or 403.
 
 **Access now follows the account, not the login token.** Every request reads
 the person's permissions and super-admin flag from the database (one extra
@@ -431,3 +489,6 @@ If you would rather not have it, the buttons disappear by removing the
   (AVP then CEO) and the order's history says who sent it.
 - Open an order as the CEO, change a quantity: the In Stock column and the
   Download button are still there afterwards.
+- As a Zonal Head, assign a new order to one of their Area Managers: that Area
+  Manager finds it in their list, opens it and reads its history, and is refused
+  if they try to edit it. The Area Manager's colleague cannot open it.

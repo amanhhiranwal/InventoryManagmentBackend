@@ -1,6 +1,6 @@
 """Who may do what on a sales order - checked against the running API.
 
-Seven rules, each tried by the people they apply to and the ones they do not:
+Nine rules, each tried by the people they apply to and the ones they do not:
 
   1. Assigned To: every order is assigned to somebody - the person raising it
      unless they choose someone below them. Required, and refused for anyone
@@ -19,6 +19,11 @@ Seven rules, each tried by the people they apply to and the ones they do not:
      order stays with them until at least the calculated amount is entered.
   7. The Masters permission (Sales Order Approval) is the super admin's to give.
      Nobody else can pass it on, whatever they hold.
+  8. The person an order is assigned to can open it (page, list, history) - found
+     by their account, never by a name - but cannot change it or send it up.
+  9. The user and role lookups are not open: nothing is returned without a
+     login, the role list is only the roles below the caller, and creating a role
+     is the super admin's.
 
 Run seed_sales_team.py and seed_fulfilment_roles.py first. Everything it creates
 is removed again, and every permission it changes is put back as found.
@@ -41,6 +46,8 @@ import json
 import os
 import sys
 import uuid
+
+import requests
 from datetime import datetime, timedelta, timezone
 
 from seed_sales_team import (
@@ -94,6 +101,7 @@ token: dict[str, str] = {}
 created_orders: list[int] = []
 created_invoices: list[int] = []
 created_quotations: list[int] = []
+created_roles: list[str] = []
 #: How many roles held the Masters permission before this ran - it is put back
 #: to exactly that, not to "nobody".
 granted_before = None
@@ -595,8 +603,121 @@ try:
     r = api("get", "/approvals/rules", token["admin"])
     check("a super admin always can, with or without the tick", r.status_code == 200, f"{r.status_code}")
 
+    # ======================================================= 8. the assigned person
+    banner("8. The person an order is assigned to can open it - by their account, not their name")
+
+    am1_id = sql("select id from users where email = :e", e=email_for("am_north_1"))[0][0]
+    am2_id = sql("select id from users where email = :e", e=email_for("am_north_2"))[0][0]
+    zh_id = sql("select id from users where email = :e", e=email_for("zh_north"))[0][0]
+
+    r = api("post", "/orders", token["zh_north"], json=order_body("Handed Down", assigned=NAME["am_north_1"]))
+    assert r.status_code == 200, r.text[:200]
+    handed = r.json()["data"]
+    created_orders.append(handed["id"])
+    check("the order records who it is assigned to as a person, not only a name", handed.get("assigned_to_id") == str(am1_id), str(handed.get("assigned_to_id")))
+
+    def opens(who, order_id=handed["id"]):
+        return api("get", f"/orders/{order_id}", token[who]).status_code
+
+    def listed_for(who, label="Handed Down"):
+        r = api("get", "/orders", token[who], params={"search": f"{label} {TAG}"})
+        return {row["id"] for row in rows(r)} if r.status_code == 200 else set()
+
+    check("the Area Manager it is assigned to opens it", opens("am_north_1") == 200, str(opens("am_north_1")))
+    check("and finds it in their list", handed["id"] in listed_for("am_north_1"))
+    check("and reads its history", api("get", f"/orders/{handed['id']}/activities", token["am_north_1"]).status_code == 200)
+    check("the other Area Manager under the same Zonal Head cannot open it", opens("am_north_2") == 403 and handed["id"] not in listed_for("am_north_2"), str(opens("am_north_2")))
+    check("nor can the other zone", opens("am_south_1") == 403 and opens("zh_south") == 403)
+    check("the Zonal Head who raised it still can", opens("zh_north") == 200 and handed["id"] in listed_for("zh_north"))
+
+    def page_says_can_edit(who):
+        return (api("get", f"/orders/{handed['id']}", token[who]).json().get("data") or {}).get("can_edit")
+
+    check("the page is told the assignee may not edit it, so it can leave its Edit controls off", page_says_can_edit("am_north_1") is False, str(page_says_can_edit("am_north_1")))
+    check("and that the Zonal Head who raised it, and a super admin, may", page_says_can_edit("zh_north") is True and page_says_can_edit("admin") is True)
+
+    r = api("put", f"/orders/{handed['id']}", token["am_north_1"], json={"technical_notes": "Assignee tries to edit"})
+    check("the assignee cannot change it", r.status_code == 403, f"{r.status_code} {r.text[:120]}")
+    r = send_up(handed, "am_north_1")
+    check("nor send it for approval", r.status_code == 403 and "created this order" in r.text, f"{r.status_code} {r.text[:120]}")
+
+    # Told about it by who they are. Logging an activity is what rings the bell.
+    sql("delete from notifications where module = 'sales_order' and entity_id = :i", i=handed["id"])  # this test's own order: start the count again
+    r = api("post", f"/orders/{handed['id']}/activities", token["zh_north"], json={"remarks": "Zonal Head's note"})
+    told = {str(row[0]) for row in sql("select distinct user_id from notifications where module = 'sales_order' and entity_id = :i", i=handed["id"])}
+    check("the assignee is notified of what happens on it", str(am1_id) in told and r.status_code == 200, f"{r.status_code} {sorted(told)}")
+    check("the Area Manager it was not assigned to is not", str(am2_id) not in told)
+
+    # Moving it.
+    r = api("put", f"/orders/{handed['id']}", token["zh_north"], json={"assigned_to": NAME["am_north_2"]})
+    check("reassigned, the order records the new person", r.status_code == 200 and r.json()["data"]["assigned_to_id"] == str(am2_id), f"{r.status_code} {r.text[:120]}")
+    check("and the answer to that edit still carries the flag, as the page replaces what it shows with it", r.json()["data"].get("can_edit") is True)
+    check("the first assignee loses it and the second gains it", opens("am_north_1") == 403 and opens("am_north_2") == 200 and handed["id"] in listed_for("am_north_2"))
+
+    # A name is not a person: take the second assignee's name and see what it buys.
+    first, last = sql("select first_name, last_name from users where id = :u", u=am1_id)[0]
+    undo.append(("update users set first_name = :f, last_name = :l where id = :u", {"f": first, "l": last, "u": am1_id}))
+    sql("update users set first_name = 'Deepa', last_name = 'Iyer' where id = :u", u=am1_id)
+    check("somebody who renames themselves to the assignee's name still cannot open it", opens("am_north_1") == 403 and handed["id"] not in listed_for("am_north_1"))
+    sql("delete from notifications where module = 'sales_order' and entity_id = :i", i=handed["id"])
+    r = api("post", f"/orders/{handed['id']}/activities", token["zh_north"], json={"remarks": "Another note"})
+    told = {str(row[0]) for row in sql("select distinct user_id from notifications where module = 'sales_order' and entity_id = :i", i=handed["id"])}
+    check("nor is told about it - the person it is assigned to is", r.status_code == 200 and str(am1_id) not in told and str(am2_id) in told, f"{r.status_code} {sorted(told)}")
+    api("put", f"/orders/{handed['id']}", token["zh_north"], json={"assigned_to": NAME["zh_north"]})  # move it off that name, so the name is chosen afresh
+    r = api("put", f"/orders/{handed['id']}", token["zh_north"], json={"assigned_to": "Deepa Iyer"})
+    check("and a name two active people now share cannot be assigned to", r.status_code == 400 and "More than one person" in r.text, f"{r.status_code} {r.text[:120]}")
+    sql("update users set first_name = :f, last_name = :l where id = :u", f=first, l=last, u=am1_id)
+    undo.pop()
+
+    # ============================================================ 9. the lookups
+    banner("9. The user and role lookups are not open")
+
+    some = str(uuid.uuid4())
+    for label, path in (("users by role", f"/users/by-roles?role_ids={some}"),
+                        ("a user's roles", f"/users/{some}/role-ids"),
+                        ("user names", f"/users/names?user_ids={some}")):
+        anonymous = requests.get(f"{BASE}{path}")
+        check(f"{label}: nothing for somebody not signed in", anonymous.status_code != 200 and "user_ids" not in anonymous.text and "role_ids" not in anonymous.text and '"names"' not in anonymous.text,
+              f"{anonymous.status_code} {anonymous.text[:80]}")
+        signed_in = api("get", path, owner)
+        check(f"{label}: and nothing for an Area Manager", signed_in.status_code != 200, f"{signed_in.status_code} {signed_in.text[:80]}")
+
+    anonymous = requests.get(f"{BASE}/roles/")
+    check("the role list needs a login", anonymous.status_code in (401, 403), str(anonymous.status_code))
+
+    def role_names(who):
+        r = api("get", "/roles/", token[who])
+        return r.status_code, {row["role_name"] for row in rows(r)} if r.status_code == 200 else set()
+
+    code, names = role_names("am_north_1")
+    check("an Area Manager is not handed every role and its id", code == 200 and not ({"CEO", "Founder", "AVP", "Zonal Head", "Super Admin"} & names), f"{code} {sorted(names)}")
+    code, names = role_names("zh_north")
+    check("a Zonal Head sees the roles below theirs, and only those",
+          code == 200 and "Area Manager" in names and not ({"CEO", "Founder", "AVP", "Zonal Head", "Super Admin"} & names), f"{code} {sorted(names)}")
+    code, names = role_names("admin")
+    check("a super admin sees them all", code == 200 and {"CEO", "Founder", "Area Manager"} <= names, f"{code} {sorted(names)}")
+
+    # Holding role.read directly used to be enough, through an alias, to create roles.
+    read_perm = sql("select id from permissions where permission_name = 'role.read'")
+    am_role = role_id
+    if read_perm and not sql("select 1 from role_permissions where role_id = :r and permission_id = :p", r=am_role, p=read_perm[0][0]):
+        undo.append(("delete from role_permissions where role_id = :r and permission_id = :p", {"r": am_role, "p": read_perm[0][0]}))
+        sql("insert into role_permissions (id, role_id, permission_id, created_at, updated_at) values (cast(:i as uuid), :r, :p, now(), now())", i=str(uuid.uuid4()), r=am_role, p=read_perm[0][0])
+    else:
+        print("  NOTE  the Area Manager role already holds role.read (or it does not exist) - the alias check below runs as it stands")
+
+    for who in ("am_north_1", "zh_north"):
+        r = api("post", "/roles/", token[who], json={"role_name": f"Access Test Role {TAG}", "description": "must not be created"})
+        if r.status_code == 200:
+            created_roles.append(f"Access Test Role {TAG}")
+        check(f"{who} cannot create a role, even holding role.read", r.status_code == 403, f"{r.status_code} {r.text[:100]}")
+
+    r = api("post", "/roles/", admin, json={"role_name": f"Access Test Role {TAG}", "description": "created by the access test"})
+    created_roles.append(f"Access Test Role {TAG}")
+    check("a super admin can", r.status_code == 200, f"{r.status_code} {r.text[:100]}")
+
 finally:
-    banner("8. Putting everything back")
+    banner("10. Putting everything back")
 
     try:
         from sqlalchemy import text
@@ -626,6 +747,9 @@ finally:
             run("delete from notifications where module = 'proforma_invoice' and entity_id = any(:ids)", ids=created_invoices)
             run("delete from sales_proforma_invoice_activity where proforma_invoice_id = any(:ids)", ids=created_invoices)
             run("delete from sales_proforma_invoice where id = any(:ids)", ids=created_invoices)
+
+        if created_roles:
+            run("delete from roles where role_name = any(:names)", names=created_roles)
 
         if created_quotations:
             run("delete from notifications where module = 'quotation' and entity_id = any(:ids)", ids=created_quotations)

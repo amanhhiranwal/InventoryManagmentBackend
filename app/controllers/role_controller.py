@@ -15,13 +15,3 @@ class RoleController:
             "success": True,
             "data": role,
         }
-
-    @staticmethod
-    def list(db):
-
-        roles = RoleService.list(db)
-
-        return {
-            "success": True,
-            "data": roles,
-        }

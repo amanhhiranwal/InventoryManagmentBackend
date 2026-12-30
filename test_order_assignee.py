@@ -16,6 +16,9 @@ touched):
     or spaces, and refused for anyone outside the list;
   * a name that two active people share is refused for somebody else (the
     rest of the app finds a person by name, so it would point at the wrong one);
+  * the person an order is assigned to can open it - found by their account,
+    never by a name, so renaming yourself or sharing a name gives nothing - in
+    the list and on the page alike, but cannot change it or send it up;
   * whose order it is: editing an order and sending it for approval ask one
     question, and differ only in that a desk holding the order may edit it
     but may not send it up;
@@ -38,7 +41,13 @@ from fastapi import HTTPException
 import apply_release_setup as release
 from app.models.app_setting import AppSetting
 from app.models.sales_order import SalesOrder
+from types import SimpleNamespace
+
+from app.controllers.sales_order_controller import SalesOrderController
+from app.models.company import Company
 from app.models.user import User
+from app.routes.customer import _order_owner
+from app.services.notification_service import NotificationService
 from app.services.sales_order_service import SalesOrderService
 from test_email_recipients import World
 
@@ -83,8 +92,10 @@ def names_for(world: World, key: str) -> list[str]:
 
 
 def refusal(world: World, key: str, name):
+    """The name the order would be assigned to, or (status, text) of the refusal."""
+
     try:
-        return SalesOrderService.resolve_assignee(name, actor(world, key), world.db)
+        return SalesOrderService.resolve_assignee(name, actor(world, key), world.db)["name"]
     except HTTPException as failure:
         return failure.status_code, str(failure.detail)
 
@@ -262,6 +273,8 @@ def one_question_about_whose_order_it_is() -> None:
         send_result = outcome(SalesOrderService.assert_can_send_for_approval, mine, key)
         check(f"{key}: edit {edit_result}, send {send_result}", edit_result == expect_edit and send_result == expect_send,
               f"expected edit {expect_edit}, send {expect_send}")
+        check(f"{key}: the page's yes/no for editing is the server's answer",
+              SalesOrderService.may_edit(mine, reader(key), world.db) == (edit_result == "allowed"))
 
     # Somebody beside the creator, and somebody below them.
     peer = World()
@@ -292,6 +305,128 @@ def one_question_about_whose_order_it_is() -> None:
           and outcome(SalesOrderService.assert_can_send_for_approval, nobody, "avp") == "allowed")
 
 
+def the_assigned_person() -> None:
+    banner("5. The person an order is assigned to can open it - by their account, not their name")
+
+    world = World()
+    twin = User(first_name="Amit", last_name="Verma", email="amit.twin@example.test", password="x", employee_id="EMP-twin2",
+                is_active=True, is_super_admin=False, reports_to_id=world.users["founder"].id)
+    world.db.add(twin)
+    world.db.commit()
+    world.db.refresh(twin)
+
+    def reader(user_id, **extra):
+        return {"user_id": _IdText(str(user_id)), "is_super_admin": False, **extra}
+
+    def order(creator, *, assigned_to_id=None, assigned_to=None, company_id=None, status="DRAFT", number="SO-AS"):
+        row = SalesOrder(order_number=number, customer_name="Probe", status=status, items=[],
+                         creator_id=world.users[creator].id, assigned_to=assigned_to,
+                         assigned_to_id=assigned_to_id, company_id=company_id)
+        world.db.add(row)
+        world.db.commit()
+        world.db.refresh(row)
+        return row
+
+    def may(check_fn, row, user_id):
+        try:
+            check_fn(row, reader(user_id), world.db)
+            return True
+        except HTTPException as refused:
+            return refused.status_code
+
+    am, zonal, avp = world.id_of("am"), world.id_of("zonal"), world.id_of("avp")
+    given = order("zonal", assigned_to_id=am, assigned_to="Amit Verma", number="SO-AS-1")
+    other = order("zonal", assigned_to_id=world.id_of("avp"), assigned_to="Meera Rao", number="SO-AS-2")
+    unassigned = order("zonal", number="SO-AS-3")
+
+    check("the Zonal Head's order, assigned to the Area Manager, opens for the Area Manager",
+          may(SalesOrderService.assert_can_view, given, am) is True)
+    check("but they cannot change it", may(SalesOrderService.assert_can_edit, given, am) == 403)
+    check("or send it up", may(SalesOrderService.assert_can_send_for_approval, given, am) == 403)
+    check("an order assigned to somebody else does not open for them", may(SalesOrderService.assert_can_view, other, am) == 403)
+    check("nor one assigned to nobody", may(SalesOrderService.assert_can_view, unassigned, am) == 403)
+    check("the creator still opens it", may(SalesOrderService.assert_can_view, given, zonal) is True)
+    check("so does somebody above the creator", may(SalesOrderService.assert_can_view, given, avp) is True)
+    check("a desk with no business with a draft does not",
+          may(SalesOrderService.assert_can_view, given, world.id_of("production")) == 403)
+
+    # What the page is told, so it can leave its Edit controls off for a reader.
+    def page_can_edit(user_id):
+        return SalesOrderController.get_by_id(given.id, world.db, reader(user_id))["data"]["can_edit"]
+
+    check("the page tells the assignee they may not edit it", page_can_edit(am) is False)
+    check("and the creator, and somebody above them, that they may", page_can_edit(zonal) is True and page_can_edit(avp) is True)
+
+    # A name is not a person.
+    legacy = order("zonal", assigned_to="Amit Verma", number="SO-AS-4")
+    check("an order that only carries the name (raised before the id) does not open for that person",
+          may(SalesOrderService.assert_can_view, legacy, am) == 403)
+    check("nor does an order assigned to the Area Manager open for somebody with the same name",
+          may(SalesOrderService.assert_can_view, given, twin.id) == 403)
+
+    accounts = world.users["accounts"]
+    first, last = accounts.first_name, accounts.last_name
+    accounts.first_name, accounts.last_name = "Amit", "Verma"
+    world.db.commit()
+    check("or for somebody who renames themselves to it",
+          may(SalesOrderService.assert_can_view, given, world.id_of("accounts")) == 403)
+    accounts.first_name, accounts.last_name = first, last
+    world.db.commit()
+
+    # The list, summaries and exports all ask one function.
+    def listed(user_id):
+        return {o.order_number for o in SalesOrderService.visible_query(reader(user_id), world.db).all()}
+
+    check("the Area Manager's list has the order assigned to them, and not the others",
+          {"SO-AS-1"} <= listed(am) and not ({"SO-AS-2", "SO-AS-3", "SO-AS-4"} & listed(am)), str(sorted(listed(am))))
+    check("the namesake's list has none of them", not ({"SO-AS-1", "SO-AS-2", "SO-AS-3", "SO-AS-4"} & listed(twin.id)), str(sorted(listed(twin.id))))
+    check("the creator's list still has all of them", {"SO-AS-1", "SO-AS-2", "SO-AS-3", "SO-AS-4"} <= listed(zonal))
+
+    given.assigned_to_id = world.id_of("avp")
+    world.db.commit()
+    check("reassigned, the first person loses it and the new one gains it",
+          may(SalesOrderService.assert_can_view, given, am) == 403 and may(SalesOrderService.assert_can_view, given, avp) is True)
+    given.assigned_to_id = am
+    world.db.commit()
+
+    # Like any record assigned to somebody, whichever company it is filed under:
+    # the sales lists already let through what is "assigned to" the caller.
+    company = Company(company_name="Probe Co", company_code="PRB", email="probe.co@example.test", phone_number="9000000000",
+                      address_line_1="1 Test Road", city="Noida", state="UP", country="India", postal_code="201301")
+    world.db.add(company)
+    world.db.commit()
+    world.db.refresh(company)
+    in_company = order("zonal", assigned_to_id=am, assigned_to="Amit Verma", company_id=company.id, number="SO-AS-5")
+
+    check("an order of a company the assignee does not work for opens for them, in the page and in the list",
+          may(SalesOrderService.assert_can_view, in_company, am) is True and "SO-AS-5" in listed(am))
+    check("but not for somebody else outside that company, who is not assigned it",
+          may(SalesOrderService.assert_can_view, in_company, twin.id) == 403 and "SO-AS-5" not in listed(twin.id))
+
+    # Who is told, and who owns the customer: the person, not a name.
+    told = NotificationService._recipients(world.db, SimpleNamespace(assigned_to="Amit Verma", assigned_to_id=am, creator_id=zonal))
+    check("an order with an assignee id tells that person, the creator and the super admin - not a namesake",
+          am in told and zonal in told and world.id_of("admin") in told and twin.id not in told and world.id_of("accounts") not in told,
+          str(world.keys_of(told)))
+    legacy_told = NotificationService._recipients(world.db, SimpleNamespace(assigned_to="Amit Verma", assigned_to_id=None, creator_id=zonal))
+    check("one raised before the id is still found by its name, as it always was", am in legacy_told and twin.id in legacy_told)
+
+    check("the customer's owner is the assigned person even when somebody else has the same name",
+          _order_owner(given, world.db)[0] == str(am), str(_order_owner(given, world.db)))
+    renamed = order("zonal", assigned_to_id=am, assigned_to="Zoya Khan", number="SO-AS-7")
+    check("it follows the account, not the name the order carries (the name here is somebody else's)",
+          _order_owner(renamed, world.db)[0] == str(am), str(_order_owner(renamed, world.db)))
+    nameless = order("zonal", assigned_to_id=None, assigned_to=None, number="SO-AS-6")
+    check("with nobody assigned it is the creator", _order_owner(nameless, world.db)[0] == str(zonal))
+
+    # With the namesake out of the way the name is unambiguous again.
+    twin.is_active = False
+    world.db.commit()
+    person = SalesOrderService.resolve_assignee("  amit VERMA", actor(world, "zonal"), world.db)
+    check("choosing somebody returns their id with their name (the order stores both)",
+          person["id"] == str(am) and person["name"] == "Amit Verma" and person["is_me"] is False, str(person))
+
+
 def the_release_step() -> None:
     banner("5. The deploy step is registered, and its dry run looks without changing")
 
@@ -302,12 +437,13 @@ def the_release_step() -> None:
 
     world = World()
 
-    def row(number, assigned, creator):
-        order = SalesOrder(order_number=number, customer_name="Probe", status="CONFIRMED", assigned_to=assigned, creator_name=creator, items=[])
+    def row(number, assigned, creator, creator_key=None):
+        order = SalesOrder(order_number=number, customer_name="Probe", status="CONFIRMED", assigned_to=assigned, creator_name=creator,
+                           creator_id=world.users[creator_key].id if creator_key else None, items=[])
         world.db.add(order)
         return order
 
-    empty, spaces, chosen, no_creator = row("SO-P1", None, "Amit Verma"), row("SO-P2", "  ", "Zoya Khan"), row("SO-P3", "Meera Rao", "Amit Verma"), row("SO-P4", "", None)
+    empty, spaces, chosen, no_creator = row("SO-P1", None, "Amit Verma", "am"), row("SO-P2", "  ", "Zoya Khan", "zonal"), row("SO-P3", "Meera Rao", "Amit Verma", "am"), row("SO-P4", "", None)
     world.db.commit()
 
     out = io.StringIO()
@@ -330,6 +466,11 @@ def the_release_step() -> None:
     world.db.refresh(empty)
     world.db.refresh(spaces)
     check("the real step then does what the dry run said", "2 order(s)" in first and empty.assigned_to == "Amit Verma" and spaces.assigned_to == "Zoya Khan", first)
+    world.db.refresh(chosen)
+    check("and gives each the creator as a person too, so notifications follow the account",
+          empty.assigned_to_id == world.users["am"].id and spaces.assigned_to_id == world.users["zonal"].id,
+          f"{empty.assigned_to_id} {spaces.assigned_to_id}")
+    check("a name somebody typed is not turned into an id", chosen.assigned_to_id is None and no_creator.assigned_to_id is None)
 
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -343,6 +484,7 @@ def main() -> int:
     names_two_people_share()
     one_question_about_whose_order_it_is()
     orders_raised_with_nobody_assigned()
+    the_assigned_person()
     the_release_step()
 
     print()

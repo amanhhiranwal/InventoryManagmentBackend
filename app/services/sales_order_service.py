@@ -1053,7 +1053,9 @@ class SalesOrderService:
             )
         else:
             query = SalesOrderRepository.visible_query(
-                db, get_visible_creator_user_ids(current_user, db)
+                db,
+                get_visible_creator_user_ids(current_user, db),
+                current_user.get("user_id"),
             )
 
         from app.services.company_scope_service import CompanyScopeService
@@ -1176,7 +1178,10 @@ class SalesOrderService:
         waiting on, and the founder got it in their pending list and a
         permission error when they clicked it.
 
-        Reading is not editing: this grants no more than opening it.
+        Reading is not editing: this grants no more than opening it. That
+        includes the person the order is assigned to: somebody above them put
+        it in their hands, so they can open it, though only its creator and
+        those above can change it.
         """
 
         from app.services.approval_service import ApprovalService
@@ -1194,7 +1199,41 @@ class SalesOrderService:
         ):
             return
 
+        if SalesOrderService._assigned_to(order, current_user, db):
+            return
+
         SalesOrderService.assert_can_edit(order, current_user, db)
+
+    @staticmethod
+    def may_edit(order: SalesOrder, current_user: dict, db: Session) -> bool:
+        """Whether this person may change the order, as a yes or no for the
+        page to draw its Edit controls from.
+
+        It is the answer assert_can_edit gives - the one the server enforces on
+        every change - so the page and the server cannot disagree. Only that
+        refusal is read as "no"; anything else going wrong is still an error.
+        """
+
+        try:
+            SalesOrderService.assert_can_edit(order, current_user, db)
+        except HTTPException:
+            return False
+
+        return True
+
+    @staticmethod
+    def _assigned_to(order: SalesOrder, current_user: dict, db: Session) -> bool:
+        """Whether this person is the one the order is assigned to - by their
+        account, not by a name.
+
+        Like a lead, an opportunity or a proposal assigned to somebody, it is
+        theirs whichever company it is filed under: the company limit on the
+        sales lists (CompanyScopeService.narrow_sales) already lets through
+        what is "raised by or assigned to" the person asking, and this is the
+        same rule for one order, so the list and the page cannot disagree.
+        """
+
+        return order.assigned_to_id is not None and str(order.assigned_to_id) == str(current_user.get("user_id"))
 
     @staticmethod
     def _in_reach(order: SalesOrder, current_user: dict, db: Session) -> bool:
@@ -1372,13 +1411,14 @@ class SalesOrderService:
         # raising the order - the same default the screen starts on. Sent
         # blank, or naming somebody they may not assign to, it is refused.
         if request.assigned_to is None:
-            mine = next(
-                (p["name"] for p in SalesOrderService.assignees(current_user, db) if p["is_me"]),
-                creator_name,
+            assignee = next(
+                (p for p in SalesOrderService.assignees(current_user, db) if p["is_me"]),
+                {"id": str(current_user.get("user_id")), "name": creator_name},
             )
-            request.assigned_to = mine
         else:
-            request.assigned_to = SalesOrderService.resolve_assignee(request.assigned_to, current_user, db)
+            assignee = SalesOrderService.resolve_assignee(request.assigned_to, current_user, db)
+
+        request.assigned_to = assignee["name"]
 
         from app.services.company_scope_service import CompanyScopeService
 
@@ -1403,6 +1443,7 @@ class SalesOrderService:
             po_number=request.po_number,
             po_date=request.po_date,
             assigned_to=request.assigned_to,
+            assigned_to_id=_to_uuid(assignee["id"]),
             sales_executive=request.sales_executive,
             customer_information=request.customer_information,
             billing_address=request.billing_address,
@@ -1525,9 +1566,9 @@ class SalesOrderService:
         return sorted(people, key=lambda p: (not p["is_me"], p["name"].lower()))
 
     @staticmethod
-    def resolve_assignee(name, current_user: dict, db: Session) -> str:
-        """The name an order is assigned to, as that person is recorded, or
-        a 400 saying why not.
+    def resolve_assignee(name, current_user: dict, db: Session) -> dict:
+        """The person an order is assigned to - ``{"id", "name", "is_me"}``, the
+        name as that person is recorded - or a 400 saying why not.
 
         Required: a blank is refused, not defaulted - who it is assigned to
         is chosen. It has to be a person this one may assign to (see
@@ -1570,7 +1611,7 @@ class SalesOrderService:
                         ),
                     )
 
-            return person["name"]
+            return person
 
         raise HTTPException(
             status_code=400,
@@ -1596,12 +1637,14 @@ class SalesOrderService:
         # asked again: an order raised before this was a free-text field, and
         # what it carries stays. A blank that is sent is always refused.
         posted_assignee = getattr(request, "assigned_to", None)
+        new_assignee = None
 
         if posted_assignee is not None:
             posted = _name_key(posted_assignee)
 
             if not posted or posted != _name_key(order.assigned_to):
-                request.assigned_to = SalesOrderService.resolve_assignee(posted_assignee, current_user, db)
+                new_assignee = SalesOrderService.resolve_assignee(posted_assignee, current_user, db)
+                request.assigned_to = new_assignee["name"]
 
         check_order_details(
             getattr(request, "customer_information", None),
@@ -1647,6 +1690,9 @@ class SalesOrderService:
             value = getattr(request, field, None)
             if value is not None:
                 setattr(order, field, value)
+
+        if new_assignee is not None:
+            order.assigned_to_id = _to_uuid(new_assignee["id"])
 
         # An order is approved as it stood. Whoever signed, signed for that
         # customer, those terms and those lines, so a change to any of it -
@@ -2249,6 +2295,7 @@ def serialize_sales_order(order: SalesOrder) -> dict:
         "po_number": order.po_number,
         "po_date": iso(order.po_date) if order.po_date else None,
         "assigned_to": order.assigned_to,
+        "assigned_to_id": str(order.assigned_to_id) if order.assigned_to_id else None,
         "sales_executive": order.sales_executive,
         "customer_information": order.customer_information,
         "billing_address": order.billing_address,

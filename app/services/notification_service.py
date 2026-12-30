@@ -142,10 +142,14 @@ class NotificationService:
             if user_id:
                 recipients.add(user_id)
 
-        # Sales orders and invoices store the assignee as a display name.
+        # Sales orders and invoices once stored the assignee only as a display
+        # name, and invoices still do. A record that carries the assignee's id
+        # has been dealt with above - matching its name as well would tell a
+        # namesake, or anyone whose first name it happens to be.
         assignee_name = (getattr(record, "assigned_to", None) or "").strip().lower()
+        has_assignee_id = _to_uuid(getattr(record, "assigned_to_id", None)) is not None
 
-        if assignee_name:
+        if assignee_name and not has_assignee_id:
             for user in db.query(User).filter(User.is_active.is_(True)).all():
                 if _full_name(user).lower() == assignee_name or (
                     user.first_name or ""

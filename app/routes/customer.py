@@ -519,6 +519,14 @@ def _order_owner(order: SalesOrder, db: Session) -> tuple[str | None, str | None
 
     from app.models.user import User
 
+    # The assignee as a person, where the order has one. Only an order raised
+    # before that is matched by the name it carries.
+    if order.assigned_to_id is not None:
+        assignee = db.query(User).filter(User.id == order.assigned_to_id, User.is_active.is_(True)).first()
+
+        if assignee:
+            return str(assignee.id), _full_name(assignee)
+
     wanted = _clean(order.assigned_to).lower()
     if wanted:
         full = func.lower(func.trim(func.concat(User.first_name, " ", User.last_name)))

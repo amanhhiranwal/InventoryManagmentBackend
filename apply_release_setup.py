@@ -356,6 +356,11 @@ def unassigned_orders(db) -> str:
 
     for order in blank:
         order.assigned_to = order.creator_name.strip()
+        # As a person too, so notifications and the customer's owner follow the
+        # account. The creator already sees the order: nothing is widened. A
+        # name somebody once typed on an older order is not turned into an id -
+        # that would give access on a guess.
+        order.assigned_to_id = order.creator_id
 
     db.add(AppSetting(key=UNASSIGNED_MARKER, value="1"))
     db.commit()

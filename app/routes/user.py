@@ -1,6 +1,4 @@
-from typing import List
-
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy.orm import Session
 
 from app.controllers.user_controller import UserController
@@ -186,44 +184,3 @@ def update_user(
     current_user=Depends(require_permission("user.update")),
 ):
     return UserController.update(user_id, request, db, current_user)
-
-
-@router.get("/by-roles", tags=["Microservice Internal"])
-def get_users_by_roles(
-    role_ids: List[str] = Query(...),
-    db: Session = Depends(get_db)
-):
-    from uuid import UUID
-
-    from app.models.user_role import UserRole
-    role_uuids = [UUID(rid) for rid in role_ids]
-    user_roles = db.query(UserRole.user_id).filter(UserRole.role_id.in_(role_uuids)).all()
-    user_ids = [str(ur.user_id) for ur in user_roles]
-    return {"success": True, "user_ids": user_ids}
-
-
-@router.get("/{user_id}/role-ids", tags=["Microservice Internal"])
-def get_user_role_ids(
-    user_id: str,
-    db: Session = Depends(get_db)
-):
-    from app.repositories.rbac_repository import RBACRepository
-    user = RBACRepository.get_user(db, user_id)
-    if not user:
-        return {"success": False, "role_ids": []}
-    role_ids = [str(r.id) for r in user.roles]
-    return {"success": True, "role_ids": role_ids}
-
-
-@router.get("/names", tags=["Microservice Internal"])
-def get_user_names(
-    user_ids: List[str] = Query(...),
-    db: Session = Depends(get_db)
-):
-    from uuid import UUID
-
-    from app.models.user import User
-    user_uuids = [UUID(uid) for uid in user_ids]
-    users = db.query(User).filter(User.id.in_(user_uuids)).all()
-    names = {str(u.id): f"{u.first_name} {u.last_name}" for u in users}
-    return {"success": True, "names": names}
