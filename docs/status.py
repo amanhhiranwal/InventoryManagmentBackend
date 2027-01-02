@@ -1,15 +1,14 @@
 """Build the status document the team reads.
 
 One document covering the whole system: what it does, who does what, the
-journey a deal takes, the rules that keep it honest, every status, the
-data model, how the tax is worked out, the catalogue, the proforma
-invoice, what is tested and where the work stands.
+journey a deal takes, how the business buys what it sells, the rules that
+keep it honest, every status, the data model, how the tax is worked out,
+the catalogue and the warehouse, the documents and emails, what is tested
+and where the work stands.
 
-The first version was written once by hand and then had to be rewritten by
-hand every time a figure moved, which is why it was four days out of date
-within a week. It is a script now: the suite names and their check counts
-are listed in one place, the headline total is summed from them rather
-than typed, and rebuilding takes one command.
+It is a script so that a figure cannot drift from the rows under it: the
+suites and their check counts are listed in one place and every total is
+summed from them, never typed. Rebuilding takes one command.
 
     python3 docs/status.py              # writes docs/Synergy-CRM-Status.pdf
     python3 docs/status.py --html       # stops at the HTML, for a quick look
@@ -22,294 +21,760 @@ machine and it honours the same CSS the screen does.
 import shutil
 import subprocess
 import sys
-from datetime import date
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-PRETTY_DATE = "6 October 2026"
-PREVIOUS_DATE = "5 October 2026"
+PRETTY_DATE = "2 January 2027"
+PREVIOUS_DATE = "26 October 2026"
 
-FRONTEND_SHA = "a0ba248"
-BACKEND_SHA = "89173fb"
+FRONTEND_SHA = "0033110"
+BACKEND_SHA = "501877e"
 
-#: suite -> (title, file, what it proves, checks). The total is summed,
-#: never typed, so the headline figure cannot drift from the rows under it.
-SUITES = [
+# ---------------------------------------------------------------------------
+# Tests. Every figure below is the count a suite printed on its last run.
+# ---------------------------------------------------------------------------
+
+#: The live suites: a real server, the office database, mail held back by
+#: the guarded server. (title, file, what it proves, checks, last run)
+LIVE_SUITES = [
     (
-        "One deal, end to end",
-        "test_role_journeys.py",
-        "The whole journey in order, with every role doing its own part and "
-        "being refused everybody else's. Twelve sections, from signing in to "
-        "deleting. This is the suite that matches the manual script.",
-        140,
+        "One deal, role by role, with and without an advance",
+        "test_role_full_journey.py",
+        "A lead carried to a completed order for an Area Manager, a Zonal Head, "
+        "an AVP and the CEO, each with an advance and with none, every field "
+        "filled in; then three more after the approver lists are changed on "
+        "Masters and changed back. Mail is read from the log at each step.",
+        688, "30 Dec",
+    ),
+    (
+        "Access rules",
+        "test_access_rules.py",
+        "Who may do what, asked of the server and not of the screen: the "
+        "assigned person, a reader, a namesake, the closed lookups, the Users "
+        "routes, stock on the desk view, the dispatch clerk and the approval "
+        "tick that only a super admin hands out.",
+        269, "30 Dec",
+    ),
+    (
+        "The approval chain, live",
+        "test_approval_chain.py",
+        "Orders at several advances and from every raiser go to exactly the "
+        "right people in the right order; a proposal needs nobody; a rejected "
+        "or edited order goes round again.",
+        267, "30 Dec",
+    ),
+    (
+        "The approval matrix",
+        "test_approval_matrix.py",
+        "The rule as a table: every role, every case. The chain, that whoever "
+        "it waits on can open the order, and that an order needing nobody "
+        "really does confirm.",
+        214, "30 Dec",
     ),
     (
         "Whole flow and visibility",
         "test_full_sales_flow.py",
-        "The same chain of documents, but after every single step it checks "
-        "who can see it: the Zonal Head yes, the other Zonal Head no, the "
-        "Area Manager next door no, the AVP and CEO yes.",
-        103,
+        "Lead to completed order, and after every single step who can see it: "
+        "the Zonal Head yes, the other Zonal Head no, the Area Manager next "
+        "door no, the AVP, CEO and Founder yes.",
+        103, "30 Dec",
     ),
     (
-        "The discount chain",
-        "test_approval_chain.py",
-        "Quotations at 10%, 18% and 25% each go to exactly the right "
-        "people in the right order. The price list follows the customer "
-        "type however the form is filled in; every proposal ends at the "
-        "CEO; the deepest cut on a line decides the band; and a proposal "
-        "cannot be emailed before it is signed.",
-        79,
+        "Order journey",
+        "test_order_journey.py",
+        "An order through every desk in turn, each refused anything but its "
+        "own step.",
+        89, "30 Dec",
     ),
     (
-        "The two desks",
+        "The desks",
         "test_fulfilment_desks.py",
-        "A desk sees only its own queue and is refused the other; a "
-        "salesperson is refused every stage the desks own; an approval moves "
-        "the order exactly one step; a rejection with no reason is refused.",
-        48,
+        "A desk sees only its own queue; a salesperson is refused every stage "
+        "the desks own; an approval moves the order one step; a rejection "
+        "with no reason is refused; stock reaches only the desks allowed it.",
+        70, "30 Dec",
+    ),
+    (
+        "Edit and send again",
+        "test_order_edit_resend.py",
+        "Changing an order while its approval is live sends it back to Draft, "
+        "and it can be sent up again; what does not count as a change.",
+        69, "30 Dec",
+    ),
+    (
+        "Dispatch orders",
+        "test_dispatch.py",
+        "Reserve, pick, pack and dispatch from the warehouse clerk's side; "
+        "draft and waiting orders are not found; release still works; goods "
+        "cannot leave under a withdrawn approval.",
+        62, "30 Dec",
     ),
     (
         "Lead to customer, and the tax on it",
         "test_lead_to_customer.py",
-        "One deal walked from lead to invoice on the catalogue we actually "
-        "sell, then the invoice read as a customer reads it: the HSN against "
-        "each line, the tax grouped under both codes, CGST and SGST inside "
-        "the state and IGST out of it, the terms it is payable on, and who "
-        "may see it. Then the shape checks the API applies to a typed "
-        "field, which a browser check is not a substitute for.",
-        58,
+        "One deal walked from lead to invoice, then the invoice read as a "
+        "customer reads it: HSN per line, CGST and SGST inside the state, "
+        "IGST out of it.",
+        58, "30 Dec",
+    ),
+    (
+        "Procurement access",
+        "test_procurement_access.py",
+        "Who sees and does what on requisitions, purchase orders and vendors.",
+        48, "30 Dec",
+    ),
+    (
+        "Warehouse access",
+        "test_warehouse_access.py",
+        "A person sees and posts only in the warehouses they are given.",
+        49, "30 Dec",
+    ),
+    (
+        "Form checks",
+        "test_form_checks.py",
+        "What each order form refuses, and says why.",
+        29, "30 Dec",
     ),
     (
         "After the proforma invoice",
         "test_fulfilment_after_pi.py",
-        "Money recorded on the invoice reaches the order — but does not "
-        "move the order by itself, because verifying it is the accounts "
-        "desk's call.",
-        33,
+        "Money recorded on the invoice reaches the order but does not move it "
+        "by itself: verifying it is the accounts desk's call.",
+        25, "30 Dec",
+    ),
+    (
+        "Stock Out",
+        "test_stock_out.py",
+        "Every unit issued to an order appears on Stock Out as it was recorded.",
+        25, "30 Dec",
+    ),
+    (
+        "Product stock",
+        "test_product_stock.py",
+        "The shelf figure per product and warehouse.",
+        23, "30 Dec",
+    ),
+    (
+        "The coordinator's pending view",
+        "test_coordinator_pending_view.py",
+        "The coordinator reads an order waiting for approval and cannot change it.",
+        19, "30 Dec",
+    ),
+]
+
+#: In-memory suites: a throwaway database, a mailer replaced by a stub, SMTP
+#: made to fail if touched, so nothing can leave the machine.
+MEMORY_SUITES = [
+    (
+        "Who signs, by advance",
+        "test_advance_approval_chain.py",
+        "The rule in every combination of raiser and advance; the lists "
+        "followed, refused when bad and read back; every field that reopens "
+        "an approval; the approval tick and the sidebar gate.",
+        372, "30 Dec",
+    ),
+    (
+        "Assigned To",
+        "test_order_assignee.py",
+        "The assigned person opens at every stage and edits only while the "
+        "order is a draft; never deletes or cancels; a leaver or a namesake "
+        "gives nothing; the chain is never shorter than their own authority.",
+        156, "30 Dec",
+    ),
+    (
+        "Who is written to",
+        "test_email_recipients.py",
+        "Every approval and fulfilment mail, stage by stage, goes only to the "
+        "person whose turn it is; the no-address cases; names compared "
+        "unicode-proof.",
+        135, "30 Dec",
+    ),
+    (
+        "Who may see stock",
+        "test_stock_visibility.py",
+        "The catalogue per role, the order PDF, the approval asks, the "
+        "download per role and the letters after approval.",
+        189, "30 Dec",
+    ),
+    (
+        "Coordinator advance",
+        "test_accept_advance.py",
+        "0 is accepted at 0% terms; above 0% the calculated amount must be "
+        "entered; less is refused.",
+        35, "30 Dec",
+    ),
+    (
+        "Permissions read live",
+        "test_permissions_live.py",
+        "A tick taken off a role, or a super admin made ordinary, stops at "
+        "the next request; a token that names nobody is refused.",
+        34, "30 Dec",
+    ),
+    (
+        "Order cover and approval figures",
+        "test_order_cover_and_approval_figures.py",
+        "The SO-00712 numbers: the form total, the saved order and the "
+        "approval agree; warranty priced from its master only.",
+        34, "30 Dec",
+    ),
+    (
+        "Approve from the email",
+        "test_decide_by_link.py",
+        "The first ask carries Approve and Reject; one click decides with no "
+        "sign-in; the link is spent afterwards; an altered one is refused.",
+        6, "30 Dec",
+    ),
+]
+
+#: Suites that were run on 30 December and fail for reasons older than the
+#: work in this issue. (title, file, passed, failed, what the failure is)
+OLDER_FAILURES = [
+    (
+        "Picker catalogue",
+        "test_picker_catalogue.py",
+        46, 2,
+        "Two checks: that the office database's Zonal Head has no company on their profile (they have one), and "
+        "that reading leads alone is not enough to see the catalogue.",
+    ),
+    (
+        "Inventory role access",
+        "test_inventory_role_access.py",
+        9, 2,
+        "Two checks that a test Inventory user with a company set is listed that company's products; none are listed.",
     ),
     (
         "Hierarchy and company scope",
         "test_hierarchy_and_company_scope.py",
-        "Builds a throwaway team five levels deep and checks a record "
-        "follows the reporting line. Files one product under two companies "
-        "and checks each side sees only its own.",
-        30,
-    ),
-    (
-        "Catalogue and the shelf",
-        "test_stock_movements.py",
-        "Only the warehouse may correct a count or delete a product; stock "
-        "leaves on dispatch and not before; a cancelled dispatch puts it "
-        "back.",
-        26,
+        32, 1,
+        "One check that the reporting chart lists only the six sales roles; the office database now holds more roles.",
     ),
 ]
 
-TOTAL = sum(checks for *_, checks in SUITES)
+#: Suites from earlier issues that were not re-run for this one. The figure
+#: is the last one recorded, and the date it was recorded on.
+EARLIER_SUITES = [
+    ("Searching and paging", "test_list_paging.py", 37, "22 Oct"),
+    ("A lead saved as a draft", "test_lead_draft.py", 9, "21 Oct"),
+    ("One deal, role by role (older journey)", "test_role_journeys.py", None, "15 Oct"),
+    ("First sign-in", "test_first_login.py", None, "14 Oct"),
+    ("Attachments", "test_attachments.py", None, "9 Oct"),
+    ("Catalogue, shelf and bulk upload", "test_stock_movements.py, test_inventory_bulk.py, test_inventory_grouping.py", None, "17 Oct"),
+]
 
+#: The stock and procurement suites written in November and December. Their
+#: counts are the ones recorded when each was built; they were not re-run
+#: for this issue.
+BUILT_SUITES = [
+    ("Stock ledger", "test_stock_ledger.py", 46, "23 Nov"),
+    ("Goods receipt and quality check", "test_grn.py", 57, "23 Nov"),
+    ("Ledger switch", "test_ledger_live.py", 10, "23 Nov"),
+    ("Adjustments and returns", "test_adjustments_returns.py", 21, "23 Nov"),
+    ("Transfers and counts", "test_transfers_counts.py", 44, "23 Nov"),
+    ("New purchase order form", "test_direct_purchase_order.py", 28, "30 Nov"),
+    ("Pre-requisition flow", "test_pre_requisition.py", None, "Dec"),
+    ("Purchase order flow", "test_procurement_flow.py", None, "Dec"),
+]
+
+LIVE_TOTAL = sum(s[3] for s in LIVE_SUITES) + sum(p for _, _, p, _, _ in OLDER_FAILURES)
+MEMORY_TOTAL = sum(s[3] for s in MEMORY_SUITES)
+TOTAL = LIVE_TOTAL + MEMORY_TOTAL
+FAILED = sum(f for _, _, _, f, _ in OLDER_FAILURES)
+SUITE_COUNT = len(LIVE_SUITES) + len(MEMORY_SUITES) + len(OLDER_FAILURES)
+
+# ---------------------------------------------------------------------------
+# Who does what
+# ---------------------------------------------------------------------------
+
+#: (role, tag, where they work, what is theirs to do)
 ROLES = [
     (
         "Super Admin", "everything",
-        "Dashboard, Sales, Users, Inventory, Customers, Accounts, "
-        "Procurement, Reports, Masters, Workflows",
-        "Sets the company up: users, roles, permissions, the product "
-        "catalogue, the discount bands, the bank details. Can stand in for "
-        "anybody at any stage.",
+        "Everything, including Masters, Roles &amp; Access and the company switcher for every company.",
+        "Sets the company up: users, roles, permissions, the catalogue, every master, the approver lists, the "
+        "reporting chart, the bank details. Stands outside the sales line, so their own orders need nobody, and "
+        "can stand in for anybody at any desk. The only one who can hand out Roles &amp; Access ticks, "
+        "including the one that opens Sales Order Approval.",
+    ),
+    (
+        "Founder", "sales floor",
+        "Dashboard, Sales, Customers, Users, Inventory, Reports, Pre-Requisitions.",
+        "Top of the sales chart. Signs an order that carries no advance, and the largest purchases. "
+        "Their own orders need nobody. Sees the shelf figure beside what an order asks for.",
     ),
     (
         "CEO", "sales floor",
-        "Dashboard, Sales, Users, Inventory, Customers, Reports",
-        "Sees every region's deals. Approves discounts between 15% and 20%, "
-        "and sets the dealer price. Cannot push an order through the desks.",
+        "Dashboard, Sales, Customers, Users, Inventory, Reports, Pre-Requisitions.",
+        "Sees every region's deals. Second signature on an order that carries an advance. Sees the shelf "
+        "figure beside what an order asks for.",
     ),
     (
         "AVP", "sales floor",
-        "Dashboard, Sales, Users, Inventory, Customers, Reports",
-        "First signature on any discount, up to 15%. Sees every Zonal Head "
-        "below them.",
+        "Dashboard, Sales, Customers, Users, Inventory, Reports, Pre-Requisitions.",
+        "First signature on an order that carries an advance, from their own region. Can import a sheet of enquiries.",
     ),
     (
         "Zonal Head", "sales floor",
-        "Dashboard, Sales, Users, Inventory, Customers, Reports",
-        "Sees their own Area Managers' work and nobody else's zone. Can "
-        "apply a discount but has no power to approve one.",
+        "Dashboard, Sales, Customers, Users, Inventory, Reports, Pre-Requisitions.",
+        "Sees their own Area Managers' work and nobody else's zone. Raises orders and can hand a draft "
+        "to somebody below them to fill in. Has no signing power.",
     ),
     (
         "Area Manager", "sales floor",
-        "Dashboard, Sales, Users, Inventory, Customers, Reports",
-        "Does the selling: customers, leads, opportunities, proposals, sales "
-        "orders, proforma invoices. Signs off the installation. Cannot "
-        "approve their own discount or close their own order.",
+        "Dashboard, Sales, Customers, Users, Inventory, Reports, Pre-Requisitions.",
+        "Does the selling: customers, leads, opportunities, proposals, sales orders and the proforma "
+        "invoice raised from them. Signs off the installation. Cannot sign an order or close their own.",
+    ),
+    (
+        "Business Coordinator", "desk",
+        "Sales Orders — the advance check and Process Order are on the order itself. Reads every approved order, and orders waiting for approval, without changing them.",
+        "Takes an approved order first: records the advance received against the payment terms, accepts it "
+        "or holds the order with a reason, and is the only role that can Process Order on to Accounts.",
     ),
     (
         "Accounts", "desk",
-        "Accounts Desk — and nothing else",
-        "Two jobs at two points: confirm the advance arrived (order becomes "
-        "Payment Verified), and confirm the balance and close the order "
-        "(Completed).",
+        "Accounts Desk, Payment Approvals.",
+        "Confirms the advance against the proforma invoice (Payment Verified), entering the date it was "
+        "received, and later the balance (Completed). Also approves each purchase-order payment.",
+    ),
+    (
+        "Production Tech Head", "desk",
+        "Production desk.",
+        "Confirms the stock and starts production, names the serial number of every unit going out "
+        "(each is checked against stock), and marks the order ready.",
+    ),
+    (
+        "Logistics", "desk",
+        "Logistics desk.",
+        "Uploads the invoice copy, insurance copy and docket slip, marks the order Dispatched, then "
+        "Out For Delivery with the vehicle and driver, then Delivered.",
     ),
     (
         "Inventory", "desk",
-        "Inventory, Procurement Desk",
-        "Keeps the catalogue and the shelf. Takes an order through "
-        "Procurement, Ready, Dispatched and Delivered. Only this role may "
-        "correct a stock count.",
+        "Inventory, Stock, Stock In, Stock Out for the warehouses they are given.",
+        "Keeps the catalogue, the serials and the shelf, and loads sheets of products. The store side of "
+        "buying: receives goods, passes them through quality check, approves issues to departments.",
+    ),
+    (
+        "Procurement and Procurement Head", "desk",
+        "Pre-Requisitions, Purchase Requisition, Purchase Order, Vendors.",
+        "Work approved requests: allocate stock, raise the purchase requisition, record vendor quotations, "
+        "raise purchase orders and keep the vendor master.",
+    ),
+    (
+        "Finance and Director", "desk",
+        "Whatever their ticks give them.",
+        "Roles the purchase approval matrix can name as a step. Empty until somebody is given one; "
+        "whoever holds it decides that step.",
+    ),
+    (
+        "Employee and the other departments", "all",
+        "Pre-Requisitions, and what Roles &amp; Access gives them.",
+        "Anybody can ask for something to be bought. Their manager confirms the need. Everything else is "
+        "opened by a tick.",
     ),
 ]
 
+# ---------------------------------------------------------------------------
+# The journey of a deal
+# ---------------------------------------------------------------------------
+
+#: (title, who, what, what it leaves behind)
 JOURNEY = [
-    ("Add the customer", "Area Manager",
-     "Company name, the person to talk to, their state and the customer "
-     "type. The enquiry is attached at the same time as a lead.",
-     "a customer record, and a lead at <b>New</b>."),
-    ("Chase the lead", "Area Manager",
-     "Log the call and move it on: <b>Contacted</b> once you have spoken to "
-     "them, <b>Qualified</b> once you believe it is a real budget. "
-     "<b>Lost</b>, with a reason.",
-     "lead at <b>Qualified</b>. Every change is written into its own "
-     "history, with who and when."),
-    ("Turn it into an opportunity", "Area Manager",
-     "Only qualified leads are offered, so nobody can open a deal on an "
-     "enquiry that was never checked. Every field already filled on the "
-     "lead is carried across.",
-     "lead becomes <b>Converted</b> and is finished with. Opportunity opens "
-     "at <b>Qualification</b>."),
-    ("Raise the proposal", "Area Manager",
-     "Products come from the one shared catalogue, so the rate, the unit, "
-     "the HSN, freight, installation, GST, ORC and the payment terms are "
-     "all on the same form.",
-     "proposal at <b>Draft</b>, with a number like <span class='mono'>"
-     "QT-3250</span>."),
-    ("Send the discount up, if there is one", "Area Manager",
-     "The system works out the chain from the discount itself and emails "
-     "the person whose turn it is - then the next, as each one signs - so "
-     "it cannot stall quietly in one inbox. An undiscounted price skips "
-     "this entirely.",
-     "proposal at <b>Pending Approval</b>, and a request waiting on the "
-     "first role in the chain."),
-    ("The signatures, in order", "AVP, then CEO, then Founder",
-     "Each approval moves the request exactly one step. Nobody can jump the "
-     "queue — the CEO cannot sign before the AVP has. A rejection "
-     "anywhere ends it and hands the document back.",
-     "the request is <b>Approved</b> and the proposal is released to be "
-     "sent."),
-    ("Send it to the client", "Area Manager",
-     "The proposal goes out as a PDF on the company's letterhead. When the "
-     "client agrees, mark it <b>Accepted</b>.",
-     "proposal <b>Sent</b>, then <b>Accepted</b>."),
-    ("Convert it to a sales order", "Area Manager",
-     "One button on the proposal. Everything is carried over — "
-     "including the split it was accepted on — and the proposal number "
-     "stays on the order, so the two are always tied together.",
-     "order at <b>Draft</b>, like <span class='mono'>SO-00244</span>. "
-     "Approve it and it becomes <b>Confirmed</b>, and from that moment the "
-     "salesperson can no longer push it."),
-    ("Raise the proforma invoice and record the advance", "Area Manager",
-     "The invoice asks the client for the advance. When the money is "
-     "recorded on it, the figure reaches the order as well, so the "
-     "outstanding balance is right in both places.",
-     "invoice <b>Generated</b>. The order does <i>not</i> move — "
-     "recording a payment is not the same as verifying it."),
-    ("Accounts verify the advance", "Accounts Desk",
-     "The order is already sitting in the accounts queue under “"
-     "Awaiting Payment”, showing exactly what is being asked. A "
-     "rejection needs a reason.",
-     "order at <b>Payment Verified</b>, and it appears on the warehouse "
-     "queue. A rejection puts it <b>On Hold</b> with the reason."),
-    ("The warehouse take it through", "Procurement Desk",
-     "Four confirmations, one at a time: stock is there or on order "
-     "(<b>Procurement</b>), it is in hand (<b>Ready</b>), it has gone "
-     "(<b>Dispatched</b>), it has arrived (<b>Delivered</b>).",
-     "order at <b>Delivered</b>, and the shelf count has dropped by exactly "
-     "what went out."),
-    ("Sign off the installation", "Area Manager",
-     "The salesperson is the one on site with the client, so this step is "
-     "theirs and not the warehouse's.",
-     "order at <b>Installed</b>, back on the accounts queue under “"
-     "Awaiting Balance”."),
-    ("Settle the balance and close it", "Accounts Desk",
-     "The remaining balance is recorded on the invoice, and accounts close "
-     "the order. The salesperson cannot close their own order, however keen "
-     "they are.",
-     "order <b>Completed</b>. Nothing moves after this."),
+    (
+        "Add the customer", "Area Manager",
+        "Company name, the person to talk to, their state and the customer type. The enquiry can be "
+        "attached at the same time as a lead, with the company it is for and the product category.",
+        "a customer record, and a lead at <b>New</b> — or at <b>Draft</b> if it was saved unfinished.",
+    ),
+    (
+        "Work the lead", "Area Manager",
+        "Log the call and move it on. Any later status may be picked — a customer who arrives knowing "
+        "what they want is qualified on the first call. Going back is refused. <b>Lost</b> needs a reason.",
+        "lead at <b>Contacted</b> or <b>Qualified</b>, every change in its own history with who and when.",
+    ),
+    (
+        "Turn it into an opportunity", "Area Manager",
+        "Any lead that is neither lost nor already converted can be converted; raising the opportunity is "
+        "itself the act of qualifying it. Every field on the lead is carried across.",
+        "lead <b>Converted</b>. Opportunity opens at <b>Qualification</b>.",
+    ),
+    (
+        "Raise the proposal", "Area Manager",
+        "Products come from the one catalogue. The unit price is read from the price list the customer "
+        "type calls for — never from the form. Warranty is a line of its own, priced from the Warranty "
+        "Terms master. One live proposal per opportunity: a second one is refused and names the first.",
+        "proposal at <b>Draft</b>, like <code>QT-3250</code>. No approval is needed on a proposal.",
+    ),
+    (
+        "Send it to the client", "Area Manager",
+        "Send to Client is on the proposal list and on the proposal itself. The email can be saved as a "
+        "draft and finished later; the PDF and the ticked annexures go with it.",
+        "proposal <b>Sent</b>. Past its validity date it becomes <b>Expired</b> by itself.",
+    ),
+    (
+        "Raise the sales order", "Area Manager",
+        "Convert the proposal, or raise the order directly. Everything is carried over, including the "
+        "terms and conditions, which can be added to or deleted while the order is a Draft. "
+        "<b>Assigned To</b> is required: it starts as you and lists you and everybody below you, so a "
+        "Zonal Head can hand a draft to an Area Manager, who fills it in. The Payment Terms carry the "
+        "advance: change it and the balance in the same sentence follows. A PO cannot be dated after the order.",
+        "order at <b>Draft</b>, like <code>SO-01917</code>.",
+    ),
+    (
+        "Send the order for approval", "Creator, or above",
+        "Only its creator, somebody above them in the reporting line, or a super admin — and the person "
+        "it is assigned to, while it is a draft. The system reads the <b>advance</b> in the payment terms "
+        "and asks whoever must sign, one at a time, by email: the Sales Order PDF and one-click Approve "
+        "and Reject buttons go to the one whose turn it is.",
+        "order at <b>Pending Approval</b>. An order with nobody to sign confirms straight away.",
+    ),
+    (
+        "The signatures, in order", "AVP, CEO or Founder",
+        "An advance above 0% goes to the AVP, then the CEO. No advance goes to the Founder. Whoever "
+        "raised the order is taken off the levels they hold. Each approval moves the request one step; "
+        "nobody can sign ahead of their turn. A rejection with its reason sends the order back to "
+        "Draft, and any later change to what was approved sends it round again.",
+        "order <b>Confirmed</b>. The terms are now locked, and the coordinator desk is told.",
+    ),
+    (
+        "Raise the proforma invoice", "Area Manager",
+        "Generate PI on the order: terms are taken from the order and cannot be retyped. Preview it, "
+        "download it, or Send PI To Customer with the PDF attached.",
+        "invoice <b>Generated</b>, then <b>Sent</b>. The order does not move — that is the desks' call.",
+    ),
+    (
+        "Check the advance", "Business Coordinator",
+        "On the order, record the advance received against the payment terms. On 0% terms, 0 is "
+        "accepted. Above 0%, at least the calculated advance must be entered — short is refused and "
+        "the order stays here. Accept it, or Hold the order with a reason.",
+        "order <b>Advance Accepted</b>. A hold puts it <b>On Hold</b> with the reason.",
+    ),
+    (
+        "Process the order", "Business Coordinator",
+        "Process Order hands the order to Accounts, with the invoice details and the Sales Order PDF.",
+        "order <b>Order Processed</b>, now in Accounts' queue.",
+    ),
+    (
+        "Accounts verify the advance", "Accounts",
+        "Record what came in and the date it was received (optional when nothing, or under ₹1, was "
+        "received), and verify it. A rejection needs a reason.",
+        "order <b>Payment Verified</b>, now on the production queue. A rejection puts it <b>On Hold</b>.",
+    ),
+    (
+        "Production name every unit", "Production Tech Head",
+        "Confirm the stock and start production, then enter the serial number of every unit going out. "
+        "Each is checked against stock and belongs to that line's own product; the AI add-on and a "
+        "warranty line are not units and ask for none. Mark the order ready.",
+        "order <b>Procurement</b> (shown as In Production), then <b>Ready</b>.",
+    ),
+    (
+        "Logistics send it out", "Logistics",
+        "Upload the invoice copy, the insurance copy and the docket slip, then mark the order Dispatched. "
+        "Out For Delivery needs the vehicle and the driver. Delivered is marked when it reaches the client.",
+        "order <b>Dispatched</b>, <b>Out For Delivery</b>, <b>Delivered</b>. The shelf has dropped by "
+        "exactly what went out, and the buyer is added to Customers.",
+    ),
+    (
+        "Sign off the installation", "Area Manager",
+        "The salesperson is on site with the client, so this step is theirs.",
+        "order <b>Installed</b>, back with Accounts under “Awaiting Balance”.",
+    ),
+    (
+        "Settle the balance and close it", "Accounts",
+        "The remaining balance is recorded and Accounts close the order. The salesperson cannot close their own.",
+        "order <b>Completed</b>. Nothing moves after this.",
+    ),
 ]
 
-DISCOUNT_BANDS = [
-    ("None", "CEO",
-     "No discount to own, but no price leaves the building unsigned."),
-    ("Up to 15%", "AVP, then CEO", "Inside the AVP's band, plus the standing signature."),
-    ("15.01% to 20%", "AVP, then CEO", "Past the AVP's ceiling, so the CEO owns the excess."),
-    ("Above 20%", "AVP, then CEO, then Founder", "Past the CEO's ceiling too."),
-    ("Dealer transfer price", "CEO only, whatever the figure",
-     "A fixed price, not a negotiation. Nobody below the CEO may move it."),
+#: The purchasing journey, from an employee's need to goods in hand.
+BUYING = [
+    (
+        "Ask for something", "Any employee",
+        "A pre-requisition for stock, a project, production, or Others (say which). What is needed, how "
+        "many and by when — not the price. Procurement sets the price later.",
+        "a pre-requisition with its own number, <b>Pending Approval</b> with the reporting manager.",
+    ),
+    (
+        "The manager confirms the need", "Reporting manager",
+        "Approve, Reject or send it back, each with the remark written on the page. Where the requester "
+        "has no manager, the super admins decide. Nobody ever decides their own request.",
+        "request <b>Approved</b>, now with procurement. A returned one is edited and sent again; "
+        "both rounds stay on record.",
+    ),
+    (
+        "Use what the store already holds", "Procurement",
+        "Allocate stock: a table of the lines against what the store holds, and a store issue to the requester's "
+        "department, with the quantity held in the store until it is handed over.",
+        "stock held for the request, released again if it is rejected or cancelled.",
+    ),
+    (
+        "Raise the purchase requisition for the rest", "Procurement",
+        "What stock cannot cover goes on one purchase requisition, with estimated prices and one delivery "
+        "address (a warehouse, or another address typed in parts and checked). Procurement can also raise "
+        "a purchase requisition of its own.",
+        "a purchase requisition, approved by amount: the bands are kept on Masters &gt; PR Approval Matrix.",
+    ),
+    (
+        "Get quotes and choose the vendors", "Procurement",
+        "Quotations from vendors are recorded against the request and compared. Choose a vendor per item, "
+        "or split an item's quantity across vendors. One purchase order is made per vendor, each with its "
+        "payment terms, delivery, warranty and transport. The vendor master holds who may be used: a "
+        "vendor is verified and approved before anything is ordered from it.",
+        "one draft purchase order per vendor; the total is shown against the project budget.",
+    ),
+    (
+        "Approve the purchase order", "By amount",
+        "The order runs the amount bands up the line and department of the procurement person who raised "
+        "it, then finance, then the Founder for the largest. Whoever raised it never approves it. The PDF, "
+        "in the Tally layout, can be downloaded only once it is approved.",
+        "order <b>Approved</b>, then <b>Sent</b> by the team, then <b>Acknowledged</b> by the vendor.",
+    ),
+    (
+        "Pay it, by instalment", "Procurement, then Accounts",
+        "Procurement submits each instalment's cheque or transfer details. Accounts approve it, return it "
+        "for correction, or mark it paid with the UTR, the date and the proof. Payment Approvals has a "
+        "queue and a month calendar; a reminder goes out every day for each unpaid instalment until it is paid.",
+        "each instalment <b>Pending</b>, <b>Submitted</b>, <b>Approved</b>, then <b>Paid</b>.",
+    ),
+    (
+        "Receive it at the store", "Inventory",
+        "Stock In: the receipt posts into quarantine, then the quality check passes what is good to the "
+        "store and sets rejected and damaged goods aside. A line that is not in the catalogue can be "
+        "added to it from the line, or received as non-stock.",
+        "goods <b>Posted</b> into the shelf; a GRN sheet in the warehouse's own format.",
+    ),
+    (
+        "Hand it to the person who asked", "Store, then the requester",
+        "Goods bought for an allocated request are issued to the requester automatically once quality "
+        "check passes, and the store approves the issue. The requester presses Goods Received.",
+        "request <b>Completed</b>. A purchase order with goods still due for a requester cannot be closed.",
+    ),
 ]
 
+# ---------------------------------------------------------------------------
+# Who signs a sales order, and which desk holds each stage
+# ---------------------------------------------------------------------------
+
+#: (raised by, and the advance, who has to sign in order, why)
+APPROVAL_ROWS = [
+    (
+        "Below the AVP, advance above 0%",
+        "AVP, then CEO",
+        "The standard list for an order that carries an advance. The Founder is not asked.",
+    ),
+    (
+        "Below the AVP, no advance (0%)",
+        "Founder",
+        "Nothing has been paid up front, so the call is the Founder's alone.",
+    ),
+    (
+        "AVP, advance above 0%",
+        "CEO",
+        "The AVP's own level is taken off the list; the CEO signs alone.",
+    ),
+    (
+        "AVP, no advance",
+        "Founder",
+        "The Founder's list has no AVP on it.",
+    ),
+    (
+        "CEO, advance above 0%",
+        "Nobody",
+        "Both levels on the list are the CEO's own or below. The order confirms at once.",
+    ),
+    (
+        "CEO, no advance",
+        "Founder",
+        "The Founder is above the CEO.",
+    ),
+    (
+        "Founder, or a super admin",
+        "Nobody",
+        "The top of the line; a super admin stands outside the sales line.",
+    ),
+    (
+        "A draft handed to a junior (Assigned To)",
+        "The junior's own list",
+        "Who signs is never less than the assignee's own authority needs: a Founder's, CEO's or AVP's draft "
+        "handed to a junior asks the junior's chain, and the request is recorded as the assignee's.",
+    ),
+]
+
+#: (order sitting at, held by, what that desk is being asked, moves to)
 DESKS = [
-    ("Confirmed", "Accounts", "Confirm the advance has been received against the proforma invoice.", "Payment Verified"),
-    ("Payment Verified", "Inventory", "Confirm the stock is available and take the order into procurement.", "Procurement"),
-    ("Procurement", "Inventory", "Confirm the stock is in hand and the order is ready to deliver.", "Ready"),
-    ("Ready", "Inventory", "Send the order out.", "Dispatched"),
-    ("Dispatched", "Inventory", "Confirm the order has reached the client.", "Delivered"),
-    ("Delivered", "Area Manager", "Sign off that it is installed and working on site.", "Installed"),
-    ("Installed", "Accounts", "Confirm the balance has been settled and close the order.", "Completed"),
+    (
+        "Confirmed", "Business Coordinator",
+        "Record the advance received and check it against the payment terms. Accept it, or hold the order with the reason.",
+        "Advance Accepted",
+    ),
+    (
+        "Advance Accepted", "Business Coordinator",
+        "The advance is accepted. Process the order to send it to Accounts.",
+        "Order Processed",
+    ),
+    (
+        "Order Processed", "Accounts",
+        "Confirm the advance has been received against the proforma invoice, and the date it arrived.",
+        "Payment Verified",
+    ),
+    (
+        "Payment Verified", "Production",
+        "Confirm the stock is available and start production.",
+        "Procurement (shown as In Production)",
+    ),
+    (
+        "Procurement", "Production",
+        "Enter the serial number of every unit going out; each is checked against stock and issued when the order is marked ready.",
+        "Ready",
+    ),
+    (
+        "Ready", "Logistics",
+        "Upload the invoice copy, the insurance copy and the docket slip, then mark the order dispatched.",
+        "Dispatched",
+    ),
+    (
+        "Dispatched", "Logistics",
+        "Mark the order out for delivery once the courier has it on the last leg; the vehicle and driver are asked.",
+        "Out For Delivery",
+    ),
+    (
+        "Out For Delivery", "Logistics",
+        "Mark the order delivered once it has reached the client.",
+        "Delivered",
+    ),
+    (
+        "Delivered", "Area Manager",
+        "Sign off that it is installed and working on site.",
+        "Installed",
+    ),
+    (
+        "Installed", "Accounts",
+        "Confirm the balance has been settled and close the order.",
+        "Completed",
+    ),
 ]
+
+# ---------------------------------------------------------------------------
+# Every status
+# ---------------------------------------------------------------------------
 
 STATUSES = {
     "Lead": [
-        ("NEW", "Just written down. Nobody has spoken to them yet.", "Contacted, Lost"),
-        ("CONTACTED", "We have spoken to them. Still deciding whether it is real.", "Qualified, Lost"),
-        ("QUALIFIED", "Real budget, real requirement. Ready to become a deal.", "Converted, Lost"),
-        ("CONVERTED", "It became an opportunity. Reached only through the conversion button, never typed.", "— nothing"),
+        ("DRAFT", "Saved unfinished. In the list, but on nobody's queue and not counted as New.", "New, Lost"),
+        ("NEW", "Written down. Nobody has spoken to them yet.", "any later status, Converted, Lost"),
+        ("CONTACTED", "We have spoken to them.", "Qualified, Converted, Lost"),
+        ("QUALIFIED", "Real budget, real requirement.", "Converted, Lost"),
+        ("CONVERTED", "It became an opportunity. Set only by the conversion, never typed.", "— nothing"),
         ("LOST", "Dead, with a reason on the record.", "— nothing"),
     ],
     "Opportunity": [
-        ("QUALIFICATION", "The deal is open. Working out whether it fits.", "any later stage, Won or Lost"),
+        ("QUALIFICATION", "The deal is open.", "any later stage, Won or Lost"),
         ("REQUIREMENT", "We know exactly what they need.", "any later stage, Won or Lost"),
         ("DEMO", "They have seen it working.", "any later stage, Won or Lost"),
         ("PROPOSAL", "A proposal is with them.", "any later stage, Won or Lost"),
         ("NEGOTIATION", "Haggling over price or terms.", "Won or Lost"),
-        ("WON", "They bought. Records who won it, when, and why.", "— nothing"),
+        ("WON", "They bought.", "— nothing"),
         ("LOST", "They did not buy, with a reason.", "— nothing"),
     ],
     "Proposal": [
-        ("DRAFT", "Being written. The only state where it can still be edited.", "Pending Approval, Sent, Expired"),
-        ("PENDING_APPROVAL", "It carries a discount and is waiting on the chain. It cannot go to the client yet.", "Sent, Draft, Expired"),
-        ("SENT", "With the client.", "Accepted, Rejected, Expired"),
-        ("ACCEPTED", "They said yes. Ready to become a sales order.", "— nothing"),
-        ("REJECTED", "They said no.", "— nothing"),
-        ("EXPIRED", "Past its validity date. Replaced by a new revision, never revived in place.", "— nothing"),
+        ("DRAFT", "Being written, and still editable.", "Sent, Expired"),
+        ("SENT", "With the client. A sales order raised from it is what says they agreed.", "Expired"),
+        ("EXPIRED", "Past its validity date — set by itself, on the Indian calendar. A new proposal may follow.", "— nothing"),
+        ("PENDING_APPROVAL, ACCEPTED, REJECTED", "Kept so proposals from the old flow still read back. Nothing moves to them now.", "—"),
     ],
     "Sales order": [
-        ("DRAFT", "Raised, not yet committed to.", "Pending Approval, Confirmed, Cancelled"),
-        ("PENDING_APPROVAL", "Waiting on the discount chain before anything is committed.", "Confirmed, Draft, Cancelled"),
-        ("CONFIRMED", "Approved and real. Now with accounts.", "Payment Verified, On Hold, Cancelled"),
-        ("PAYMENT_VERIFIED", "Accounts have seen the money against the proforma invoice.", "Procurement, On Hold, Cancelled"),
-        ("PROCUREMENT", "With the warehouse: either picked from stock or on order.", "Ready, On Hold, Cancelled"),
-        ("READY", "Stock is in hand and the order can go out.", "Dispatched, On Hold, Cancelled"),
-        ("DISPATCHED", "It has left. This is where stock comes off the shelf.", "Delivered, On Hold, Cancelled"),
-        ("DELIVERED", "It reached the client.", "Installed, On Hold, Cancelled"),
-        ("INSTALLED", "Working on site, signed off by the salesperson. Back with accounts.", "Completed, On Hold, Cancelled"),
-        ("COMPLETED", "Balance settled, order closed by accounts.", "— nothing"),
-        ("ON_HOLD", "Something is wrong, with the reason on the record.", "any earlier stage, or Cancelled"),
-        ("CANCELLED", "Dead. If it had already been dispatched, the stock comes back.", "— nothing"),
+        ("DRAFT", "Raised, not yet committed to. Terms can be added or deleted. The person it is assigned to may fill it in.", "Pending Approval, Confirmed (needs nobody), Cancelled"),
+        ("PENDING_APPROVAL", "Waiting on the approval chain.", "Confirmed, Draft, Cancelled"),
+        ("CONFIRMED", "Approved and real. With the business coordinator, for the advance check.", "Advance Accepted, On Hold, Cancelled"),
+        ("ADVANCE_ACCEPTED", "The advance is checked against the terms and accepted. Ready to process.", "Order Processed, On Hold, Cancelled"),
+        ("ORDER_PROCESSED", "Processed by the coordinator. With Accounts to verify the money.", "Payment Verified, On Hold, Cancelled"),
+        ("PAYMENT_VERIFIED", "Accounts have seen the advance. With production.", "Procurement, On Hold, Cancelled"),
+        ("PROCUREMENT", "In production: the serial of every unit is being entered and checked.", "Ready, On Hold, Cancelled"),
+        ("READY", "Every unit named, stock in hand. With logistics.", "Dispatched, On Hold, Cancelled"),
+        ("DISPATCHED", "It has left. The documents are on the order.", "Out For Delivery, On Hold, Cancelled"),
+        ("OUT_FOR_DELIVERY", "With the courier on the last leg, vehicle and driver on the record.", "Delivered, On Hold, Cancelled"),
+        ("DELIVERED", "It reached the client. The buyer is added to Customers.", "Installed, On Hold, Cancelled"),
+        ("INSTALLED", "Working on site, signed off by the salesperson.", "Completed, On Hold, Cancelled"),
+        ("COMPLETED", "Balance settled, closed by Accounts.", "— nothing"),
+        ("ON_HOLD", "Something is wrong, with the reason on the record.", "any stage it had reached, or Cancelled"),
+        ("CANCELLED", "Dead, with the reason on its history.", "— nothing"),
+        ("RELEASED", "The old name for Dispatched, on orders raised before the desks existed.", "Delivered, Completed, On Hold, Cancelled"),
     ],
     "Proforma invoice": [
-        ("DRAFT", "Being written. The only state where the lines and dates can still change.", "Generated, Cancelled"),
+        ("DRAFT", "Being written.", "Generated, Cancelled"),
         ("GENERATED", "Issued. The figures are frozen.", "Sent, Cancelled"),
-        ("SENT", "With the customer. It can still be withdrawn, but not un-sent.", "Cancelled"),
-        ("CANCELLED", "Withdrawn.", "— nothing"),
+        ("SENT", "Emailed to the customer with the PDF attached.", "Cancelled"),
+        ("CANCELLED", "Withdrawn — also what happens when the order's figures change after approval.", "— nothing"),
     ],
     "Approval request": [
-        ("PENDING", "Waiting on whoever is at the current step of the chain.", "Approved, Rejected, Cancelled"),
-        ("APPROVED", "Every step signed. The document is released.", "— nothing"),
-        ("REJECTED", "Somebody said no. The document goes back to be reworked.", "— nothing"),
-        ("CORRECTION_REQUIRED", "Not a no, but not yet — send it back with notes.", "Pending"),
-        ("CANCELLED", "Withdrawn before a decision.", "— nothing"),
-        ("NOT_REQUIRED", "No discount, so nothing needed signing in the first place.", "— nothing"),
+        ("PENDING", "Waiting on whoever is at the current step.", "Approved, Rejected, Cancelled"),
+        ("APPROVED", "Every step signed. The order is confirmed.", "— nothing"),
+        ("REJECTED", "Somebody said no, with a reason. The order goes back to Draft.", "— nothing"),
+        ("CANCELLED", "Withdrawn — for example because the order changed after it was raised.", "— nothing"),
+        ("NOT_REQUIRED", "The order needed nobody's signature.", "— nothing"),
+    ],
+    "Pre-requisition and purchase requisition": [
+        ("DRAFT", "Being written by the requester.", "Pending Approval, Cancelled"),
+        ("PENDING_APPROVAL", "With the reporting manager (a purchase requisition: with its approvers by amount).", "Approved, Returned, Rejected"),
+        ("RETURNED", "Sent back for correction. A new round starts when it is sent again; both stay on record.", "Pending Approval, Cancelled"),
+        ("APPROVED", "The need is confirmed. With procurement.", "— worked by procurement"),
+        ("REJECTED", "Refused, with a reason.", "— nothing"),
+        ("CANCELLED", "Withdrawn, with a reason if it had been sent. Stock held for it is released.", "— nothing"),
+    ],
+    "Where procurement has got to with an approved request": [
+        ("AWAITING_PROCUREMENT", "Approved, nobody has started.", "Assigned, In Progress"),
+        ("ASSIGNED / IN_PROGRESS", "A procurement person has it.", "Quotation Collection, On Hold, Cancelled"),
+        ("QUOTATION_COLLECTION", "Quotations are being asked for and recorded.", "Quotations Received"),
+        ("QUOTATIONS_RECEIVED / COMPARISON_IN_PROGRESS", "Quotes are in; the vendors are being compared.", "PO Approval Pending"),
+        ("PO_APPROVAL_PENDING", "A purchase order has been raised and waits on its approval.", "PO Generated"),
+        ("PO_GENERATED", "Every line is on an approved purchase order.", "Completed"),
+        ("COMPLETED", "Everything is in hand: for a request that went through stock allocation, when the requester has everything.", "— nothing"),
+        ("ON_HOLD / CANCELLED", "Set by hand by procurement.", "—"),
+    ],
+    "Purchase order": [
+        ("DRAFT", "Being written; the only state that can be edited on the order form.", "Pending Approval, Cancelled"),
+        ("PENDING_APPROVAL", "Running the amount bands.", "Approved, Draft, Cancelled"),
+        ("APPROVED", "Signed. The PDF may now be downloaded and payments may be submitted.", "Sent, Cancelled"),
+        ("SENT", "Given to the vendor by the team.", "Acknowledged, Closed, Cancelled"),
+        ("ACKNOWLEDGED", "The vendor has confirmed it.", "Closed, Cancelled"),
+        ("PARTIALLY_RECEIVED / FULLY_RECEIVED", "Set by the goods receipt, never by hand.", "Closed"),
+        ("CLOSED", "Finished. Refused while goods are still due for a requester.", "— nothing"),
+        ("CANCELLED", "Withdrawn, with a reason if it had been sent.", "— nothing"),
+    ],
+    "Payment instalment of a purchase order": [
+        ("PENDING", "Due on the schedule; nothing sent yet.", "Submitted"),
+        ("SUBMITTED", "Procurement sent the cheque or transfer details.", "Approved, Returned"),
+        ("RETURNED", "Accounts sent it back for correction.", "Submitted"),
+        ("APPROVED", "Accounts agreed.", "Paid"),
+        ("PAID", "Marked paid, with UTR, date and proof.", "— nothing"),
+    ],
+    "Vendor": [
+        ("DRAFT", "Only the name is needed yet. Creating a complete vendor needs the fields the form marks required.", "Pending Verification (Submit)"),
+        ("PENDING_VERIFICATION", "The documents are being checked.", "Approved, On Hold, Blocked"),
+        ("APPROVED / ACTIVE", "May be quoted against and ordered from.", "On Hold, Blocked, Inactive"),
+        ("ON_HOLD", "Paused. Cannot be quoted against or ordered from.", "Approved, Blocked, Inactive"),
+        ("BLOCKED / INACTIVE", "Cannot be used until a person with the vendor approval tick changes it.", "Approved"),
+    ],
+    "Stock In (goods receipt)": [
+        ("DRAFT", "Being written by the storekeeper.", "Submitted, Cancelled"),
+        ("SUBMITTED", "Sent in. No stock has moved.", "Post receipt"),
+        ("QC_PENDING", "Receipt posted: everything received sits in quarantine.", "Quality check"),
+        ("POSTED", "Quality check done: accepted goods are on the shelf, rejected and damaged are set aside.", "— nothing"),
+        ("CANCELLED", "Only before the receipt is posted.", "— nothing"),
+    ],
+    "Dispatch order, transfer and stock count": [
+        ("Dispatch: DRAFT, PICKED, PACKED", "Reserve, pick and pack move nothing.", "the next, or Cancelled"),
+        ("Dispatch: DISPATCHED, DELIVERED", "Commit is the only stock-out; delivery closes it.", "Delivered"),
+        ("Transfer: DRAFT, SUBMITTED, APPROVED", "Approved by somebody other than the requester.", "Shipped"),
+        ("Transfer: SHIPPED, RECEIVED", "In transit to the other warehouse of the same company; shortage or damage is written down on receipt.", "Received"),
+        ("Count: OPEN, SUBMITTED, POSTED", "Blind count; approved by somebody other than the counter; each difference posts as an adjustment.", "Posted, Cancelled"),
     ],
 }
+
+# ---------------------------------------------------------------------------
+# Tax, data model
+# ---------------------------------------------------------------------------
 
 GST_ROWS = [
     ("85285900", "Interactive flat panels, standees", "18%"),
@@ -322,436 +787,521 @@ GST_ROWS = [
     ("998719", "AMC and extended warranty (a service, so SAC)", "18%"),
 ]
 
-DONE = [
+#: (table, points at, what it carries)
+TABLES = [
+    ("sales_lead", "a customer, a company", "status (including Draft), creator, assignee, customer type, state, source, company, product category"),
+    ("sales_opportunity", "one lead", "status, deal value, priority, product lines"),
+    ("sales_quotation", "one opportunity", "the proposal: number, status, lines with HSN and warranty, totals, the saved or sent email"),
+    ("sales_order, sales_order_line", "one opportunity", "order number, status, PO number and date, totals, advance %, payment terms, who it is assigned to (by person), company, terms and conditions, dispatch documents"),
+    ("sales_proforma_invoice", "one sales order", "PI number, status, totals, amount paid, balance"),
+    ("sales_approval", "an order, by id", "the steps, the current step, the advance it was raised on, who asked, who decided, the reason"),
+    ("notifications, *_activity", "any document", "who needs telling, and what happened, by whom and when"),
+    ("document_counter", "—", "one row per series (orders, invoices, GRNs, purchase orders…); only moves forward"),
+    ("purchase_requisition, _item, _approval", "a requester, a project, a company", "the pre-requisition and the purchase requisition raised against it: lines, delivery address, approval steps by round"),
+    ("vendor, vendor_quotation, quotation_collection", "a company", "who we buy from, their documents and bank details, what each quoted, and which quote was chosen"),
+    ("purchase_order, _item, _payment, _approval", "a requisition, a vendor", "lines, terms, the schedule of instalments and each one's state, the approval steps"),
+    ("goods_receipt, goods_receipt_line", "a purchase order or a dispatch", "what arrived, what passed quality check, what was set aside"),
+    ("inventory_ledger, stock_balance, stock_serial", "a SKU, a warehouse and bin", "every movement, signed and never edited; the balance by company, warehouse, bin, SKU and stock status; one row per serial"),
+    ("stock_document, _line", "a warehouse", "opening stock, adjustments, vendor returns and department issues, each prepared and approved by different people"),
+    ("dispatch_order, _line, stock_reservation, gate_pass", "a sales order", "pick, pack and dispatch of reserved stock, and the gate pass made when goods leave"),
+    ("stock_transfer, stock_count", "two warehouses, or one", "transfers through in-transit; cycle counts posted as adjustments"),
+    ("locations, warehouse_bins, user_warehouses", "a company", "a warehouse is a location; each has STORE, QC and REJECT bins; who may work in it"),
+    ("companies, user_companies, user_co_managers", "people", "the companies a person belongs to, and a second manager over one person"),
+    ("app_setting", "—", "the approver lists, the purchase approval matrix, the stock ledger switch, the company profile"),
+]
+
+# ---------------------------------------------------------------------------
+# Documents and emails
+# ---------------------------------------------------------------------------
+
+#: (document, what it looks like, where it goes)
+DOCUMENTS = [
     (
-        "A typed field is checked where it cannot be clicked past",
-        "Mobile number, email, PIN, GST and PAN are held to a shape by the "
-        "API, not only by the form. The browser check stopped an honest "
-        "mistake and nothing else: the API is reachable without the form "
-        "and the Excel import never went through it. Every message names "
-        "the field, the value and what is wrong with it, because the "
-        "person reading it is the person who typed it. The same rules now "
-        "run in the browser too, from one shared file, so the form refuses "
-        "what the server would refuse instead of reporting a failed save.",
+        "Proposal",
+        "Two pages in the business proposal format, branded from Masters (logo, photograph, copy). Lines with model, HSN, "
+        "GST rate and amount; clauses that can be added, edited and removed; annexures chosen by the sender.",
+        "Send to Client, from the list or the proposal. Can be saved as a draft first.",
     ),
     (
-        "The leads spreadsheet is imported by the server",
-        "Add From Excel posted one request per row and checked the "
-        "permission only in the page that drew the button. It posts the "
-        "whole file once to a route that enforces the permission, resolves "
-        "the master lists by name and judges each row on its own, so one "
-        "bad cell costs its row rather than the file. Rows that are turned "
-        "away come back by row number with the reason.",
+        "Sales Order PDF",
+        "Laid out like the New Sales Order page: order information, organisation, contact, location, products, every "
+        "total, terms. Whole rupees. No buttons. The copy for the CEO and the Founder adds an In Stock column, with "
+        "“short by N” where the shelf cannot cover the line.",
+        "Each approval request; the stage letters to the desks. Downloadable by the raiser's own AVP, the CEO, the "
+        "Founder, Accounts, and a super admin.",
     ),
     (
-        "The sales team's own logins, opened from the staffing sheet",
-        "Nine accounts created from the HR sheet with the right role and "
-        "the right manager above each one. Designations are translated to "
-        "the roles the CRM holds, and a reporting line typed with a typo "
-        "is matched to the person it means and reported, rather than "
-        "guessed at or dropped. A name that is nobody at all is left "
-        "unset, because inventing a manager puts a person's approvals in "
-        "front of the wrong desk.",
+        "Proforma Invoice",
+        "The printed Tax Invoice form: seller, buyer and consignee with GSTIN, voucher grid, goods with HSN and tax, "
+        "HSN-wise summary, amounts in words, bank details from Masters, the order's terms and the declaration. One A4 "
+        "page. It bills the prices its sales order agreed, and prints a 0% advance as 0%.",
+        "Attached to Send PI To Customer. Downloadable from the order and from the desks.",
     ),
     (
-        "Whoever sets a password can read it back",
-        "Add New User asked for a colleague's first password behind dots "
-        "with no way to check it, so a mistyped one was discovered by that "
-        "colleague failing to sign in. It carries the same eye toggle the "
-        "sign-in page has.",
+        "Purchase Order PDF",
+        "The Tally layout: Invoice To, Consignee, Supplier, voucher grid, HSN and discount, input IGST or CGST and SGST, "
+        "round-off, amount in words.",
+        "Downloaded by procurement once the order is approved; refused before that, and for a cancelled order.",
     ),
     (
-        "The price list follows the customer, not a dropdown",
-        "An End Customer is quoted the end customer price; a dealer, "
-        "distributor, OEM or corporate is bought through at the fixed "
-        "transfer price. It was a Price Type picker beside the discount, "
-        "which asked the salesperson a question the customer record "
-        "already answers — and let a dealer be quoted at end customer "
-        "price by leaving it alone. Every product carries both rates now, "
-        "entered on the Product List.",
+        "Purchase requisition PDF",
+        "What is to be bought, what it is estimated at, where it goes and who has approved it. An internal paper.",
+        "Download from the purchase requisition. Nothing on it goes to a vendor.",
     ),
     (
-        "Every proposal carries the CEO's signature",
-        "Whatever the discount, and whether there is one at all. Email "
-        "Draft stays closed until that signature exists — not merely "
-        "until nothing is pending, which a draft nobody ever sent up also "
-        "satisfied.",
+        "GRN sheet and gate pass",
+        "Drawn as the warehouse's own GRN SHEET and Gate Pass workbooks: same columns, a number per company and financial "
+        "year (2026-27/001…). The gate pass takes optional e-way bill number and transporter.",
+        "Printed or downloaded from Stock In and from the dispatch order.",
     ),
     (
-        "The tax is worked out properly, and shown",
-        "A sale inside Uttar Pradesh is charged as CGST plus SGST; a sale "
-        "out of it as one IGST line. Which one applies is decided by the "
-        "billing address against our own registration — not chosen by "
-        "hand, and not a flat 18% on everything as before. The invoice "
-        "carries an HSN-wise table so a reader can check the arithmetic "
-        "rather than take the total on trust.",
-    ),
-    (
-        "Every product carries its HSN, and it travels",
-        "The code is entered once on the product and carried onto the "
-        "opportunity, the proposal, the order and the invoice. A line that "
-        "arrives without one is filled from the catalogue by SKU, because a "
-        "line that omits the code has not been classified differently — "
-        "it has lost it on the way.",
-    ),
-    (
-        "The catalogue is the real one, and fully priced",
-        "Thirty-one products built from the Noida 65 stock dashboard, at the "
-        "rates and HSN codes written on it. The seven the sheet named "
-        "without a figure are now priced too. The six invented “"
-        "Qonevo” products every screen used to price against are gone.",
-    ),
-    (
-        "The proforma invoice is a GST document",
-        "Buyer and consignee each with GSTIN and state code, the document's "
-        "own references stated once, the goods with HSN and rate per line, "
-        "the tax split as the two states call for, the HSN-wise summary, "
-        "both figures in words, bank details, the UPI code, E. & O.E and the "
-        "authorised signature. Preview and the downloaded PDF are one "
-        "component, so they cannot differ.",
-    ),
-    (
-        "Payment terms follow the deal instead of being retyped",
-        "One field, with the advance read back out of the sentence rather "
-        "than entered beside it. On the invoice it is read-only: the split "
-        "is the one the client accepted, and a document that lets its own "
-        "terms be rewritten stops being a record of what was agreed.",
-    ),
-    (
-        "Three Masters that had no screen now have one",
-        "Bank Details — beneficiary, bank, account, branch, IFSC, "
-        "SWIFT, the UPI VPA and its QR — plus Lead Source and States. "
-        "The bank block used to be read straight from the deployment's "
-        "environment file, so an account number corrected on screen never "
-        "reached the document the customer pays against.",
-    ),
-    (
-        "Every product can be labelled",
-        "A Print Label button on each inventory row produces a label with a "
-        "QR code and a Code 128 barcode carrying the SKU, drawn by the "
-        "server so the warehouse and the office print the same thing.",
+        "Export Data",
+        "The whole list as an Excel file the server writes — every record the person sees, in their reporting line and "
+        "the company picked at the top, not the page on screen.",
+        "Leads, opportunities, proposals, sales orders, customers, users, vendors, pre-requisitions, purchase requisitions "
+        "and purchase orders. The sales lists, vendors, purchase orders and pre-requisitions each have their own Export "
+        "tick on Roles &amp; Access, checked on the route.",
     ),
 ]
 
-FIXED = [
-    (
-        "Mobile Number accepted a nineteen-digit number in silence",
-        "The only check read “if fewer than ten digits”, so it caught a "
-        "number that was too short and let anything longer through — and "
-        "it ran on submit rather than on the field, so the first anyone "
-        "heard of it was a failed save. Three rules disagreed with each "
-        "other as well: leads took nineteen digits, customers took six to "
-        "fourteen, the server wanted ten. They are one rule now, checked "
-        "on both sides against the same values.",
-    ),
-    (
-        "A test run left a role behind, and the next suite blamed itself",
-        "The CRUD suite opened an account, gave it a role it had just "
-        "created and assigned it a lead, then tried to delete the role "
-        "while the account still held it. The delete failed quietly, so "
-        "every run left a role, an account and a lead behind, and the next "
-        "suite to check the exact set of sales roles failed on the litter. "
-        "Cleanup runs in dependency order now and says so if anything is "
-        "still standing when it has finished.",
-    ),
-    (
-        "The AVP briefly held all 45 permissions",
-        "A permissions test grants the AVP role everything, checks what "
-        "that allows and puts it back. Run where its cleanup could not "
-        "finish, it left the role holding all 45 instead of its 17 — more "
-        "than the CEO. Found by the role suite failing on the sidebar, and "
-        "put back by the script that states what each role is granted. "
-        "Worth knowing that this test rewrites a live role while it runs.",
-    ),
-    (
-        "A deep discount on one line could skip the chain",
-        "The form sent the discount as a share of the whole subtotal, so "
-        "10% off one of two panels arrived as 5.07% — and a 25% cut on a "
-        "₹2,500 accessory arrived as 0.09%, below every band, "
-        "approved by nobody. The deepest cut on any line decides now, and "
-        "the server works it out from the saved lines rather than trusting "
-        "the figure it is sent.",
-    ),
-    (
-        "The invoice signed itself in somebody else's name",
-        "Whoever raised the proforma invoice had their name printed over "
-        "“Authorised Signatory”, which says they authorised the "
-        "price. They did not. The space is blank now, to be signed by hand.",
-    ),
-    (
-        "Any signed-in user could raise a proposal",
-        "Only <span class='mono'>lead</span> had create and update "
-        "permissions. The other sales modules had read and nothing else, so "
-        "every write route fell back to “any signed-in user” "
-        "— the accounts clerk and the warehouse could both raise a "
-        "proposal or an order straight at the API. Three write permissions "
-        "now exist and are granted to the four sales roles.",
-    ),
-    (
-        "Document numbers collided instead of being reused",
-        "The counter only moves forward, which stops a deleted document's "
-        "number being handed on. It had no way to catch up, though: a number "
-        "issued outside it left the counter behind the data, and every "
-        "allocation then collided and told the user “Resource already "
-        "exists”. Raising a proposal had been failing outright.",
-    ),
-    (
-        "A line printed a quantity of zero beside a correct total",
-        "The quotation form wrote the quantity under one key and every "
-        "document read it back from another. Both are written now, and the "
-        "records already stored were repaired. One line disagreeing with the "
-        "total under it is worse than either being wrong alone.",
-    ),
-    (
-        "The AVP could see the whole of Masters",
-        "An aborted test run had left the AVP role holding forty-four "
-        "permissions instead of fourteen — Roles & Access, Company "
-        "Profile, user and company creation, and both fulfilment desks. The "
-        "grants are restated from one file now and the database made to "
-        "match it.",
-    ),
-    (
-        "Two suites had stopped testing what they claimed",
-        "A SKU meant to be empty held ten, and a “short” order "
-        "asked for four units against thirty in hand — so the "
-        "shortfall warning was being asserted against orders it comfortably "
-        "covered. Both set or compute what they need now.",
-    ),
-    (
-        "Old records could not show what was built",
-        "Every document in the database had been raised against the retired "
-        "demo products, carried no HSN, and fell back to a flat rate. "
-        "Cleared with your go-ahead, counters kept so none of those numbers "
-        "can be issued again.",
-    ),
+#: (email, sent to, attachment)
+EMAILS = [
+    ("Approval request, with Approve and Reject", "only the approver whose turn it is", "Sales Order PDF"),
+    ("Approved / Not approved", "the raiser and their line", "none"),
+    ("Stage letters as an order lands on a desk", "the people staffing that desk; or the order's owner where it is nobody's desk (delivered, on hold, cancelled)", "Sales Order PDF"),
+    ("Process Order — “ready to process”", "the accounts desk only (the bell still reaches the order's line)", "Sales Order PDF"),
+    ("Proforma invoice to customer", "the addresses typed, each checked", "PI PDF and the chosen annexures"),
+    ("Proposal to client", "the addresses typed", "Proposal PDF and annexures"),
+    ("Payment reminder, daily", "procurement, Accounts and whoever raised the order, for each unpaid instalment", "none"),
+    ("Welcome, and password reset", "the person", "none — a temporary password"),
 ]
 
-WAITING = [
-    (
-        "Four dealer prices and three end customer prices",
-        "The workbook's own cells are corrupt for four dealer figures, and "
-        "three 86” panels appear only on the dealer sheet. They show as "
-        "“Price not set” in amber until you send the numbers or "
-        "enter them on the Product List.",
-    ),
-    (
-        "80 units of stock with no price row",
-        "CVT 9679 (74 units) and LangoV100 CPX9 (6) are on the Inventory "
-        "sheet and on neither price sheet, so they could not be attached "
-        "to a product.",
-    ),
-    (
-        "Staging and production still need the line repair",
-        "<span class='mono'>repair_lines.py</span> has run against "
-        "development only. The same records exist in the other environments "
-        "with the quantity under the wrong key and no HSN. It takes "
-        "<span class='mono'>--dry-run</span> first.",
-    ),
-    (
-        "One rate inferred rather than read",
-        "The dashboard prices SPX9 and CPX11 at ₹1,50,000 and leaves "
-        "CPX9 blank. CPX9 has been given the same figure as the 98″ "
-        "beside it. It is the only number in the catalogue not read off the "
-        "sheet.",
-    ),
-    (
-        "The email steps",
-        "Sending a proposal or an invoice to a client sends a real email "
-        "from the real account. Nothing has been sent, and nothing will be "
-        "until you say go.",
-    ),
-    (
-        "Approve from the email",
-        "An approver clicking Approve in the notification email rather than "
-        "signing in. It needs a decision from you: a signed one-time link, "
-        "or a link that still makes them sign in. The first is one click, "
-        "the second is harder to misuse.",
-    ),
-    (
-        "The upload steps",
-        "Lead attachments, Add From Excel, the PO document on a sales order, "
-        "GST / PAN / certificate of incorporation, and proposal annexures "
-        "all need a real file. Hand over one and those steps get tested too.",
-    ),
-]
+# ---------------------------------------------------------------------------
+# The guide for the sales floor
+# ---------------------------------------------------------------------------
 
-
-#: The hands-on guide: which screen, what to do, what you should see.
-#: Written for somebody who has the application open in front of them,
-#: which is a different question from section 3's "what happens to a deal".
+#: (title, where, what to do, what to watch for)
 USING = [
     (
         "Add the customer, with the enquiry attached",
         "Customers → Add Customer",
-        "Company name, the person you deal with, their state, and the "
-        "<b>customer type</b>. Tick the box to attach the enquiry at the "
-        "same time, so you do not have to raise the lead separately.",
-        "<b>Customer type decides the price list</b> for everything that "
-        "follows. End Customer is quoted the end customer price; a Dealer, "
-        "Distributor, OEM or Corporate is bought through at the fixed "
-        "transfer price. Get it right here and nothing downstream has to "
-        "be corrected.",
+        "Company name, the person you deal with, their state and the customer type. Tick the box to attach "
+        "the enquiry as a lead, and say which company it is for and which product category.",
+        "<b>Customer type</b> decides the price list for everything after: End Customer at end customer price, "
+        "everybody else at the dealer transfer price. Whoever bought and was delivered to is added here by itself.",
     ),
     (
-        "Work the lead until you know it is real",
+        "Work the lead",
         "Sales → Leads → open the row",
-        "Log the call, then move the status: <b>Contacted</b> once you "
-        "have spoken to them, <b>Qualified</b> once you believe the budget "
-        "is real. <b>Lost</b> needs a reason.",
-        "Only a Qualified lead can become an opportunity, so this is not a "
-        "formality — it is the gate.",
+        "Log the call and move the status forward. Save as Draft if you are not finished — a draft is not on "
+        "anybody's queue.",
+        "<b>Lost</b> needs a reason. Going backwards is refused.",
     ),
     (
         "Turn it into an opportunity",
         "Sales → Opportunity → New → Select a Lead",
-        "Only qualified leads are offered. Everything already on the lead "
-        "is carried across. Add the products with <b>Add Product</b>, set "
-        "the quantity, and give the deal value and expected close date.",
-        "Unit price and HSN are shown, not typed. The price comes from the "
-        "list your customer type calls for; the <b>discount</b> is your "
-        "lever.",
+        "Everything on the lead is carried across. Add the products, the quantity, the deal value and the "
+        "expected close date.",
+        "Unit price and HSN are shown, not typed. Nobody is told how many are on the shelf here: any product "
+        "with a price can be added.",
     ),
     (
         "Raise the proposal",
         "Sales → Proposal → New",
-        "Pick the opportunity at the top and the whole deal comes across "
-        "— contact, addresses, lines. Adjust quantities, discounts and "
-        "tax. Tick Freight or Installation only if the client is being "
-        "charged for them.",
-        "The Price Type badge tells you which list you are on and why. On "
-        "a dealer proposal the discount column reads <b>Fixed</b> "
-        "— a transfer price is not negotiable below the CEO.",
+        "Pick the opportunity and the deal comes across. Adjust quantities, discounts, the warranty term and charges.",
+        "One live proposal per opportunity. To change the price, edit the one that exists. A selling price typed "
+        "above the list price takes no discount.",
+    ),
+    (
+        "Send it to the client",
+        "Send to Client on the proposal list or on the proposal",
+        "The email opens with the covering letter, the PDF and the annexures. Save as Draft keeps it to finish later.",
+        "No approval is needed for a proposal. It expires by itself on its validity date.",
+    ),
+    (
+        "Raise the sales order",
+        "Convert To Sales Order, or Sales → Sales Order → New",
+        "Check the lines, the PO number and date, the payment terms and the terms and conditions. Choose "
+        "<b>Assigned To</b>: you, or somebody below you who will fill it in.",
+        "Changing the advance % in the Payment Terms rewrites the balance % beside it; nothing else you type is "
+        "touched. A PO dated after the order is refused. The CEO and the Founder see “In Stock” beside each line.",
     ),
     (
         "Send it for approval",
-        "The <b>Send For Approval</b> button in the header",
-        "Save happens automatically. The button names who it is going to. "
-        "Hover it to see why.",
-        "<b>Every proposal goes to the CEO</b>, discount or no discount. A "
-        "discount adds the AVP ahead of them, and past 20% the Founder "
-        "after. The deepest cut on any single line decides, not the "
-        "average across the deal.",
+        "Send For Approval on the order",
+        "The panel says who it is going to and why. Each approver gets an email with the Sales Order PDF and "
+        "Approve / Reject buttons, one at a time.",
+        "With nobody to sign it confirms at once. Rejected? It is back in Draft with the reason on the panel. "
+        "<b>Any</b> change to what was approved — lines, charges, customer, addresses, PO, payment terms, advance, "
+        "conditions, notes — sends it round again. Remarks, attachments and Assigned To do not.",
     ),
     (
-        "Wait for the signature",
-        "The approver gets a notification and an email",
-        "They open <b>Masters → Proposal Approval</b> or click through "
-        "from the bell. Each approval moves it one step; a rejection sends "
-        "it back to Draft with the reason on it.",
-        "You cannot approve your own, and you cannot jump the queue. If it "
-        "is sitting too long, the chain is shown on the proposal so you "
-        "know whose desk it is on.",
+        "Generate and send the proforma invoice",
+        "Generate PI on the confirmed order",
+        "Preview it, Download PI, or Send PI To Customer — the PDF is attached to the email. Only valid "
+        "addresses are accepted.",
+        "Terms come from the order and cannot be retyped on the PI. The invoice bills the prices the order agreed.",
     ),
     (
-        "Email it to the client",
-        "The <b>Email Draft</b> button on the proposal",
-        "It is greyed out until the proposal has been signed. Once it is, "
-        "the draft opens with the covering letter and the PDF attached.",
-        "<b>If the button is grey</b>, the amber line under it says why: "
-        "either it has not been sent for approval, or it is still with an "
-        "approver.",
-    ),
-    (
-        "Mark it Accepted when they say yes",
-        "Sales → Proposal → the row menu",
-        "Sent → Accepted. Only an accepted proposal can become an "
-        "order.",
-        "If they say no, mark it Rejected rather than leaving it Sent "
-        "— the pipeline figures read these.",
-    ),
-    (
-        "Convert it to a sales order",
-        "<b>Convert To Sales Order</b> on the proposal",
-        "One button. The lines, the addresses, the split it was accepted "
-        "on and the proposal number all carry over. Add the client's PO "
-        "number if you have it, then approve the order.",
-        "From <b>Confirmed</b> onward the order is no longer yours to "
-        "push. You can watch every stage; you cannot move it.",
-    ),
-    (
-        "Raise the proforma invoice",
-        "Sales → Proforma Invoice → New, or from the order",
-        "Check the addresses and the payment terms, then Generate. The "
-        "invoice number is shown before you save so you can quote it.",
-        "The terms are the ones the client accepted and are read-only "
-        "here. To change them, change the order.",
-    ),
-    (
-        "Record the advance when it arrives",
-        "The proforma invoice → Amount Paid",
-        "Type what actually landed. The figure reaches the order too, so "
-        "the outstanding balance is right in both places.",
-        "Recording it is <b>not</b> the same as verifying it. The order "
-        "does not move until Accounts confirm the money.",
-    ),
-    (
-        "Hand over, and watch",
-        "Nothing to do — the desks take it from here",
-        "Accounts verify the advance; the warehouse takes it through "
-        "Procurement, Ready, Dispatched and Delivered. Each one tells the "
-        "next person it is their turn.",
-        "Stock comes off the shelf at <b>Dispatched</b>, not before.",
+        "Watch the desks",
+        "The order → status timeline",
+        "The coordinator checks the advance and processes the order; Accounts verify it; production names every "
+        "serial; logistics send it out and mark it delivered. Each stage is on the order's history with who and when.",
+        "Stock comes off the shelf at Dispatched, not before. You watch: only the desk that holds a stage can move it.",
     ),
     (
         "Sign off the installation",
-        "The order → mark Installed",
-        "This one is yours again: you are the person on site with the "
-        "client.",
-        "It then goes back to Accounts, who settle the balance and close "
-        "the order as <b>Completed</b>.",
+        "The order, once it is Delivered",
+        "You are on site with the client, so this step is yours. Accounts then close the order when the balance is in.",
+        "You cannot close your own order.",
+    ),
+    (
+        "Ask for something to be bought",
+        "Procurement → Pre-Requisitions → New",
+        "Choose Stock, Project, Production or Others (and say what). List what you need, how many and by when; "
+        "your manager confirms it. The form shows the number the request will get.",
+        "Price is not yours to type — procurement sets it. Once goods are in, press <b>Goods Received</b> to close it.",
     ),
 ]
 
-#: The things people actually get stuck on, with the answer.
+#: (you are stuck on, what is going on)
 STUCK = [
     (
-        "The Email Draft button is grey",
-        "The proposal has not been signed. Every proposal carries the "
-        "CEO's signature before it reaches a client. Use Send For Approval "
-        "— the amber line under the button says whether it has not "
-        "been sent up at all, or is still with an approver.",
+        "My order confirmed without going to anyone",
+        "Nobody was left to sign: you are the top of the list for it (a CEO's own order with an advance, a "
+        "Founder's, a super admin's).",
+    ),
+    (
+        "My approved order went back to Draft",
+        "Something it was approved for was changed while the approval was live: lines, charges, customer, addresses, "
+        "PO, payment terms, advance, conditions or notes. Send it for approval again; any PI raised on the old "
+        "figures was cancelled.",
+    ),
+    (
+        "I cannot see the Edit buttons on an order",
+        "You are only allowed to read it: you are the person it is assigned to and it is no longer a draft, or you "
+        "were let in to read it. The server says so on every order and refuses the change either way.",
+    ),
+    (
+        "I cannot send this order for approval",
+        "Only its creator, somebody above the creator in the reporting line, or a super admin can — and the person "
+        "it is assigned to, while it is a draft. A desk cannot.",
+    ),
+    (
+        "Assigned To will not take a name",
+        "The list is you and everybody below you. A name that two active people share cannot be chosen.",
+    ),
+    (
+        "I cannot see how many are in stock",
+        "The shelf figure is shown only to the CEO, the Founder, a super admin, and the production and logistics "
+        "desks on their own screens. The server does not send it to anybody else.",
+    ),
+    (
+        "The coordinator's Accept stays grey",
+        "Above 0% terms the advance entered must be at least the calculated amount. The panel says how much is short.",
+    ),
+    (
+        "My new name was refused on my profile",
+        "Another person — or a leaver — already has that full name, or it is a colleague's whole name typed into the "
+        "first-name box. The message says so.",
     ),
     (
         "I cannot type a unit price",
-        "You are not meant to. The price comes from the list your "
-        "customer type calls for, so the company's price is what goes out. "
-        "Negotiate with the discount instead — that is the figure the "
-        "approval chain actually sees.",
+        "It comes from the price list your customer type calls for. Negotiate with the discount instead. A selling "
+        "price above the list price is allowed and takes no discount.",
     ),
     (
-        "A product says “Price not set” in amber",
-        "The pricing workbook carries no figure for that line on the list "
-        "you are quoting from. It is a gap to be filled on the Product "
-        "List, not a free product. Tell whoever keeps the catalogue.",
+        "I cannot raise a second proposal",
+        "There is already a live one on that opportunity; the message names it. Edit that one.",
     ),
     (
-        "The discount column says Fixed",
-        "You are on a dealer proposal. A transfer price is not a "
-        "negotiation — only the CEO can move it, and they do that by "
-        "approving the price itself.",
-    ),
-    (
-        "My discount shows a different number from the one I typed",
-        "The figure beside the approval is the <b>deepest</b> cut on any "
-        "line, not the average across the deal. A 25% cut on one small "
-        "line is a 25% discount and is signed as one.",
-    ),
-    (
-        "I cannot approve something",
-        "You cannot sign your own, and you cannot sign ahead of somebody "
-        "senior who has not yet. An Area Manager and a Zonal Head can "
-        "apply a discount but never approve one.",
+        "In-Stock will not save",
+        "In-Stock must equal the number of serials listed, except for a product type that is ticked “Serial number "
+        "not needed” on Masters. The message says how many to add or remove.",
     ),
     (
         "The warehouse is not moving my order",
-        "Check whether Accounts have verified the advance. The warehouse "
-        "queue only shows orders that have reached Payment Verified.",
+        "It is on whichever desk the timeline shows. Until the coordinator accepts the advance and processes it, and "
+        "Accounts verify the money, production never sees it.",
     ),
     (
-        "The HSN column shows a dash",
-        "The product has no HSN on the Product List. Every line of a GST "
-        "invoice has to carry one, so it is added to the product rather "
-        "than typed onto the document.",
+        "I cannot download a purchase order",
+        "The PDF is only made once the order is approved, and the button says why until then.",
+    ),
+    (
+        "I am asked to change my password",
+        "You signed in with an emailed temporary password. Choose your own and everything opens.",
+    ),
+]
+
+# ---------------------------------------------------------------------------
+# Where the work stands
+# ---------------------------------------------------------------------------
+
+#: (walked through, what was seen, result). Only what was walked by hand.
+BY_HAND = [
+    (
+        "The order page as the person an order is assigned to",
+        "Edit Order, Send For Approval and the rest are on the page while the order is a Draft, and gone once it is "
+        "Pending Approval. The assigned person's name shows on the page and on the Edit form.",
+        "Passed",
+    ),
+    (
+        "New Sales Order and Edit Order, Payment Terms",
+        "Changing 30% to 70% in the terms rewrites the balance beside it to 30%; editing the balance or another word "
+        "leaves the rest as typed and the cursor where it was; the helper line under the box is gone.",
+        "Passed",
+    ),
+    (
+        "The release to the live site, 30 December",
+        "Both deploy pipelines green; schema and release steps already in place; the site and the health check answer "
+        "200; the signed-out calls to users, profile, a fulfilment order, dispatch availability and order assignees all "
+        "answer 401.",
+        "Passed",
+    ),
+]
+
+#: (head, body). Grouped in the order the document lists them.
+DONE = {
+    "The order runs through four desks": [
+        (
+            "Approved orders go Coordinator, Accounts, Production, Logistics, Delivered",
+            "The single inventory desk is gone. The Business Coordinator checks the advance and processes the order; "
+            "Accounts verify the money; Production confirm stock and name the serial of every unit; Logistics upload the "
+            "documents and send it; the salesperson signs off the installation and Accounts close it. Every desk reads "
+            "like the order and has Approved and Rejected history. Out For Delivery asks the vehicle and the driver.",
+        ),
+        (
+            "Accounts enter the date the money came in",
+            "Required when an advance was received; optional when nothing, or under ₹1 of rounding, was. Accounts can "
+            "download the Sales Order and the PI they work against.",
+        ),
+        (
+            "The coordinator reads orders that are still waiting for approval",
+            "Read only: no editing, no invoicing, no sending.",
+        ),
+    ],
+    "Who signs, by the advance payment (30 December)": [
+        (
+            "Approval follows the advance, not the customer type or the discount",
+            "An advance above 0% goes to the AVP then the CEO; no advance goes to the Founder. Whoever raised the order "
+            "is taken off the levels they hold. The two lists are kept on Masters &gt; Sales Order Approval, opened and "
+            "saved only by a holder of the new tick, which a super admin alone can hand out. Orders already waiting "
+            "were moved onto the rule at the release, writing to whoever they are now with.",
+        ),
+        (
+            "Any edit while approval is live sends the order round again",
+            "Customer, addresses, PO, payment terms, advance, conditions, notes, and (as before) lines and charges. "
+            "Remarks, attachments and Assigned To are not changes to what was agreed.",
+        ),
+        (
+            "Assigned To is required, and the assigned person fills in a draft",
+            "A higher person hands a draft to someone below, who fills it in and sends it up by the same steps. The "
+            "assignee opens the order at every stage but edits it only while it is a Draft, and can never delete or "
+            "cancel it. The server tells the page whether the reader may edit, so the buttons are left off for a reader.",
+        ),
+        (
+            "The coordinator takes the full advance",
+            "0 is accepted at 0% terms; above 0% at least the calculated amount must be entered.",
+        ),
+        (
+            "Only a creator, or somebody above them, sends an order up",
+            "The chain is worked out for the creator, so a superior sending it up no longer leaves it stuck.",
+        ),
+        (
+            "Payment terms keep their balance in step",
+            "Change the advance % in the text and the balance % beside it follows, on New and Edit order.",
+        ),
+    ],
+    "Selling and pricing": [
+        (
+            "Warranty is priced from the Warranty Terms master only",
+            "Each term is a line of its own. The per-product warranty rates, which charged the same cover twice, are "
+            "gone, so the total on the form is the lines. The AI add-on for interactive panels is priced on the same master.",
+        ),
+        (
+            "The price you type is the price billed",
+            "A typed selling price keeps every decimal of the discount it works out to, shown to two places, so the line "
+            "bills exactly what was typed. A price above the list price takes no discount. The proforma bills the prices "
+            "its order agreed, and prints a 0% advance as 0%.",
+        ),
+        (
+            "A new proposal format",
+            "Two pages in the business proposal layout, branded from Masters; clauses can be added, edited and removed.",
+        ),
+        (
+            "Customers made by delivery",
+            "A delivered order adds its buyer to Customers; from there the last order can be duplicated or a new one "
+            "started. The customer list is searched and paged by the server.",
+        ),
+        (
+            "Several companies, one installation",
+            "A company switcher at the top. Leads, opportunities, proposals and sales orders carry a company; companies "
+            "in the same Sales Group (Noida and Bangalore) share them, Makerspace Masters and any other do not. A lead "
+            "chooses its product category from the types given to its company.",
+        ),
+        (
+            "Photos and the rest of the paperwork",
+            "JPG, PNG and WEBP attach to leads, opportunities and orders; an uploaded GST, PAN or COI shows in its own "
+            "box; every GSTIN field checks the state code and check digit as you type.",
+        ),
+    ],
+    "Buying": [
+        (
+            "Pre-requisition to purchase requisition to purchase order",
+            "Raised by any employee, confirmed by their manager, allocated from stock where the store has it, bought "
+            "from vendors for the rest, approved by amount, paid by instalment, received at the store and handed to "
+            "whoever asked. Screens follow the design for every role.",
+        ),
+        (
+            "Vendor-wise purchase orders",
+            "One per vendor from a comparison, an item's quantity split across vendors, each with its payment terms, "
+            "delivery, warranty and transport. A New Purchase Order form raises one directly.",
+        ),
+        (
+            "Accounts approve every payment",
+            "Payment Approvals has a queue and a month calendar; each instalment is approved, returned or marked paid "
+            "with its UTR and proof; a reminder goes every day until it is paid.",
+        ),
+        (
+            "Vendors as designed",
+            "Fields as the design, Add From Excel, bank details filled from the IFSC, GST number or Aadhaar with PAN by "
+            "registration type, and a vendor is verified before it can be used.",
+        ),
+    ],
+    "Stock and the warehouse": [
+        (
+            "Warehouses, a stock ledger, goods receipt, dispatch, transfers, returns and counts",
+            "Stock lives in one immutable ledger per company, warehouse, bin and product; receipts land in quarantine "
+            "until quality check; every screen sits under Inventory, Stock, Stock In and Stock Out, with store access by "
+            "role. GRN sheets and gate passes are drawn in the warehouse's own Excel layouts.",
+        ),
+        (
+            "Stock Out shows where stock went",
+            "Issued Units, Issued to Departments, Returned to Vendors and Written Off, each with figures and an "
+            "Awaiting Approval tab.",
+        ),
+        (
+            "Serial and ECP rate follow the type",
+            "Category groups and product types can be ticked “Serial number not needed” and “ECP rate not needed”; the "
+            "forms and the Excel upload follow. A group's name must be unique.",
+        ),
+    ],
+    "People, access and mail": [
+        (
+            "Roles &amp; Access lists every permission",
+            "Under its page, with several roles per person; ticks the server never checked are no longer offered; "
+            "Projects, vendor Add From Excel and every Export Data have their own tick.",
+        ),
+        (
+            "Mail goes to the person whose turn it is",
+            "The Founder no longer receives a letter at every fulfilment stage; the bell still reaches the owner and the "
+            "reporting line. Where nobody with an address can be written to, the log says so.",
+        ),
+        (
+            "People",
+            "Add users from an Excel sheet, a second reporting manager shown on the Users list, a one-time welcome "
+            "email a super admin can send, and no two people may hold the same name.",
+        ),
+    ],
+}
+
+#: (head, body). What was found, and fixed, since the last issue.
+FIXED = [
+    (
+        "Attachments opened for anyone with the link",
+        "Aadhaar, PAN, cheques and purchase orders were served from an open folder. They are now read only by a "
+        "signed-in person the server lets in.",
+    ),
+    (
+        "Anybody signed in could send any order for approval, and permissions came from the login token",
+        "Now only a creator or somebody above, and permissions are read from the account on every request, so a tick "
+        "taken off a role stops at once.",
+    ),
+    (
+        "Open user and role lookups",
+        "Three routes answered with no login and nothing called them; they are gone, and the role list shows only roles "
+        "below the caller.",
+    ),
+    (
+        "A person could take a colleague's name, and adding a user needed only the right to read users",
+        "A name is refused if another person (or leaver) has it, in any spelling, on the profile, the Users screen and "
+        "the bulk upload, under one lock so two people cannot take it at once. Adding a user now needs its own tick.",
+    ),
+    (
+        "Shelf figures reached people who should not see them",
+        "The picker, the order PDF, the fulfilment view, the stage letter and the dispatch clerk's view now send stock "
+        "only to the people allowed it.",
+    ),
+    (
+        "Editing an order erased its attachments",
+        "The edit form never loaded them, so saving sent an empty list. A proposal's edit lost the stored file key. Both keep them.",
+    ),
+    (
+        "An order total on the form differed from the saved one",
+        "Warranty cover was charged on the line and again as its own line: 1,00,300 typed, 1,09,386 stored on SO-00712. "
+        "Cover is priced once, from the master.",
+    ),
+    (
+        "Production asked for a serial on the AI add-on and on a warranty",
+        "They are not units. The desk now lists only the lines that need one.",
+    ),
+    (
+        "The PI printed “30% Advance” on an order with none, and an AI line at 0.00",
+        "Both read today's price or a default instead of the order's. The PI bills what the order agreed.",
+    ),
+    (
+        "An inventory product could not be saved with every serial removed",
+        "It now saves at zero and the removed serials appear on Stock Out.",
+    ),
+    (
+        "The notification panel ran off a phone screen, and lists scrolled twice",
+        "The panel sits under the navbar on a phone; a list grows with its rows and the page scrolls once.",
+    ),
+]
+
+#: (head, body). What is waiting on a person.
+WAITING = [
+    (
+        "Check the 30 December release as a signed-in person",
+        "The pipelines and the signed-out checks passed. Walk one order through as an Area Manager, the coordinator and "
+        "Accounts on the live site to see the new rules working there.",
+    ),
+    (
+        "The live super admin login changed on 30 December",
+        "It is now <span class='mono'>support@synergy-sync.com</span>; the old mailinator account and the extra super "
+        "admin are gone. Sign in, change the password, try Forgot password, and tell the team to stop using the old "
+        "login. Do not run <span class='mono'>sync_all_databases.py</span> on the live server: it would recreate the old account.",
+    ),
+    (
+        "Five older checks fail, in three suites",
+        "They failed the same way before this work began (see section 12). They should be looked at, not left.",
+    ),
+    (
+        "A decision: which edits reopen an approval",
+        "Customer, address, PO, terms and notes reopen an order only while its approval is live — waiting, or approved "
+        "and not yet taken up by the coordinator — so that an address fix on a dispatched order does not drag it to "
+        "Draft and cancel its invoice. Lines and charges reopen it at any stage, as before. Please confirm that is what you want.",
+    ),
+    (
+        "Known gaps, reported and not fixed",
+        "A warehouse clerk with the dispatch ticks can open an approved order of any company. A reopened order keeps "
+        "its reservations and open dispatch orders. Lead and customer imports and the PI's Assigned To still find a "
+        "person by the older name match. A desk letter goes to whoever holds the desk role even if their desk tick is "
+        "off. Two rows in one sheet with the same new name both preview fine. A sent invoice's advance can still be "
+        "edited after approval, and an order On Hold can resume into any stage. Workflows, product types and category "
+        "groups still let “create” include “read”.",
+    ),
+    (
+        "The stock ledger is behind a switch",
+        "Dispatch orders, gate passes, transfers and counts run only when the setting <span class='mono'>stock_ledger_live</span> "
+        "is on; it is off on the development database. Loading the opening stock and switching it on is a go-live "
+        "decision, with <span class='mono'>docs/INVENTORY_MODULE.md</span> as the plan.",
+    ),
+    (
+        "One-time data fills",
+        "Giving old sales records their company, and making customers of orders delivered before 14 December, were run on "
+        "the development database when they were built, and each has a dry run first. Confirm they have been run on live before relying on them.",
     ),
 ]
 
@@ -778,21 +1328,23 @@ p { margin: 0 0 10px; }
 .lede { color: #6b7280; font-size: 11pt; margin: 0 0 14px; }
 .rule { width: 56px; height: 5px; background: #2563eb; margin-bottom: 26px; }
 
-.cover { padding-top: 130px; }
-.cover .sub { font-size: 12.5pt; color: #4b5563; line-height: 1.6; margin-bottom: 120px; }
+.cover { padding-top: 56px; }
+.cover .sub { font-size: 12.5pt; color: #4b5563; line-height: 1.6; margin-bottom: 64px; }
 
 .meta { border-top: 1px solid #d1d5db; padding-top: 12px; font-size: 9.5pt; }
 .meta div { margin-bottom: 3px; }
-.meta b { color: #1e3a8a; display: inline-block; min-width: 92px; }
+.meta b { color: #1e3a8a; display: inline-block; min-width: 92px; vertical-align: top; }
+.meta .v { display: inline-block; width: calc(100% - 100px); vertical-align: top; }
 
 .toc { margin-top: 20px; font-size: 10pt; }
-.toc div { padding: 6px 0; border-bottom: 1px dotted #d1d5db; }
+.toc div { padding: 5px 0; border-bottom: 1px dotted #d1d5db; }
 .toc .n { color: #6b7280; display: inline-block; width: 22px; }
 .toc .t { color: #374151; }
 .toc .d { color: #9ca3af; }
 
 section { page-break-before: always; }
 section.cover { page-break-before: avoid; }
+section.cont { page-break-before: avoid; margin-top: 30px; }
 
 table { width: 100%; border-collapse: collapse; margin: 10px 0 16px; font-size: 9.5pt; }
 th { background: #f3f4f6; text-align: left; font-weight: 600; color: #374151;
@@ -800,7 +1352,8 @@ th { background: #f3f4f6; text-align: left; font-weight: 600; color: #374151;
 td { padding: 7px 9px; border-bottom: 1px solid #e5e7eb; vertical-align: top; }
 td.num, th.num { text-align: right; }
 tr { page-break-inside: avoid; }
-tfoot td { font-weight: 700; border-top: 1px solid #9ca3af; border-bottom: none; }
+table.keep { page-break-inside: avoid; }
+tr.sub td { border-top: 1px solid #9ca3af; border-bottom: none; }
 
 code, .mono { font-family: "SFMono-Regular", Menlo, Consolas, monospace;
               font-size: 9pt; color: #374151; }
@@ -817,6 +1370,7 @@ code, .mono { font-family: "SFMono-Regular", Menlo, Consolas, monospace;
 .pill.floor { background: #dbeafe; color: #1e40af; }
 .pill.desk { background: #dcfce7; color: #166534; }
 .pill.ok { background: #dcfce7; color: #166534; }
+.pill.bad { background: #fee2e2; color: #991b1b; }
 
 .headline { font-size: 15pt; font-weight: 700; color: #111827; }
 
@@ -846,6 +1400,9 @@ li { margin-bottom: 6px; }
 .flow .box.now { border-color: #ea580c; background: #fff7ed; }
 .flow .box.done { border-color: #86efac; background: #f0fdf4; }
 .flow .box.todo { border-color: #d1d5db; background: #f9fafb; color: #6b7280; }
+.flow.tight { gap: 5px; }
+.flow.tight .box { padding: 8px 4px; font-size: 8pt; }
+.flow.tight .box b { font-size: 8.8pt; }
 
 .cap { font-size: 8.5pt; color: #9ca3af; margin-top: 2px; }
 
@@ -859,62 +1416,107 @@ li { margin-bottom: 6px; }
 """
 
 
-def suites_table() -> str:
-    rows = "".join(
+def _n(value, plain="count not recorded"):
+    return plain if value is None else f"{value}"
+
+
+def suites_table(rows) -> str:
+    body = "".join(
         f"<tr><td><b>{esc(name)}</b><br><span class='mono'>{esc(f)}</span></td>"
-        f"<td>{esc(what)}</td><td class='num'>{n}</td></tr>"
-        for name, f, what, n in SUITES
+        f"<td>{esc(what)}</td><td class='num'>{n}</td><td class='num'>{esc(when)}</td></tr>"
+        for name, f, what, n, when in rows
     )
+    total = sum(r[3] for r in rows)
     return (
         "<table><thead><tr><th style='width:27%'>Suite</th><th>What it proves</th>"
-        "<th class='num' style='width:10%'>Checks</th></tr></thead>"
-        f"<tbody>{rows}</tbody>"
-        f"<tfoot><tr><td>Total</td><td></td><td class='num'>{TOTAL}</td></tr></tfoot>"
+        "<th class='num' style='width:9%'>Checks</th><th class='num' style='width:11%;white-space:nowrap'>Last run</th></tr></thead>"
+        f"<tbody>{body}"
+        f"<tr class='sub'><td><b>Subtotal</b></td><td></td><td class='num'><b>{total}</b></td><td></td></tr></tbody>"
         "</table>"
+    )
+
+
+def failures_table() -> str:
+    body = "".join(
+        f"<tr><td><b>{esc(name)}</b><br><span class='mono'>{esc(f)}</span></td>"
+        f"<td>{esc(what)}</td><td class='num'>{passed}</td>"
+        f"<td class='num'><span class='pill bad'>{failed} failed</span></td></tr>"
+        for name, f, passed, failed, what in OLDER_FAILURES
+    )
+    return (
+        "<table><thead><tr><th style='width:27%'>Suite</th><th>What fails</th>"
+        "<th class='num' style='width:9%'>Passed</th><th class='num' style='width:12%'>Failed</th></tr></thead>"
+        f"<tbody>{body}</tbody></table>"
+    )
+
+
+def recorded_table(rows) -> str:
+    body = "".join(
+        f"<tr><td><b>{esc(name)}</b></td><td><span class='mono'>{esc(f)}</span></td>"
+        f"<td class='num'>{_n(n, 'passed, not counted')}</td><td class='num'>{esc(when)}</td></tr>"
+        for name, f, n, when in rows
+    )
+    return (
+        "<table><thead><tr><th style='width:30%'>Suite</th><th>File</th>"
+        "<th class='num' style='width:17%'>Last recorded</th><th class='num' style='width:11%'>On</th></tr></thead>"
+        f"<tbody>{body}</tbody></table>"
+    )
+
+
+def by_hand_table() -> str:
+    body = "".join(
+        f"<tr><td><b>{esc(what)}</b></td><td>{seen}</td><td><span class='pill ok'>{esc(res)}</span></td></tr>"
+        for what, seen, res in BY_HAND
+    )
+    return (
+        "<table><thead><tr><th style='width:26%'>Walked through</th><th>What was seen</th>"
+        "<th style='width:9%'>Result</th></tr></thead>"
+        f"<tbody>{body}</tbody></table>"
     )
 
 
 def roles_table() -> str:
     rows = "".join(
         f"<tr><td><b>{esc(role)}</b><br>"
-        f"<span class='pill {'all' if tag == 'everything' else ('desk' if tag == 'desk' else 'floor')}'>"
-        f"{esc(tag)}</span></td><td>{esc(menu)}</td><td>{esc(does)}</td></tr>"
+        f"<span class='pill {'all' if tag in ('everything', 'all') else ('desk' if tag == 'desk' else 'floor')}'>"
+        f"{esc(tag)}</span></td><td>{menu}</td><td>{does}</td></tr>"
         for role, tag, menu, does in ROLES
     )
     return (
-        "<table><thead><tr><th style='width:18%'>Role</th>"
-        "<th style='width:30%'>Sees in the sidebar</th>"
+        "<table><thead><tr><th style='width:19%'>Role</th>"
+        "<th style='width:27%'>Works in</th>"
         "<th>What is theirs to do</th></tr></thead>"
         f"<tbody>{rows}</tbody></table>"
     )
 
 
-def journey_steps() -> str:
+def steps(rows) -> str:
     return "".join(
         f"<div class='step'><div class='no'>{i}</div><div class='body'>"
         f"<h4>{esc(title)}<span class='who'>{esc(who)}</span></h4>"
         f"<p style='margin:0'>{body}</p>"
         f"<p class='after'><b>After this:</b> {after}</p>"
         "</div></div>"
-        for i, (title, who, body, after) in enumerate(JOURNEY, 1)
+        for i, (title, who, body, after) in enumerate(rows, 1)
     )
 
 
-def bands_table() -> str:
+def approval_table() -> str:
     rows = "".join(
-        f"<tr><td><b>{esc(band)}</b></td><td>{esc(who)}</td><td>{esc(why)}</td></tr>"
-        for band, who, why in DISCOUNT_BANDS
+        f"<tr><td><b>{esc(raised)}</b></td><td>{esc(who)}</td><td>{esc(why)}</td></tr>"
+        for raised, who, why in APPROVAL_ROWS
     )
     return (
-        "<table><thead><tr><th style='width:20%'>Discount given</th>"
-        "<th style='width:32%'>Who has to sign, in this order</th>"
+        "<table><thead><tr><th style='width:28%'>Raised by, and the advance</th>"
+        "<th style='width:22%'>Who has to sign, in this order</th>"
         "<th>Why</th></tr></thead>"
         f"<tbody>{rows}</tbody></table>"
     )
 
 
 def desks_table() -> str:
-    tone = {"Accounts": "desk", "Inventory": "floor", "Area Manager": "all"}
+    tone = {"Accounts": "desk", "Production": "desk", "Logistics": "desk",
+            "Business Coordinator": "desk", "Area Manager": "all"}
     rows = "".join(
         f"<tr><td>{esc(at)}</td>"
         f"<td><span class='pill {tone.get(held, 'floor')}'>{esc(held)}</span></td>"
@@ -922,8 +1524,8 @@ def desks_table() -> str:
         for at, held, asked, to in DESKS
     )
     return (
-        "<table><thead><tr><th style='width:18%'>Order sitting at</th>"
-        "<th style='width:14%'>Held by</th><th>What that desk is being asked</th>"
+        "<table><thead><tr><th style='width:16%'>Order sitting at</th>"
+        "<th style='width:17%'>Held by</th><th>What that desk is being asked</th>"
         "<th style='width:17%'>Moves to</th></tr></thead>"
         f"<tbody>{rows}</tbody></table>"
     )
@@ -940,8 +1542,8 @@ def status_tables() -> str:
         )
         out.append(
             f"<h3>{esc(kind)}</h3>"
-            "<table><thead><tr><th style='width:22%'>Status</th>"
-            "<th>In plain words</th><th style='width:27%'>Can move to</th>"
+            "<table><thead><tr><th style='width:25%'>Status</th>"
+            "<th>In plain words</th><th style='width:25%'>Can move to</th>"
             "</tr></thead>"
             f"<tbody>{body}</tbody></table>"
         )
@@ -956,8 +1558,44 @@ def gst_table() -> str:
         for c, d, r in GST_ROWS
     )
     return (
-        "<table><thead><tr><th style='width:18%'>HSN</th><th>What it covers</th>"
+        "<table class='keep'><thead><tr><th style='width:18%'>HSN</th><th>What it covers</th>"
         "<th class='num' style='width:12%'>GST</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table>"
+    )
+
+
+def tables_table() -> str:
+    rows = "".join(
+        f"<tr><td class='mono'>{esc(t)}</td><td>{esc(p)}</td><td>{esc(c)}</td></tr>"
+        for t, p, c in TABLES
+    )
+    return (
+        "<table><thead><tr><th style='width:27%'>Table</th><th style='width:19%'>Points at</th>"
+        "<th>What it carries</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table>"
+    )
+
+
+def documents_table() -> str:
+    rows = "".join(
+        f"<tr><td><b>{esc(d)}</b></td><td>{what}</td><td>{where}</td></tr>"
+        for d, what, where in DOCUMENTS
+    )
+    return (
+        "<table><thead><tr><th style='width:16%'>Document</th><th>What it looks like</th>"
+        "<th style='width:31%'>Where it goes</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table>"
+    )
+
+
+def emails_table() -> str:
+    rows = "".join(
+        f"<tr><td>{esc(e)}</td><td>{esc(to)}</td><td>{esc(a)}</td></tr>"
+        for e, to, a in EMAILS
+    )
+    return (
+        "<table><thead><tr><th style='width:30%'>Email</th><th>Sent to</th>"
+        "<th style='width:22%'>Attachment</th></tr></thead>"
         f"<tbody>{rows}</tbody></table>"
     )
 
@@ -989,7 +1627,35 @@ def stuck_table() -> str:
 
 
 def items(pairs) -> str:
-    return "".join(f"<div class='item'><b>{esc(h)}</b> {b}</div>" for h, b in pairs)
+    return "".join(f"<div class='item'><b>{h}</b> {b}</div>" for h, b in pairs)
+
+
+def done_groups() -> str:
+    return "".join(f"<h3>{esc(group)}</h3>{items(rows)}" for group, rows in DONE.items())
+
+
+REFUSALS = [
+    ("Send an order up for approval as somebody who is neither its creator nor above them", "Refused"),
+    ("Edit an order as the person it is assigned to, once it is past Draft", "Refused — the order is no longer a draft"),
+    ("Delete or cancel an order as the person it is assigned to", "Refused"),
+    ("Confirm an order nobody has signed", "Refused, naming who still has to sign"),
+    ("Accept a short advance on terms above 0%", "Refused; the order stays with the coordinator"),
+    ("Rename yourself to a colleague's name, in any spelling, or hold a leaver's", "Refused, saying whose it is"),
+    ("Add a user with only the right to read users", "Refused"),
+    ("Ask the server for the shelf figure as a salesperson", "Not sent at all"),
+    ("Open an order as a warehouse clerk while it is a draft or waiting for approval", "Not found"),
+    ("Commit a dispatch while its order is not approved", "Refused"),
+    ("Use an email Approve link twice, or alter it", "Refused"),
+    ("Keep working after a tick is taken off your role", "Refused at the next request"),
+]
+
+
+def refusals_table() -> str:
+    rows = "".join(f"<tr><td>{esc(a)}</td><td>{esc(b)}</td></tr>" for a, b in REFUSALS)
+    return (
+        "<table><thead><tr><th>Somebody tries to\u2026</th><th style='width:38%'>What happens</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table>"
+    )
 
 
 HTML = f"""<!doctype html>
@@ -1002,702 +1668,464 @@ HTML = f"""<!doctype html>
   <div class="rule"></div>
   <h1>Synergy CRM<br>How the system works</h1>
   <p class="sub">
-    The journey of one deal, the data behind it, every status it can hold,<br>
-    how the tax is worked out, and what we have tested so far.
+    The journey of one deal, how the business buys what it sells, who signs what,
+    the documents it produces, every status it can hold, and where the work stands today.
   </p>
 
   <div class="meta">
-    <div><b>Prepared for</b> the Synergy team — sales, accounts, warehouse and management</div>
-    <div><b>Date</b> {PRETTY_DATE}</div>
-    <div><b>Replaces</b> the issue of {PREVIOUS_DATE}</div>
-    <div><b>Covers</b> frontend <span class="mono">{FRONTEND_SHA}</span> ·
-         backend <span class="mono">{BACKEND_SHA}</span></div>
-    <div><b>Test result</b> {TOTAL} automated checks, 0 failures, re-run on {PRETTY_DATE}</div>
+    <div><b>Prepared for</b> <span class="v">the Synergy team — sales, accounts, warehouse, procurement and management</span></div>
+    <div><b>Date</b> <span class="v">{PRETTY_DATE}</span></div>
+    <div><b>Replaces</b> <span class="v">the issue of {PREVIOUS_DATE}</span></div>
+    <div><b>Covers</b> <span class="v">frontend <span class="mono">{FRONTEND_SHA}</span> ·
+         backend <span class="mono">{BACKEND_SHA}</span>, branch <span class="mono">vikas</span>.
+         The same code has been live on main since 30 December.</span></div>
+    <div><b>Test result</b> <span class="v">{TOTAL:,} automated checks in {SUITE_COUNT} suites pass on that code;
+         {FAILED} older checks in {len(OLDER_FAILURES)} suites fail, as they did before this work began.
+         The new rules were also walked by hand and against the live site on 30 December.</span></div>
   </div>
 
   <div class="toc">
     <div><span class="n">1</span><span class="t">What this system does</span>
       <span class="d">— one page, no jargon</span></div>
     <div><span class="n">2</span><span class="t">Who does what</span>
-      <span class="d">— the seven roles</span></div>
+      <span class="d">— the roles and the desks</span></div>
     <div><span class="n">3</span><span class="t">The journey, step by step</span>
       <span class="d">— customer to completed order</span></div>
-    <div><span class="n">4</span><span class="t">Using it, screen by screen</span>
+    <div><span class="n">4</span><span class="t">Buying what we sell</span>
+      <span class="d">— a request to goods in hand</span></div>
+    <div><span class="n">5</span><span class="t">Using it, screen by screen</span>
       <span class="d">— the guide for the sales floor</span></div>
-    <div><span class="n">5</span><span class="t">The three rules that keep it honest</span>
-      <span class="d">— discounts, desks, stock</span></div>
-    <div><span class="n">6</span><span class="t">Every status, and what it means</span></div>
-    <div><span class="n">7</span><span class="t">The data model</span>
+    <div><span class="n">6</span><span class="t">The rules that keep it honest</span>
+      <span class="d">— approval, desks, who sees what, stock, buying</span></div>
+    <div><span class="n">7</span><span class="t">Every status, and what it means</span></div>
+    <div><span class="n">8</span><span class="t">The data model</span>
       <span class="d">— what is stored, and where</span></div>
-    <div><span class="n">8</span><span class="t">How the tax is worked out</span>
+    <div><span class="n">9</span><span class="t">How the tax is worked out</span>
       <span class="d">— CGST, SGST, IGST and the HSN behind them</span></div>
-    <div><span class="n">9</span><span class="t">The catalogue we price against</span></div>
-    <div><span class="n">10</span><span class="t">The proforma invoice</span>
-      <span class="d">— what it carries, and why</span></div>
-    <div><span class="n">11</span><span class="t">What we have tested</span>
-      <span class="d">— {TOTAL} checks across {len(SUITES)} suites</span></div>
-    <div><span class="n">12</span><span class="t">Where we are today</span>
+    <div><span class="n">10</span><span class="t">The catalogue, the shelf and the warehouse</span></div>
+    <div><span class="n">11</span><span class="t">The documents and the emails</span>
+      <span class="d">— who gets what</span></div>
+    <div><span class="n">12</span><span class="t">What we have tested</span>
+      <span class="d">— {TOTAL:,} checks across {SUITE_COUNT} suites</span></div>
+    <div><span class="n">13</span><span class="t">Where we are today</span>
       <span class="d">— done, fixed, and waiting on you</span></div>
   </div>
 </section>
 
 <section>
   <h2><span class="n">1</span>What this system does</h2>
-  <p class="lede">If you read nothing else, read this page. It is the whole
-  business in nine sentences.</p>
+  <p class="lede">If you read nothing else, read this page.</p>
 
-  <p>Synergy sells interactive panels, OPS modules, standees, cameras and
-  the hardware around them to schools, colleges and businesses. Every sale
-  follows the same path, and this system is that path written down so that
-  nothing is lost, nobody has to remember, and everybody can see where a
-  deal has got to.</p>
+  <p>Synergy sells interactive panels, OPS modules, standees, cameras and the hardware around them.
+  Every sale follows the same path, and what is sold has to be bought, received and kept on a shelf.
+  This system is both paths written down, so that nothing is lost, nobody has to remember, and
+  everybody can see where a deal, or a purchase, has got to.</p>
 
-  <p><b>Somebody shows interest.</b> A salesperson writes them down as a
-  <i>customer</i>, and the enquiry itself as a <i>lead</i>. The lead is
-  chased: contacted, then either qualified as real or marked lost.</p>
+  <p><b>Somebody shows interest.</b> A salesperson writes them down as a <i>customer</i>, and the
+  enquiry as a <i>lead</i>, which is worked until it is real or lost.</p>
 
-  <p><b>A real lead becomes an opportunity.</b> This is where the deal is
-  shaped — what they want, how much it is worth, when they are likely
-  to buy.</p>
+  <p><b>A real lead becomes an opportunity</b>, and the deal is shaped: what they want, what it is
+  worth, when they will buy.</p>
 
-  <p><b>A proposal goes out.</b> Products are picked from one shared
-  catalogue, so the price is the company's price and not whatever somebody
-  remembered. If the salesperson gives a discount, the system decides who
-  has to sign it off before the proposal can leave the building.</p>
+  <p><b>A proposal goes to the client.</b> Prices come from one catalogue and one price list, chosen
+  by the customer type. A proposal needs no signature — it is a price shown to see what the client says.</p>
 
-  <p><b>The customer says yes.</b> The proposal becomes a <i>sales order</i>,
-  and a <i>proforma invoice</i> asks for the advance.</p>
+  <p><b>The client says yes, and a sales order is raised.</b> This is the commitment, so this is where
+  the signatures are, and they follow one thing: the <b>advance</b> in its payment terms. An order with
+  an advance is signed by the AVP then the CEO; an order with none, by the Founder. Each is emailed
+  the Sales Order PDF with Approve and Reject buttons, one at a time. The order is <b>assigned</b> to one
+  person, who may be the one filling it in.</p>
 
-  <p><b>Accounts confirm the money.</b> Not the salesperson — the
-  salesperson cannot mark their own deal as paid.</p>
+  <p><b>The business coordinator checks the advance</b> against the terms and processes the order to
+  <b>Accounts</b>, who confirm the money. <b>Production</b> name the serial number of every unit,
+  <b>Logistics</b> send it out and mark it delivered, the salesperson signs off the installation, and
+  Accounts close the order when the balance is in.</p>
 
-  <p><b>The warehouse sends it out.</b> They confirm the stock, get it
-  ready, dispatch it and confirm it arrived. Stock leaves the shelf at the
-  moment of dispatch, and the shelf count changes by itself.</p>
+  <p><b>And what we sell has to be bought.</b> Anybody can ask for something to be bought; their manager
+  confirms the need; procurement use what the store already holds, get quotes for the rest, raise
+  purchase orders, and Accounts approve each payment. The store receives the goods, checks them, and
+  hands them to whoever asked.</p>
 
-  <p><b>The salesperson signs off the installation</b> once it is working on
-  site, and <b>accounts close the order</b> when the balance is in.</p>
-
-  <p>At every one of those handovers the system tells the next person it is
-  their turn, and refuses to let anyone skip a step or do somebody else's
-  job.</p>
-
-  <div class="note">
-    <b>The one idea worth remembering</b>
-    A deal is never “done” because one person said so. Each stage
-    names the role that owns it. Only that role can move it on —
-    everybody senior to them can watch, and even they cannot push.
-  </div>
+  <div class="note"><b>The one idea worth remembering</b>
+  A deal is never “done” because one person said so. Each stage names the role that owns it. Only that
+  role can move it on — everybody senior can watch, and even they cannot push.</div>
 
   <div class="flow">
     <div class="box"><b>Interest</b>customer, lead, opportunity</div>
-    <div class="box"><b>Price</b>proposal, and who signs the discount</div>
-    <div class="box"><b>Order</b>sales order and proforma invoice</div>
-    <div class="box"><b>Money</b>accounts verify the advance</div>
-    <div class="box"><b>Goods</b>picked, dispatched, delivered</div>
+    <div class="box"><b>Price</b>proposal to the client</div>
+    <div class="box"><b>Commit</b>sales order, signed by its advance</div>
+    <div class="box"><b>Money</b>coordinator checks, Accounts verify</div>
+    <div class="box"><b>Goods</b>production, logistics, delivered</div>
     <div class="box"><b>Close</b>installed, then completed</div>
   </div>
-  <p class="cap">Figure 1 — The six things that happen to every deal.
-  Management watch every stage and can move none of them.</p>
+  <div class="cap">Figure 1 — The six things that happen to every deal. Since the last issue the order passes four desks
+  instead of two, and who signs follows the advance, not the discount.</div>
+
+  <div class="flow tight">
+    <div class="box"><b>Ask</b>a need, confirmed by the manager</div>
+    <div class="box"><b>Allocate</b>from stock, or buy</div>
+    <div class="box"><b>Order</b>a purchase order per vendor</div>
+    <div class="box"><b>Approve</b>by amount</div>
+    <div class="box"><b>Pay</b>by instalment, through Accounts</div>
+    <div class="box"><b>Receive</b>quarantine, then quality check</div>
+    <div class="box"><b>Hand over</b>to whoever asked</div>
+  </div>
+  <div class="cap">Figure 2 — Buying, from a request to goods in hand. New since the last issue.</div>
 </section>
 
 <section>
   <h2><span class="n">2</span>Who does what</h2>
-  <p class="lede">Seven roles. A person's role decides three separate
-  things: which menu items they see, whose records appear inside those
-  screens, and which buttons actually work.</p>
+  <p class="lede">From the top of the company to the employee who only asks for something to be bought. A person's role decides which screens they can open, whose records
+  appear inside them, and which buttons actually work. Roles are data: a super admin can add one and tick
+  what it may do on Roles &amp; Access.</p>
 
   {roles_table()}
 
-  <div class="note">
-    <b>Why the two desks see almost nothing else</b>
-    An accounts clerk does not need a sales pipeline and a warehouse hand
-    does not need a dashboard. Signing in drops them onto the one screen
-    they work, with their own queue already filtered.
-  </div>
-
   <h3>Whose records you can see</h3>
-  <p>Separate from the menu, and it catches people out: two Area Managers
-  in the same zone see the same screens but not the same rows. A record is
-  visible to you if <b>you created it</b>, <b>it is assigned to you</b>, or
-  <b>the person who created it reports to you</b>, directly or further down
-  the line. So a Zonal Head sees both of their Area Managers and neither of
-  the other zone's; the AVP sees both Zonal Heads; the CEO sees everyone. A
-  super admin is outside the rule entirely.</p>
+  <p>A record is visible to you if <b>you created it</b>, <b>it is assigned to you</b>, or <b>the person who created
+  it reports to you</b> — or to you as their second manager — however many steps down. Never sideways: two Area
+  Managers in the same zone do not see each other's deals, and four AVPs see only their own regions. A gap in the
+  Reporting Chart is fixed in Masters, not by widening who sees a deal. A super admin is outside the rule.</p>
+  <p>Sales records also follow their <b>company</b>. You see the records of the companies on your profile, and of
+  any company that shares your Sales Group — Synergy Noida and Bangalore are one business and share; Makerspace
+  Masters does not. The company switcher at the top right narrows every sales list to one of them.</p>
 
+  <h3>Signing in</h3>
+  <p>A new account is sent a temporary password by email. Until its owner chooses their own — eight characters with
+  a small letter, a capital, a number and a symbol — it can do nothing else. A deactivated account is locked out at
+  its next click. Permissions are read from the account on every request, not from the login: a tick taken off a
+  role stops working at the next click.</p>
 </section>
 
 <section>
   <h2><span class="n">3</span>The journey, step by step</h2>
-  <p class="lede">One deal, from the first phone call to a closed order.
-  The role beside each step is the one that owns it.</p>
+  <p class="lede">One deal, from the first phone call to a closed order. The role beside each step is the one
+  that owns it.</p>
 
-  {journey_steps()}
+  {steps(JOURNEY)}
 
-  <div class="note good">
-    <b>What happens at every one of those steps, without anybody asking</b>
-    The change is written into that record's own history with the person's
-    name and the time; the next person's notification bell gets an entry
-    that links straight to the record; and everyone above them in the
-    reporting line can see it happen without being able to touch it.
-  </div>
+  <div class="note"><b>What happens at every step, without anybody asking</b>
+  The change is written into the record's history with the person's name and the time (in IST); the next person's
+  bell links straight to the record; and everyone above them can see it happen without being able to touch it.
+  The <i>email</i> goes to one person only: whoever's turn it is.</div>
+</section>
+
+<section class="cont">
+  <h2><span class="n">4</span>Buying what we sell</h2>
+  <p class="lede">From somebody saying “we need this” to the goods in their hands. The role beside each step is
+  the one that owns it.</p>
+
+  {steps(BUYING)}
+
+  <div class="note good"><b>The store in one sentence</b>
+  Goods arrive into quarantine, quality check passes what is good onto the shelf and sets the rest aside, and
+  every movement after that — an issue to a department, a return to a vendor, a write-off, a transfer, a dispatch
+  to a customer — is one line in one ledger that is never edited, only reversed.</div>
 </section>
 
 <section>
-  <h2><span class="n">4</span>Using it, screen by screen</h2>
-  <p class="lede">The guide for the sales floor. Section 3 says what
-  happens to a deal; this says what you do, where, and what you should see
-  when it works.</p>
+  <h2><span class="n">5</span>Using it, screen by screen</h2>
+  <p class="lede">The guide for the sales floor: what you do, where, and what you should see when it works.</p>
 
   {using_steps()}
 
-  <div class="note good">
-    <b>The two things worth remembering</b>
-    <b>Customer type decides the price list</b>, and it is set once on the
-    customer. And <b>every proposal is signed by the CEO</b> before it
-    reaches a client — so Send For Approval is a step on every deal, not
-    only the discounted ones.
-  </div>
-
   <h3>If it will not let you</h3>
-  <p>Almost everything the system refuses comes down to one of these.
-  None of them is a fault.</p>
-
+  <p>Almost everything the system refuses comes down to one of these. None of them is a fault.</p>
   {stuck_table()}
-
-  <div class="note">
-    <b>Who to ask</b>
-    A price that is wrong or missing is the catalogue — whoever keeps the
-    Product List. An approval sitting too long is the person the chain
-    names on the proposal. An order that has stopped moving is whichever
-    desk owns its current stage, which section 5 sets out.
-  </div>
 </section>
 
 <section>
-  <h2><span class="n">5</span>The three rules that keep it honest</h2>
-  <p class="lede">Almost every refusal you will meet in the system comes
-  from one of these three rules. They are worth knowing by heart.</p>
+  <h2><span class="n">6</span>The rules that keep it honest</h2>
 
-  <h3>Rule 1 — A discount is signed by whoever's authority it uses up</h3>
-  <p>Approval is <b>cumulative, not a lookup</b>. An 18% discount does not
-  simply “belong to the CEO” — it needs the AVP <i>and</i>
-  the CEO, because the AVP's authority runs out at 15% and somebody has to
-  own the rest.</p>
-
-  {bands_table()}
-
+  <h3>Rule 1 — A sales order is signed according to the advance it carries</h3>
+  <p>Who signs is read from one thing: the advance in the order's payment terms, with an empty advance counted as
+  the standard 30%. The customer type still picks the price list, but it no longer routes an order; neither does
+  the size of the discount, nor a line sold above its list price.</p>
+  {approval_table()}
   <ul>
-    <li><b>An Area Manager and a Zonal Head can apply a discount but can
-    never approve one</b> — not even a small one, and never their own.</li>
-    <li>A rejection at any step ends the chain. The document goes back to
-    Draft to be reworked.</li>
-    <li>The bands are not hard-coded. A super admin changes them on
-    <b>Masters → Proposal Approval</b>, and the new ceilings apply
-    immediately without a deployment.</li>
+    <li>Who signs is read up the raiser's own reporting line, so two Area Managers under different AVPs go to different
+    AVPs. Where nobody in the line holds an approver role, the request goes to another holder of the role in the
+    business, and then to a super admin.</li>
+    <li>The two lists live on <b>Masters &gt; Sales Order Approval</b>, each in the order they sign: AVP, CEO, Founder in
+    that order wherever they appear, none twice, at most six. Only a holder of the <i>sales_approval.manage</i> tick
+    opens and saves it, and only a super admin can give that tick. A change applies to orders sent up afterwards; an
+    approval already raised keeps its steps.</li>
+    <li>A rejection anywhere ends it: the order goes back to Draft with the reason on its panel.</li>
+    <li>Changing what an order was approved for — lines, charges, customer, addresses, PO, payment terms, advance,
+    conditions, notes — while the approval is live sends it back to Draft, withdraws the approval and cancels the
+    proformas raised on the old figures. Once a desk has it, correcting a field is allowed as it always was; lines and
+    amounts still send it back at any stage.</li>
+    <li>Only the order's creator, somebody above them, or a super admin can send it up; the chain is worked out for
+    the creator. Proposals need no approval at all.</li>
   </ul>
 
-  <h3>Rule 2 — Each stage of an order names the desk that owns it</h3>
-  <p>Once an order is confirmed it stops being the salesperson's to push.
-  Everybody who can see the order can still see where it has got to; they
-  simply cannot move it.</p>
+  <h3>Rule 2 — One person fills an order in, and the record says who</h3>
+  <p>Every sales order has an <b>Assigned To</b>: the person signed in, or somebody below them. The assigned person
+  opens the order at every stage, reads its history and attachments, and is told of what happens on it — but may
+  edit it, log on it and send it for approval <b>only while it is a Draft</b>. It is never theirs to delete or to
+  cancel. Access, notifications and the customer's owner follow the <i>account</i>, never the name, so sharing or
+  taking a name gives nothing.</p>
 
+  <h3>Rule 3 — Each stage of an order names the desk that owns it</h3>
   {desks_table()}
+  <p>A super admin stands in for anybody, at any stage. A desk sees its own queue and is refused the others'.
+  Rejecting at a desk puts the order <b>On Hold</b> with the reason, rather than dropping it back to draft: the order
+  is real, it is the paperwork behind it that needs fixing.</p>
 
-  <p>A super admin stands in for anybody, at any stage. Nobody else can. A
-  desk sees its own queue and is refused the other desk's entirely.</p>
+  <h3>Rule 4 — A number reaches only the person allowed to see it</h3>
+  <p>The <b>shelf figure</b> is shown beside an order's lines only to the CEO, the Founder and a super admin, and on
+  the order's fulfilment view only to them and to the production and logistics desks whose own tick is on. The
+  opportunity and proposal pickers show no availability and lock nothing. The stage letters carry “left in stock”
+  lines only to those two desks. This is decided on the server, so a figure a role may not see is never in the
+  response. A warehouse clerk who is not allowed to see an order gets “not found”, not “forbidden”.</p>
+  <p>Two people cannot hold the same full name (a leaver's counts, in any spelling). The rest of the system finds a
+  person by name in a few places — the bell, a customer's owner — so a name that could be taken would be a way to
+  be written to as somebody else. A super admin can still set up a real namesake.</p>
 
-  <h3>Rule 3 — Stock leaves the shelf on dispatch, and not a moment before</h3>
+  <h3>Rule 5 — The server decides, not the screen</h3>
+  <p>A button that is hidden is a courtesy, never the protection. Every action is checked on the route against the
+  ticks on Roles &amp; Access, read from the database on each request. The Inventory page needs its own tick; adding
+  a user needs its own tick; every Export Data has its own; attachments open only for a signed-in person the server
+  lets in; and the lookups that once answered a stranger are closed.</p>
+
+  <h3>Rule 6 — Stock is one unit per serial, and moves once</h3>
+  <p>One serial number is one unit. Where a product type is ticked “serial not needed”, it is a count instead. Every
+  movement is a line in the ledger, posted by one service, never twice (each carries its own key) and never below
+  zero; a mistake is corrected by a reversing line, not an edit. Receipts land in quarantine; only a quality check
+  moves goods onto the shelf. Stock leaves at dispatch, not before.</p>
+
+  <h3>Rule 7 — Buying has its own checks</h3>
   <ul>
-    <li><b>Out at Dispatched.</b> Not when it is picked, because a picked
-    order can still be put back.</li>
-    <li><b>Back on Cancelled or On Hold</b>, if it had already gone out.</li>
-    <li><b>Every movement is written down</b> — which product, how
-    many, which order, who did it, when. “What did this order take off
-    the shelf?” always has an answer.</li>
-    <li><b>It cannot happen twice.</b> Dispatching the same order again
-    moves nothing, so a double click cannot empty the shelf.</li>
-    <li><b>A short line empties rather than going negative.</b> If the shelf
-    has three and the order wants four, the count lands on zero and the
-    shortfall is visible, instead of reading minus one.</li>
-    <li><b>It never blocks the dispatch.</b> A count that cannot be written
-    must not stop an order going out, so a failed deduction is recorded and
-    visible rather than silent.</li>
+    <li>Nobody decides a step on a record they raised. Where nobody else holds a step, the super admins stand in, and
+    the step says so.</li>
+    <li>Cancelling or rejecting a request that has been sent needs a reason written in the page's Remarks box, and the
+    server asks for it too. Only a cancel that just leaves a screen needs none.</li>
+    <li>A purchase order's PDF is made only once it is approved. A payment is made only against an approved order, and
+    only after Accounts approve it. An order with goods still due for a requester cannot be closed.</li>
+    <li>A vendor is verified and approved before anything is quoted against it or ordered from it.</li>
   </ul>
 
-  <div class="note warn">
-    <b>And one about writing at all</b>
-    Seeing a record and changing one are different questions. Until this
-    month only leads checked the second — every other write route in
-    the pipeline accepted any signed-in user, so the accounts clerk and the
-    warehouse could raise a proposal straight at the API, even though
-    neither has a sales menu. Three write permissions now close that, held
-    by the four sales roles and nobody else.
-  </div>
+  <h3>Rule 8 — A document is drawn once, by the server, and mail goes to one person</h3>
+  <p>The PDF a person downloads is the PDF that is emailed. An email only goes to addresses that are addresses. An
+  approval request or a stage letter goes to the person whose turn it is — not to the owner and every manager above
+  them — and the in-app bell is what keeps the rest of the line informed.</p>
 
-  <div class="note">
-    <b>And one rule about deleting</b>
-    A record raised in error can be deleted — but only until something
-    is built on top of it. A lead that became an opportunity is refused, and
-    the refusal names the opportunity. An opportunity with a proposal on it
-    is refused. A proposal with a sales order behind it, or an approval
-    still pending, is refused. Deleting a record also clears its history and
-    its notifications, so a bell entry never survives its subject.
-  </div>
+  <div class="note warn"><b>And one rule about deleting</b>
+  A record raised in error can be deleted only until something is built on top of it, and the refusal names what.
+  Deleting an order takes its approvals with it, so a later order can never inherit them. An assigned person can
+  never delete one.</div>
 </section>
 
 <section>
-  <h2><span class="n">6</span>Every status, and what it means</h2>
-  <p class="lede">These are the exact words the system stores. The screen
-  may print them more prettily, but the value underneath is always one of
-  these — and a move that is not listed here is refused with a message
-  saying what <i>is</i> allowed.</p>
-
+  <h2><span class="n">7</span>Every status, and what it means</h2>
+  <p class="lede">The exact values the system stores. A move not listed is refused with a message saying what <i>is</i>
+  allowed.</p>
   {status_tables()}
-
-  <div class="note">
-    <b>One thing that is not obvious, and matters</b>
-    Old records from before this vocabulary existed are translated on the
-    way in, not left alone. A lead stored as <span class="mono">dead</span>
-    reads as <b>Lost</b>; an order stored as
-    <span class="mono">payment pending</span> reads as <b>Confirmed</b>. So
-    an old record and a new one always answer the same question the same way.
-  </div>
 </section>
 
 <section>
-  <h2><span class="n">7</span>The data model</h2>
-  <p class="lede">What is stored, and where. For a non-technical reader the
-  shapes matter more than the field names: <b>one box is one kind of
-  thing</b>, and an arrow means “this one points at that one”.</p>
+  <h2><span class="n">8</span>The data model</h2>
+  <p class="lede">What is stored, and where.</p>
 
-  <h3>Two databases, on purpose</h3>
   <table>
-    <thead><tr><th style="width:18%">Store</th><th style="width:34%">Holds</th>
-    <th>Why there</th></tr></thead>
+    <thead><tr><th style="width:18%">Store</th><th style="width:38%">Holds</th><th>Why there</th></tr></thead>
     <tbody>
-      <tr><td><b>PostgreSQL</b><br><span class="pill floor">relational</span></td>
-          <td>People, roles, permissions, companies, master lists, and the
-          five documents of the deal — lead, opportunity, proposal, sales
-          order, proforma invoice — with their histories.</td>
-          <td>These records point at each other constantly and must never
-          disagree. A proposal without its opportunity, or money on an
-          invoice that does not reach the order, is a wrong answer, and this
-          is the store that refuses to let that happen.</td></tr>
-      <tr><td><b>MongoDB</b><br><span class="pill desk">document</span></td>
-          <td>The product catalogue and the shelf, the stock movement
-          ledger, and the customer directory.</td>
-          <td>A product's attributes differ by product type — a panel has
-          a screen size, a cable has a length — so there is no one fixed
-          set of columns to hold them.</td></tr>
+      <tr><td><b>PostgreSQL</b><br>relational</td>
+          <td>People, roles, permissions, companies, master lists; the documents of a deal with their histories and
+          approvals; procurement; and the whole stock ledger.</td>
+          <td>These records point at each other constantly and must never disagree. Stock has to post several lines
+          in one step or not at all, which a standalone MongoDB cannot do.</td></tr>
+      <tr><td><b>MongoDB</b><br>document</td>
+          <td>The product catalogue — each product with its serial numbers — and the customer directory.</td>
+          <td>A product's attributes differ by type, so there is no one fixed set of columns. The ledger keys a
+          product by its SKU, the catalogue's model number.</td></tr>
     </tbody>
   </table>
 
-  <h3>The deal chain</h3>
-  <p>Five documents, each raised off the one above it. Every change to any
-  of them writes a history row; every change somebody needs to know about
-  writes a notification.</p>
+  {tables_table()}
 
-  <table>
-    <thead><tr><th style="width:26%">Table</th><th style="width:22%">Points at</th>
-    <th>What it carries</th></tr></thead>
-    <tbody>
-      <tr><td><span class="mono">sales_lead</span></td><td>—</td>
-          <td>status, creator, who it is assigned to, customer type, state,
-          lead source</td></tr>
-      <tr><td><span class="mono">sales_opportunity</span></td>
-          <td>one lead, at most</td>
-          <td>status, deal value, priority, the product lines</td></tr>
-      <tr><td><span class="mono">sales_quotation</span></td>
-          <td>one opportunity</td>
-          <td>quote number, status, the lines with their HSN, discount,
-          total payable, the advance it is offered on</td></tr>
-      <tr><td><span class="mono">sales_order</span></td>
-          <td>one opportunity; the proposal number as <i>text</i></td>
-          <td>order number, status, PO number, grand total, advance
-          received, payment terms</td></tr>
-      <tr><td><span class="mono">sales_proforma_invoice</span></td>
-          <td>one sales order</td>
-          <td>PI number, status, grand total, amount paid, balance due</td></tr>
-      <tr><td><span class="mono">sales_approval</span></td>
-          <td>a proposal <i>or</i> an order, by number</td>
-          <td>the steps, the current step, the discount it was raised on,
-          who asked and who decided</td></tr>
-      <tr><td><span class="mono">sales_*_activity</span> × 5</td>
-          <td>its own document</td>
-          <td>action, description, from and to status, who and when. One
-          table per document, deleted with it.</td></tr>
-      <tr><td><span class="mono">notifications</span></td>
-          <td>any document, by module and id</td>
-          <td>one row per person who needs telling, with the actor's name on
-          it</td></tr>
-      <tr><td><span class="mono">document_counter</span></td><td>—</td>
-          <td>one row per series. Only ever moves forward, so a deleted
-          document's number is never handed out again.</td></tr>
-    </tbody>
-  </table>
-
-  <div class="note warn">
-    <b>Two soft links worth knowing about</b>
-    A sales order carries its proposal number as <i>text</i> — the real
-    key it is tied by is the opportunity. And an approval points at
-    “proposal number 3250” rather than holding a key, because one
-    approval table serves both proposals and orders. Both work, and both
-    mean the database itself cannot catch a mismatch — only the code can.
-  </div>
-
-  <h3>People, permissions and the shelf</h3>
-  <table>
-    <thead><tr><th style="width:30%">Group</th><th>Tables</th></tr></thead>
-    <tbody>
-      <tr><td><b>Who can do what</b><br><span class="pill floor">PostgreSQL</span></td>
-          <td><span class="mono">users</span> (the reporting line lives here,
-          as <span class="mono">reports_to_id</span>) —
-          <span class="mono">user_roles</span> —
-          <span class="mono">roles</span> —
-          <span class="mono">role_permissions</span> —
-          <span class="mono">permissions</span>. A role is a bundle of
-          permissions, changed on Roles &amp; Access, never in code.
-          <span class="mono">user_companies</span> files a person under a
-          company.</td></tr>
-      <tr><td><b>The lists a super admin keeps</b><br>
-          <span class="pill floor">PostgreSQL</span></td>
-          <td><span class="mono">sales_state</span>,
-          <span class="mono">sales_customer_type</span>,
-          <span class="mono">sales_lead_source</span>,
-          <span class="mono">product_types</span>,
-          <span class="mono">category_groups</span>,
-          <span class="mono">locations</span>,
-          <span class="mono">workflows</span>,
-          <span class="mono">app_setting</span>. Every dropdown in the
-          application comes from one of these, and so do the discount bands
-          and the bank details.</td></tr>
-      <tr><td><b>The shelf and the customers</b><br>
-          <span class="pill desk">MongoDB</span></td>
-          <td><span class="mono">inventory_items</span> (SKU, attributes
-          including the HSN, rate, unit, stock, the company it is filed
-          under), <span class="mono">inventory_movements</span>,
-          <span class="mono">inventory_templates</span>,
-          <span class="mono">customers</span>.</td></tr>
-    </tbody>
-  </table>
-
-  <div class="note">
-    <b>Why a movement ledger instead of just a number</b>
-    The shelf count could have been a single number that goes up and down.
-    It is not, and this is the reason: when somebody asks “why does it
-    say ten when I counted twelve last week?”, a number cannot answer.
-    The ledger can — it lists every movement, with the order that caused
-    it and the person who did it. The count on the product is the running
-    total; the ledger is the explanation. When the two ever disagree, the
-    ledger is right.
-  </div>
+  <p>Masters hold the states (with GST codes), customer types, lead sources, product types and category groups,
+  units, warranty terms, departments, projects, product categories, the reporting chart, the approver lists, the
+  purchase approval matrix, the bank details and the company profile. Every dropdown comes from one of them.</p>
 </section>
 
 <section>
-  <h2><span class="n">8</span>How the tax is worked out</h2>
-  <p class="lede">Nobody chooses this on a form. It follows from two things
-  the records already hold: where we are registered, and where the customer
-  is billed.</p>
+  <h2><span class="n">9</span>How the tax is worked out</h2>
+  <p class="lede">Nobody chooses this on a form. It follows from where we are registered and where the customer is billed.</p>
 
-  <div class="flow">
-    <div class="box"><b>The product</b>carries an HSN code</div>
-    <div class="box"><b>The code</b>gives the rate</div>
-    <div class="box"><b>The two states</b>give the split</div>
-    <div class="box"><b>The invoice</b>shows both, per code</div>
-  </div>
-  <p class="cap">Figure 2 — Four steps, none of them a choice somebody
-  makes per document.</p>
+  <p>The seller's state is on the Company Profile in Masters — Uttar Pradesh, state code 09. Billed inside that state,
+  the tax is CGST 9% plus SGST 9%; anywhere else it is one IGST line at 18%. Each state's two-digit GST code is held in
+  Masters and can be corrected there, and all 36 states and union territories are listed. Every GSTIN typed on a form is
+  checked for its state code and check digit as it is typed.</p>
 
-  <h3>Inside the state, and out of it</h3>
-  <p>We are registered in Uttar Pradesh, state code 09. When the billing
-  address is also in Uttar Pradesh the tax is halved between the centre and
-  the state — CGST 9% and SGST 9% — and the invoice shows both
-  lines. When it is anywhere else it is one IGST line at 18%. The total tax
-  is the same either way; only the heading it is collected under changes,
-  and that heading is what the customer's own accountant reclaims against.</p>
-
-  <p>Where the two halves cannot divide evenly, the second takes the extra
-  paisa, so the pair always adds back to the whole.</p>
-
-  <h3>The codes we classify under</h3>
   {gst_table()}
-
-  <div class="note">
-    <b>Why the rates are ours and not looked up</b>
-    The GST portal's HSN lookup answers what a code is called, not what it
-    is taxed at — it returns a description and nothing else. So the
-    rate lives in a table of our own, which can be audited and corrected.
-    Changing a rate is one line in one file, and every document follows.
-  </div>
-
-  <div class="note warn">
-    <b>Checked against your own paperwork</b>
-    The split was verified to the rupee against your printed delivery
-    challan: ₹1,10,000 of goods plus ₹12,500 of charges, CGST
-    ₹11,025 and SGST ₹11,025, grand total ₹1,44,550.
-  </div>
 </section>
 
 <section>
-  <h2><span class="n">9</span>The catalogue we price against</h2>
-  <p class="lede">Forty-five products, built from the pricing workbook
-  rather than assembled by hand. Nothing in it is indicative.</p>
+  <h2><span class="n">10</span>The catalogue, the shelf and the warehouse</h2>
+  <p class="lede">What we price against, what we hold, and how it moves.</p>
 
-  <h3>Two price lists, one catalogue</h3>
-  <p>Every line carries both: the <b>End Customer Price</b> it is quoted
-  at, and the fixed <b>Dealer Transfer Price</b> the channel is bought
-  through at. Which one a document uses follows from the customer type on
-  it, so nobody picks a price list by hand and a dealer cannot be quoted
-  at end customer price by leaving a dropdown alone.</p>
+  <p><b>Two price lists.</b> End Customer Price for an end customer; the fixed Dealer Transfer Price for everybody
+  else. Chosen by the customer type, never on a form, and always read from the catalogue. A customer type changed on
+  an order re-prices its lines. A selling price typed above the list price is allowed and takes no discount.</p>
 
-  <table>
-    <thead><tr><th style="width:30%">Group</th><th>What is in it</th>
-    <th class="num" style="width:10%">Lines</th></tr></thead>
-    <tbody>
-      <tr><td><b>Interactive flat panels</b></td>
-          <td>Keyed the way the price sheets key them: size, SPX or CPX,
-          chipset, and the EDLA and NFC variants. Lango V100 at 1.2 GHz,
-          Lango and YS 3576 at 2.4 GHz, and the CVTE 311D2 98” and
-          110”.</td><td class="num">15</td></tr>
-      <tr><td><b>OPS modules and upgrades</b></td>
-          <td>i5 12th Gen and i7 13th Gen, the two non-assembled units,
-          and the RAM and SSD add-ons from ₹4,500 to ₹24,000.</td>
-          <td class="num">9</td></tr>
-      <tr><td><b>Standees</b></td>
-          <td>Touch ₹60,000 and non-touch ₹57,000.</td>
-          <td class="num">2</td></tr>
-      <tr><td><b>Cameras and audio</b></td>
-          <td>The video bar, the 360° camera, the 4K webcam and the
-          cascading array mic.</td><td class="num">4</td></tr>
-      <tr><td><b>Service and AMC</b></td>
-          <td>Two-year extensions taken at purchase, and AMC after the
-          three years are up, by panel size.</td><td class="num">8</td></tr>
-      <tr><td><b>Accessories</b></td>
-          <td>UPS and cabinet, frames for 65”/75” and 86”, and the
-          panel stand.</td><td class="num">5</td></tr>
-      <tr><td><b>Per-company demo units</b></td>
-          <td>One filed under each region, so company scoping can be seen
-          working.</td><td class="num">2</td></tr>
-    </tbody>
-    <tfoot><tr><td>Total</td><td></td><td class="num">45</td></tr></tfoot>
-  </table>
+  <p><b>Warranty is a line of its own.</b> The Warranty Terms master prices each term, and an interactive panel can carry
+  an AI add-on priced on the same master. Nothing is priced on the product any more, so a cover is never charged twice.</p>
 
-  <h3>Stock</h3>
-  <p>551 units at Noida 65, from the Inventory sheet: 119 of the 65”
-  SPX EDLA, 120 of the 75” SPX, 119 of the 65” CPX EDLA NFC, 74 of
-  the 75” SPX V100, 40 of the 86” SPX, down to the single array mic.</p>
+  <p><b>Serials, and when they are not needed.</b> Edit Product lists every serial number; adding or removing one changes
+  In-Stock with it. A category group or a product type can be ticked “Serial number not needed” and “ECP rate not needed”
+  (custom-priced goods such as Active LED and Digital Podium): the forms and the Excel upload then stop asking. Group names
+  must be unique.</p>
 
-  <div class="note warn">
-    <b>What the workbook does not answer</b>
-    <b>Four dealer prices are corrupt in the file itself</b> — the cells
-    read “760ß0”, “9S0ß0”, “88888” and
-    “*8&nbsp;&nbsp;8”, left unset rather than guessed at.
-    <b>Three 86” panels have no end customer price</b>, so they cannot
-    be quoted to one yet. And <b>80 units of stock have no price row</b>:
-    CVT 9679 (74) and LangoV100 CPX9 (6) are on the Inventory sheet and on
-    neither price sheet. All of these show as “Price not set” in
-    amber rather than as ₹0.00 — a gap somebody fills beats a
-    figure nobody wrote.
-    <br><br>
-    <b>Four HSN codes were chosen rather than read:</b> 84733099 for the
-    RAM and SSD upgrades, the frames and the stand; SAC 998719 for the AMC
-    lines; 85044090 for the UPS and its cabinet. None appear on a sheet we
-    were given, so correct them on the Product List if they are wrong.
-  </div>
-</section>
+  <p><b>Types belong to companies.</b> A product type can be given to one company or several, and a new lead offers
+  the categories of its own company.</p>
 
-<section>
-  <h2><span class="n">10</span>The proforma invoice</h2>
-  <p class="lede">Rebuilt to carry what a GST document has to carry, set in
-  the same visual language as the rest of the application.</p>
+  <p><b>Bulk upload, labels.</b> Add Products takes an .xlsx or .csv sheet laid out like the form, with a Warehouse column.
+  Print Label gives a QR code and a barcode carrying the SKU.</p>
+
+  <h3>The warehouse</h3>
+  <p>Every company has a store, made when the company is. A warehouse is a location with a STORE, a QC and a REJECT bin,
+  and each person — or role — is given the warehouses they may work in; the server refuses the rest. Stock is a ledger:
+  a line for every movement, a balance per company, warehouse, bin, product and stock status
+  (<span class="mono">UNRESTRICTED, QUARANTINE, REJECTED, BLOCKED, IN_TRANSIT</span>). Only unrestricted stock, less what is
+  reserved, is available.</p>
 
   <table>
-    <thead><tr><th style="width:34%">What it carries</th>
-    <th>Why it is there</th></tr></thead>
+    <thead><tr><th style="width:22%">What happens</th><th>Where the stock goes</th><th style="width:25%">Who decides</th></tr></thead>
     <tbody>
-      <tr><td><b>Buyer and Consignee</b>, each with GSTIN and state code</td>
-          <td>The pair of state codes is what decides how the tax splits, so
-          both are printed where a reader can check it.</td></tr>
-      <tr><td><b>Voucher no., date, buyer's reference, place of supply</b></td>
-          <td>What the customer's accounts department matches the payment
-          against. Stated once — they used to be printed twice on one
-          page, in a banner and again in a panel.</td></tr>
-      <tr><td><b>Goods</b> — description, HSN/SAC, GST rate, quantity,
-          rate, amount</td>
-          <td>The rate column is read from the server's own tax summary, so
-          it cannot disagree with the tax charged below it.</td></tr>
-      <tr><td><b>Every charge and deduction listed</b></td>
-          <td>Discount, ORC, freight and installation each on their own line
-          rather than folded into a subtotal — a customer querying a
-          figure needs to see what made it.</td></tr>
-      <tr><td><b>CGST and SGST, or IGST</b></td>
-          <td>Never both, and never a flat “GST” that hides which
-          was charged.</td></tr>
-      <tr><td><b>HSN-wise tax summary</b></td>
-          <td>Taxable value and tax under each code, so the arithmetic can
-          be checked rather than taken on trust.</td></tr>
-      <tr><td><b>Both figures in words</b></td>
-          <td>Digits can be altered with a pen and words cannot. Written in
-          lakh and crore, because that is how the digits beside them are
-          grouped.</td></tr>
-      <tr><td><b>Payment terms</b></td>
-          <td>Carried from the proposal the client accepted, stated with the
-          other conditions at the foot, and read-only there.</td></tr>
-      <tr><td><b>Bank block and UPI code</b></td>
-          <td>Read from Masters → Bank Details. The QR is the image
-          your bank issued — one generated from a mistyped VPA would
-          scan perfectly and pay nobody.</td></tr>
-      <tr><td><b>E. &amp; O.E, <i>for</i> the company, authorised signature</b></td>
-          <td>A company signs a document, not a person on their own
-          account. The space above the rule is <b>left blank</b> to be
-          signed by hand after printing — a salesperson's name over
-          “Authorised Signatory” says they authorised the price, and
-          only the CEO can. The footer says the document is computer
-          generated and needs no digital signature.</td></tr>
+      <tr><td><b>Stock In</b></td><td>The whole receipt posts into quarantine. Quality check sends the good to the store, the
+          rejected to the REJECT bin and the damaged to BLOCKED. A line not in the catalogue can be added to it, or received as
+          non-stock.</td><td>Storekeeper prepares; quality check is a separate tick.</td></tr>
+      <tr><td><b>Issue to a department</b></td><td>Taken from the store against an approved request; held until handed over.
+          Goods bought for an allocated request are issued to the requester after quality check.</td>
+          <td>The store approves.</td></tr>
+      <tr><td><b>Dispatch to a customer</b></td><td>Reserve, pick and pack move nothing; commit is the only stock-out. Serials travel
+          with it. A gate pass is made when goods leave.</td><td>The warehouse clerk; refused unless the order is approved.</td></tr>
+      <tr><td><b>Transfer</b></td><td>Out of one warehouse, in transit, into the other warehouse of the <i>same company</i>;
+          a shortage or damage is written down on receipt. Between companies is a sale and a purchase, and is refused.</td>
+          <td>Somebody other than the requester approves.</td></tr>
+      <tr><td><b>Returns, write-offs, counts</b></td><td>A vendor return against a posted receipt; a customer return, which can
+          name the dispatch it went out on and cannot exceed it; an adjustment with a reason code; a blind cycle count whose
+          differences post as adjustments.</td><td>Somebody other than the preparer; above a limit, finance too.</td></tr>
     </tbody>
   </table>
 
-  <div class="note">
-    <b>Preview and download are the same thing</b>
-    Both render one component. There is no second template for the PDF, so
-    the two cannot drift apart — which is how a preview comes to show
-    something the customer never receives.
-  </div>
+  <div class="note warn"><b>Behind a switch</b>
+  The ledger-based dispatch, gate pass, transfers and counts run only while the setting <span class="mono">stock_ledger_live</span>
+  is on. Until it is, the Inventory list stays the record of stock and dispatch orders are not offered. The switch is off on the
+  development database; turning it on for the live one is a go-live decision (section 13).</div>
+</section>
+
+<section class="cont">
+  <h2><span class="n">11</span>The documents and the emails</h2>
+  <p class="lede">Every document is drawn once by the server. The same file that is downloaded is the one that is emailed.</p>
+
+  {documents_table()}
+
+  <h3>The emails</h3>
+  {emails_table()}
+  <p>All mail goes out from the one company sender address set in the deployment. The live test suites run against a copy
+  of the server that records each message and hands none to the mail server.</p>
 </section>
 
 <section>
-  <h2><span class="n">11</span>What we have tested</h2>
-  <p class="lede">Two kinds of testing. Eight automated suites that run the
-  whole business against the real API in a few minutes, and a walkthrough
-  done by hand in the browser, screen by screen, as each role.</p>
+  <h2><span class="n">12</span>What we have tested</h2>
+  <p class="lede">By hand, in the browser and against the live site, and by {SUITE_COUNT} automated suites with the figure
+  each last printed.</p>
 
-  <div class="note good">
-    <b>Result, re-run on {PRETTY_DATE}</b>
-    <span class="headline">{TOTAL} checks passed. 0 failed.</span>
-    Every suite clears up after itself — the records it creates are
-    deleted and the stock it consumes is put back — so running them
-    does not leave litter behind for the next person.
-  </div>
+  <div class="note"><b>{TOTAL:,} automated checks pass; {FAILED} older ones fail</b>
+  Every figure below is the last count a suite printed, on 30 December, on the code that is now live. The {FAILED} failures
+  are in {len(OLDER_FAILURES)} suites and failed the same way before this work began.</div>
 
-  {suites_table()}
+  <h3>By hand, 30 December</h3>
+  {by_hand_table()}
+  <p>The whole flow was not walked by hand again for this issue, as it was on 23–26 October. The automated role journey
+  below walks it, lead to completed order, for four roles with and without an advance.</p>
+
+  <h3>The automated suites</h3>
+  <p><b>Live suites.</b> They run against a real server and the office database, through a guarded copy of the API that
+  records every message and sends none.</p>
+  {suites_table(LIVE_SUITES)}
+
+  <p><b>In-memory suites.</b> A throwaway database, a stub for the mailer, and SMTP made to fail if touched: nothing can
+  leave the machine.</p>
+  {suites_table(MEMORY_SUITES)}
+
+  <p><b>Live suites that still fail</b>, in the same way they did before.</p>
+  {failures_table()}
+
+  <div class="note"><b>Total {TOTAL:,} passing</b>
+  {LIVE_TOTAL:,} in the live suites and {MEMORY_TOTAL:,} in the in-memory ones; {FAILED} failing. Each rule added on 29–30 December
+  was also switched off on purpose and the suite run: it failed, so the checks are known to be able to fail.</div>
+
+  <h3>Not re-run for this issue</h3>
+  <p>Suites from the October issue, with the last figure recorded for each.</p>
+  {recorded_table(EARLIER_SUITES)}
+  <p>The stock and procurement suites written since, with the figure recorded when each was built.</p>
+  {recorded_table(BUILT_SUITES)}
 
   <h3>The refusals we specifically went looking for</h3>
-  <p>A test that only checks the happy path proves very little. These are
-  things the suites confirm are <b>not</b> possible — each one was a
-  real risk, and each is now a passing check.</p>
+  {refusals_table()}
 
-  <table>
-    <thead><tr><th style="width:52%">Somebody tries to…</th>
-    <th>What happens</th></tr></thead>
-    <tbody>
-      <tr><td>A Zonal Head approves a discount</td><td>Refused — they have no discounting power at all</td></tr>
-      <tr><td>The CEO signs before the AVP has</td><td>Refused — the chain runs in order, no jumping</td></tr>
-      <tr><td>A salesperson approves their own discount</td><td>Refused</td></tr>
-      <tr><td>A salesperson marks their own order as paid</td><td>Refused — that is the accounts desk's</td></tr>
-      <tr><td>Accounts move an order into Procurement or Ready</td><td>Refused — those are the warehouse's</td></tr>
-      <tr><td>The warehouse signs off the installation</td><td>Refused — the salesperson is the one on site</td></tr>
-      <tr><td>The salesperson closes their own order</td><td>Refused — accounts close it</td></tr>
-      <tr><td>Accounts or the warehouse raise a proposal</td><td>Refused — they hold no sales write permission</td></tr>
-      <tr><td>A desk opens the other desk's queue</td><td>Refused</td></tr>
-      <tr><td>A Zonal Head opens the other zone's records</td><td>Not visible at all</td></tr>
-      <tr><td>An Area Manager opens the record of the manager beside them</td><td>Not visible at all</td></tr>
-      <tr><td>A salesperson corrects a stock count</td><td>Refused — only the warehouse may</td></tr>
-      <tr><td>One company's salesperson sees another company's products</td><td>Not visible at all</td></tr>
-      <tr><td>An opportunity is opened on a lead never qualified</td><td>The lead is not even offered</td></tr>
-      <tr><td>A lead that became an opportunity is deleted</td><td>Refused, and the refusal names the opportunity</td></tr>
-      <tr><td>An order is dispatched twice</td><td>Nothing moves the second time — the shelf is safe</td></tr>
-      <tr><td>An order wants four and the shelf has three</td><td>The count lands on zero, never negative, and the shortfall is visible</td></tr>
-      <tr><td>A status is moved somewhere the workflow does not allow</td><td>Refused, with a message listing what <i>is</i> allowed</td></tr>
-      <tr><td>Accounts verify an advance with no proforma invoice</td><td>Refused — raise one and record the advance first</td></tr>
-      <tr><td>A deleted order's number is handed to the next one raised</td><td>It is not — references only ever move forward</td></tr>
-    </tbody>
-  </table>
-
-  <h3>And the arithmetic we check, not just the permissions</h3>
-  <ul>
-    <li>A proposal is priced off the catalogue — the suite asserts the
-    exact figure, so a wrong rate is caught rather than merely looking
-    plausible.</li>
-    <li>The HSN survives lead → opportunity → proposal → order
-    → invoice without being retyped, and the tax groups under every
-    code separately.</li>
-    <li>Inside the state the two halves are equal and together are the tax
-    charged; out of state it is one IGST line at the same total.</li>
-    <li>The advance recorded on the invoice reaches the order, to the rupee,
-    and the terms printed agree with the figure — including on a split
-    that is not one of the standard ones.</li>
-    <li>A dispatched order takes <b>every</b> line off the shelf, not just
-    the first, and the shelf falls by exactly the quantity that went out.</li>
-    <li>The sidebar each role receives matches, item for item, the list in
-    the manual test script — so the two cannot drift apart without a
-    test failing.</li>
-  </ul>
-
-  <h3>Running them yourself</h3>
-  <p>One line each; they print a PASS or FAIL per check with a total at the
-  bottom. Nothing needs cleaning up afterwards.</p>
-  <table><tbody>
-    {"".join(f"<tr><td class='mono'>docker exec -w /app backend_app python {esc(f)}</td></tr>" for _, f, _, _ in SUITES)}
-  </tbody></table>
-  <p class="cap">If the demo data is ever wiped, seed it again first with
-  <span class="mono">seed_sales_team.py</span>,
-  <span class="mono">seed_fulfilment_roles.py</span>,
-  <span class="mono">seed_role_access.py</span> and
-  <span class="mono">seed_synergy_catalogue.py</span>.</p>
+  <h3>Running them</h3>
+  <p>The in-memory suites can be run any time:</p>
+  <p class="mono">docker exec -w /app backend_app python test_advance_approval_chain.py<br>
+  docker exec -w /app backend_app python test_order_assignee.py<br>
+  docker exec -w /app backend_app python test_email_recipients.py<br>
+  docker exec -w /app backend_app python test_stock_visibility.py<br>
+  docker exec -w /app backend_app python test_accept_advance.py<br>
+  docker exec -w /app backend_app python test_permissions_live.py<br>
+  docker exec -w /app backend_app python test_order_cover_and_approval_figures.py<br>
+  docker exec -w /app backend_app python test_decide_by_link.py</p>
+  <p>The live suites write to the office database and, on the real server, would send real mail (the development mail
+  account has already hit its daily limit once). They are run only against the guarded copy of the server on its own
+  port, which is kept outside the repository.</p>
 </section>
 
 <section>
-  <h2><span class="n">12</span>Where we are today</h2>
-  <p class="lede">{PRETTY_DATE}. Both repositories are pushed —
-  frontend <span class="mono">{FRONTEND_SHA}</span>, backend
-  <span class="mono">{BACKEND_SHA}</span>.</p>
+  <h2><span class="n">13</span>Where we are today</h2>
+  <p class="lede">{PRETTY_DATE}. Both repositories are pushed to <span class="mono">vikas</span> — frontend
+  <span class="mono">{FRONTEND_SHA}</span>, backend <span class="mono">{BACKEND_SHA}</span> — and the release of
+  29–30 December is merged to main and live.</p>
 
   <div class="flow">
     <div class="box done"><b>Flow and roles</b>built and tested</div>
-    <div class="box done"><b>Tax and catalogue</b>built and tested</div>
-    <div class="box done"><b>Live site</b>synergy-sync.com</div>
-    <div class="box now"><b>Team on the live system</b>we are here</div>
-    <div class="box todo"><b>Email to clients</b>on your word</div>
+    <div class="box done"><b>Approval by advance</b>live since 30 Dec</div>
+    <div class="box done"><b>Buying</b>built; screens as designed</div>
+    <div class="box now"><b>Stock ledger</b>built, behind a switch</div>
+    <div class="box now"><b>Checks on live</b>we are here</div>
+    <div class="box todo"><b>Go-live of stock</b>on your word</div>
   </div>
-  <p class="cap">Figure 3 — The site is up. The nine sales logins were
-  opened on the development system; the same import opens them on the
-  live one.</p>
+  <div class="cap">Figure 3 — Where the work stands.</div>
 
-  <h3>Finished since the last issue</h3>
-  {items(DONE)}
+  <h3 style="margin-top:18px">Finished since the last issue</h3>
+  <p style="color:#6b7280">26 October to 30 December. The Jira board Synergy-SYNC (SS-1 to SS-107) carries each item.</p>
+  {done_groups()}
 
   <h3>What we found and fixed</h3>
-  <p>Found while testing rather than reported. Two of them were stopping
-  work outright.</p>
   {items(FIXED)}
 
   <h3>What is waiting on you</h3>
   {items(WAITING)}
 
-  <div class="note warn">
-    <b>Now that the site is public, three things to settle</b>
-    The ten demo accounts share one password and post to Mailinator
-    inboxes, which anyone who knows the address can read — they belong on
-    the development system only, and nothing confidential should ever be
-    addressed to them. <span class="mono">check_and_seed_db.py</span> sets
-    the super admin password to a value committed in this repository, so
-    check that it was never run against the live system and that no account
-    there still holds it. And the passwords the staffing import generates
-    are real credentials: hand them out, have everyone change theirs, then
-    delete the file.
-  </div>
-
-  <p class="foot">
-    Synergy CRM — flow, data model, statuses and test status ·
-    {PRETTY_DATE} · frontend <span class="mono">{FRONTEND_SHA}</span>
-    · backend <span class="mono">{BACKEND_SHA}</span> ·
-    {TOTAL} automated checks, 0 failures
-  </p>
+  <div class="foot">Synergy CRM — flow, data model, statuses and test status · {PRETTY_DATE} ·
+  frontend {FRONTEND_SHA} · backend {BACKEND_SHA}</div>
 </section>
 
 </body></html>
 """
+
+
+def _chrome() -> str:
+    for candidate in (
+        "google-chrome",
+        "chromium",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ):
+        if shutil.which(candidate) or Path(candidate).exists():
+            return candidate
+    raise SystemExit("  no Chrome or Chromium found to print the PDF with")
 
 
 def main() -> int:
@@ -1712,7 +2140,7 @@ def main() -> int:
 
     result = subprocess.run(
         [
-            "google-chrome", "--headless", "--disable-gpu", "--no-sandbox",
+            _chrome(), "--headless", "--disable-gpu", "--no-sandbox",
             "--no-pdf-header-footer", f"--print-to-pdf={pdf_path}",
             html_path.as_uri(),
         ],
