@@ -28,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 PRETTY_DATE = "2 January 2027"
 PREVIOUS_DATE = "26 October 2026"
 
-FRONTEND_SHA = "0033110"
+FRONTEND_SHA = "4d6fe1e"
 BACKEND_SHA = "501877e"
 
 # ---------------------------------------------------------------------------
@@ -924,7 +924,9 @@ USING = [
         "Check the lines, the PO number and date, the payment terms and the terms and conditions. Choose "
         "<b>Assigned To</b>: you, or somebody below you who will fill it in.",
         "Changing the advance % in the Payment Terms rewrites the balance % beside it; nothing else you type is "
-        "touched. A PO dated after the order is refused. The CEO and the Founder see “In Stock” beside each line.",
+        "touched. A PO dated after the order is refused. The CEO and the Founder see “In Stock” beside each line. "
+        "On the order page the list shows the Unit Price, the Discount and the Selling Price that comes to; quantity, "
+        "discount and tax are read there and changed in <b>Edit Order</b>.",
     ),
     (
         "Send it for approval",
@@ -1011,6 +1013,11 @@ STUCK = [
         "price above the list price is allowed and takes no discount.",
     ),
     (
+        "I cannot change the quantity, discount or tax on the order page",
+        "They are read there and changed in Edit Order, which saves the whole order and works out every total again. "
+        "Edit Order is on the page whenever you may edit the order. Only the remove-line bin is left in a row.",
+    ),
+    (
         "I cannot raise a second proposal",
         "There is already a live one on that opportunity; the message names it. Edit that one.",
     ),
@@ -1040,6 +1047,14 @@ STUCK = [
 
 #: (walked through, what was seen, result). Only what was walked by hand.
 BY_HAND = [
+    (
+        "The order page's product list, 2 January",
+        "On a draft order (SO-03784) in the development app: the list shows Unit Price, Discount and a Selling Price "
+        "beside it; a line whose price was stored as the rate now shows the rate, not 0; quantity, discount and tax are "
+        "plain text with only the remove-line bin left in the row; Edit Order still has them editable (nothing saved). "
+        "At phone width the table scrolls inside its own box. Not yet looked at on the live site, signed in.",
+        "Passed",
+    ),
     (
         "The order page as the person an order is assigned to",
         "Edit Order, Send For Approval and the rest are on the page while the order is a Draft, and gone once it is "
@@ -1204,6 +1219,20 @@ DONE = {
             "email a super admin can send, and no two people may hold the same name.",
         ),
     ],
+    "The order page (2 January)": [
+        (
+            "A Selling Price column beside the Unit Price",
+            "The product list on the order page shows the unit price less the discount, worked out with the same helper "
+            "as the order form and the proposal, so the three cannot disagree. A line sold above its list price has no "
+            "discount, so it reads the same as its unit price.",
+        ),
+        (
+            "Quantity, discount and tax are read on the order page and changed in Edit Order",
+            "They are plain text for every status. Edit Order saves the whole order and works out every total again, and "
+            "it shows under the same conditions the page's own controls did, so nobody who could change a line loses "
+            "the way to. The remove-line bin is unchanged.",
+        ),
+    ],
 }
 
 #: (head, body). What was found, and fixed, since the last issue.
@@ -1258,6 +1287,18 @@ FIXED = [
         "The notification panel ran off a phone screen, and lists scrolled twice",
         "The panel sits under the navbar on a phone; a list grows with its rows and the page scrolls once.",
     ),
+    (
+        "Unit Price showed 0 on orders whose price is stored as the rate",
+        "An order raised from an opportunity or through the API can keep a line's price as its rate with a price of "
+        "nought. The total was right, because the server reads the rate, but the order page stopped at the nought and "
+        "showed the line as free. It now reads the rate, as the server and the Accounts desk already do.",
+    ),
+    (
+        "The quantity buttons on the order page saved but the quantity did not change",
+        "A saved line keeps its quantity twice, as qty and quantity_case. The buttons changed only one and the server "
+        "reads the other first, so the old quantity was written back under a “saved” message. The buttons are gone; "
+        "Edit Order, which saves the whole order, is the one place a quantity is changed.",
+    ),
 ]
 
 #: (head, body). What is waiting on a person.
@@ -1266,6 +1307,18 @@ WAITING = [
         "Check the 30 December release as a signed-in person",
         "The pipelines and the signed-out checks passed. Walk one order through as an Area Manager, the coordinator and "
         "Accounts on the live site to see the new rules working there.",
+    ),
+    (
+        "Look at the order page on the live site, signed in",
+        "The two order-page changes of 2 January were checked in the development app only. Open a draft order and see "
+        "the Selling Price column, and quantity, discount and tax as plain text with Edit Order beside them.",
+    ),
+    (
+        "A decision: should a line's Tax % drive the order's GST?",
+        "A line's Tax % is saved, but GST is one rate for the whole order (18% by default), so changing a line's tax "
+        "does not change the Estimated GST or the total, on the order page or in Edit Order. The proforma invoice's "
+        "HSN table can use a line's own rate, so an order total and its invoice could disagree. Either the line tax "
+        "drives the GST total, or the Tax box becomes read-only. Jira SS-114.",
     ),
     (
         "The live super admin login changed on 30 December",
@@ -1678,10 +1731,12 @@ HTML = f"""<!doctype html>
     <div><b>Replaces</b> <span class="v">the issue of {PREVIOUS_DATE}</span></div>
     <div><b>Covers</b> <span class="v">frontend <span class="mono">{FRONTEND_SHA}</span> ·
          backend <span class="mono">{BACKEND_SHA}</span>, branch <span class="mono">vikas</span>.
-         The same code has been live on main since 30 December.</span></div>
-    <div><b>Test result</b> <span class="v">{TOTAL:,} automated checks in {SUITE_COUNT} suites pass on that code;
+         The backend has been live on main since 30 December and the frontend since 2 January.</span></div>
+    <div><b>Test result</b> <span class="v">{TOTAL:,} automated checks in {SUITE_COUNT} suites pass on the backend;
          {FAILED} older checks in {len(OLDER_FAILURES)} suites fail, as they did before this work began.
-         The new rules were also walked by hand and against the live site on 30 December.</span></div>
+         The new rules were also walked by hand and against the live site on 30 December. The two order-page changes of
+         2 January are screen changes only: they were checked in the development app, and the backend suites are
+         unaffected.</span></div>
   </div>
 
   <div class="toc">
@@ -2034,10 +2089,10 @@ HTML = f"""<!doctype html>
   each last printed.</p>
 
   <div class="note"><b>{TOTAL:,} automated checks pass; {FAILED} older ones fail</b>
-  Every figure below is the last count a suite printed, on 30 December, on the code that is now live. The {FAILED} failures
+  Every figure below is the last count a suite printed, on 30 December, on the backend code that is now live. The {FAILED} failures
   are in {len(OLDER_FAILURES)} suites and failed the same way before this work began.</div>
 
-  <h3>By hand, 30 December</h3>
+  <h3>By hand, 30 December and 2 January</h3>
   {by_hand_table()}
   <p>The whole flow was not walked by hand again for this issue, as it was on 23–26 October. The automated role journey
   below walks it, lead to completed order, for four roles with and without an advance.</p>
@@ -2086,7 +2141,7 @@ HTML = f"""<!doctype html>
   <h2><span class="n">13</span>Where we are today</h2>
   <p class="lede">{PRETTY_DATE}. Both repositories are pushed to <span class="mono">vikas</span> — frontend
   <span class="mono">{FRONTEND_SHA}</span>, backend <span class="mono">{BACKEND_SHA}</span> — and the release of
-  29–30 December is merged to main and live.</p>
+  29–30 December and the order-page changes of 2 January are merged to main and live.</p>
 
   <div class="flow">
     <div class="box done"><b>Flow and roles</b>built and tested</div>
@@ -2099,7 +2154,7 @@ HTML = f"""<!doctype html>
   <div class="cap">Figure 3 — Where the work stands.</div>
 
   <h3 style="margin-top:18px">Finished since the last issue</h3>
-  <p style="color:#6b7280">26 October to 30 December. The Jira board Synergy-SYNC (SS-1 to SS-107) carries each item.</p>
+  <p style="color:#6b7280">26 October to 2 January. The Jira board Synergy-SYNC (SS-1 to SS-114) carries each item.</p>
   {done_groups()}
 
   <h3>What we found and fixed</h3>
